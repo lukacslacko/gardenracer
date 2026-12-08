@@ -218,7 +218,7 @@ export class Grass {
     const gustSpeed = 2.5 + 2.5 * w.strength;
     this.windOfsX = (this.windOfsX + w.x * gustSpeed * dt) % 4096;
     this.windOfsZ = (this.windOfsZ + w.z * gustSpeed * dt) % 4096;
-    u.uWind.value.set(w.x, w.z, 0.16 * w.strength, 0);
+    u.uWind.value.set(w.x, w.z, 0.24 * w.strength, 0);
     u.uWindOfs.value.set(this.windOfsX, this.windOfsZ);
     this.updateCarUniforms();
 

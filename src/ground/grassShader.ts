@@ -5,11 +5,16 @@
 //   tile instance + blade index -> stable world position (R2 sequence + per-tile rotation + jitter)
 //   live ground: height (GROUND_GLSL), grass cover (thins/shortens), loose soil & gravel on top (buries),
 //                grassFlat + flatDir (blades lie down along the driving direction -> mowed-lawn sheen stripes)
-//   static mask: obstacle exclusion, unmowed fringes, dry patches, clover clumps
+//   static mask: obstacle exclusion, unmowed fringes, dry patches, clover / daisy clumps
 //   wind gusts + flutter, real-time push from the car's chassis and tyres
-//   curved, tapered blade (quadratic Bezier with length preservation), LOD fade by rank, >= 1 px width
+//   curved, tapered blade (quadratic Bezier with length preservation), LOD fade by rank, >= 1 px width;
+//   three blade kinds share one draw: grass blades, white-clover leaflets, lawn daisies
 // Fragment stage: per-blade colour, root AO, rounded cross-section normal, far-field normal blend,
 //   thin-leaf translucency in RE_Direct (back light & forward scattering, shadowed like the light itself).
+// No discard / alpha anywhere, so early-z stays effective (tiles are submitted front to back).
+//
+// Texture units used by this material besides three's own (shadow maps, env map, DFG LUT):
+//   uHeightTex, uSurfaceTex, uSurfaceTex2 (GroundTextures) + uGrassMask  = 4.
 import * as THREE from 'three';
 import { SURFACE_REF } from '../core/config';
 import { GROUND_GLSL, type GroundUniforms } from './GroundTextures';
@@ -112,7 +117,7 @@ uniform vec3 uColWorn;
 uniform vec3 uColClover;
 uniform vec3 uColSoil;
 uniform vec4 uLook;
-varying vec4 vGrassA;   // t, side, ao, clover
+varying vec4 vGrassA;   // t, side, ao, kind (0 grass, 1 clover, 2 daisy)
 varying vec3 vGrassCol; // linear albedo
 varying vec4 vGrassB;   // roughness, translucency, far blend, unused
 varying vec3 vGrassRound; // view-space cross-section rounding (added after the double-side flip)
@@ -205,7 +210,7 @@ const VERT_MAIN = /* glsl */ `
   vec2 gFdir = gS2.gb * 2.0 - 1.0;
   float gFl = length(gFdir);
   gFdir = gFl > 0.08 ? gFdir / gFl : gFace;
-  float gFa = (gB(gH3, 0) - 0.5) * 0.7;
+  float gFa = (gB(gH3, 0) - 0.5) * 0.95;
   float gCa = cos(gFa);
   float gSa = sin(gFa);
   vec2 gFdirB = vec2(gFdir.x * gCa - gFdir.y * gSa, gFdir.x * gSa + gFdir.y * gCa);
@@ -303,7 +308,9 @@ const VERT_MAIN = /* glsl */ `
   gWp = mix(gWp, gT < 0.42 ? 0.1 : pow(sin(3.14159265 * gLeafT), 0.55), gClover);
   // daisy: thin stalk, camera-facing head on the top segments
   gWp = mix(gWp, gT < 0.55 ? 0.1 : 1.0, gFlower);
-  vec3 gPos = gSpine + gSv * (gSide * 0.5 * gW * gWp);
+  // pressed blades form a mat: our blade count is ~10x below a real lawn's, so widen them to hide the soil
+  float gMatW = 1.0 + 1.2 * gFlat * smoothstep(0.5, 1.2, gTheta) * (1.0 - gLeafy);
+  vec3 gPos = gSpine + gSv * (gSide * 0.5 * gW * gWp * gMatW);
   vec3 objectNormal = normalize(cross(gTan, gSv));
 
   // ---- appearance ----
@@ -328,7 +335,7 @@ const VERT_MAIN = /* glsl */ `
   // flattened lawn: lighter, and a view-dependent sheen (blades lying away from the viewer look lighter)
   float gAway = dot(gFdir, -gToCam);
   float gSheen = gFlat * uLook.y;
-  gCol = gCol * (1.0 + gSheen * (0.14 + 0.3 * gAway)) + gSheen * (0.35 + 0.65 * max(gAway, 0.0)) * vec3(0.026, 0.034, 0.036);
+  gCol = gCol * (1.0 + gSheen * (0.08 + 0.2 * gAway)) + gSheen * (0.3 + 0.7 * max(gAway, 0.0)) * vec3(0.022, 0.03, 0.034);
   float gAoMin = mix(0.3, 0.75, max(gFlat, 1.0 - smoothstep(0.2, 0.9, gCover)));
   gAoMin = mix(gAoMin, 0.65, gLeafy);
   float gAo = mix(mix(1.0, gAoMin, uLook.z), 1.0, pow(gT, 0.75));
