@@ -1,0 +1,283 @@
+// GLSL for the terrain: CDLOD vertex morph + height displacement (shared by the colour and shadow passes) and the
+// per-pixel ground material (injected into MeshStandardMaterial so three's lights, shadows, fog, env map apply).
+// Owner: terrain-render.
+import { GROUND_GLSL } from './GroundTextures';
+import { SURROUND_BLEND, SURROUND_GLSL } from './terrainSurround';
+
+/** Vertex-side declarations: ground sampling, surroundings, CDLOD morph. */
+export function terrainVertexPars(levels: number): string {
+  return /* glsl */ `
+${GROUND_GLSL}
+${SURROUND_GLSL}
+#define TERRAIN_LEVELS ${levels}
+attribute vec4 aNode;                 // x0, z0, size, level
+uniform vec3 uTerrainCam;             // camera position (morph distances; y relative to the y=0 reference plane)
+uniform vec2 uTerrainMorph[TERRAIN_LEVELS];
+uniform float uTerrainGridN;
+
+uniform sampler2D uGroundDetailTex;
+// height (x) and gradient (yz) of the rendered ground; gradient from the mip-mapped detail map at a mip level
+// matching the vertex spacing (smooth normals for coarse vertices, 2 taps per vertex)
+vec3 terrainHeightGrad(vec2 p, float lod) {
+  vec2 uv = groundUV(p);
+  float hIn = textureLod(uHeightTex, uv, 0.0).r;   // clamp-to-edge outside the garden
+  vec2 gIn = textureLod(uGroundDetailTex, uv, lod).xy;
+  float dOut = gardenOutsideDist(p);
+  if (dOut <= 0.0) return vec3(hIn, gIn);
+  float t = smoothstep(0.0, ${SURROUND_BLEND.toFixed(2)}, dOut);
+  return vec3(mix(hIn, surroundFreeHeight(p), t), surroundFreeGrad(p) * t);
+}
+
+// morphed world xz of this vertex (xy) and the node's vertex spacing (z)
+vec3 terrainMorphXZ(out float morphK) {
+  float spacing = aNode.z / uTerrainGridN;
+  vec2 g = position.xz;
+  vec2 p = aNode.xy + g * spacing;
+  vec2 d = p - uTerrainCam.xz;
+  float dist = sqrt(dot(d, d) + uTerrainCam.y * uTerrainCam.y);
+  vec2 m = uTerrainMorph[int(aNode.w + 0.5)];
+  morphK = clamp((dist - m.x) * m.y, 0.0, 1.0);
+  p -= mod(g, 2.0) * spacing * morphK;
+  return vec3(p, spacing);
+}
+`;
+}
+
+/** Computes tXZ, tH, tN (world) for this vertex. */
+export const TERRAIN_VERTEX_MAIN = /* glsl */ `
+  float tMorphK;
+  vec3 tMorph = terrainMorphXZ(tMorphK);
+  vec2 tXZ = tMorph.xy;
+  vec3 tHG = terrainHeightGrad(tXZ, log2(max(tMorph.z * 50.0, 1.0)));
+  float tH = tHG.x;
+  vec3 tN = normalize(vec3(-tHG.y, 1.0, -tHG.z));
+`;
+
+export const TERRAIN_FRAGMENT_PARS = /* glsl */ `
+${GROUND_GLSL}
+${SURROUND_GLSL}
+uniform sampler2D uGroundDetailTex;
+uniform highp sampler2DArray uMatA;
+uniform highp sampler2DArray uMatB;
+uniform float uTileInv[5];
+uniform vec4 uTerrainMisc;      // x: debug view, y: micro-normal strength, z: height-blend contrast, w: blend depth
+uniform vec4 uTerrainLook;      // x: albedo gain, y: wet darkening, z: cavity AO strength, w: stripe strength
+varying vec2 vTerrainXZ;
+varying vec3 vTerrainN;
+varying float vTerrainLevel;
+varying float vTerrainMorphK;
+
+const mat2 TR_ROT = mat2(0.7986355, 0.6018150, -0.6018150, 0.7986355);
+
+// One layer, two decorrelated taps (rotated + rescaled) blended by a macro mask with height awareness.
+void terrainSampleLayer(int L, vec2 xz, vec2 dx, vec2 dy, float mask, out vec4 A, out vec4 B) {
+  float inv = uTileInv[L];
+  float fl = float(L);
+  vec2 uv1 = xz * inv + vec2(0.137, 0.71) * fl;
+  vec4 a1 = textureGrad(uMatA, vec3(uv1, fl), dx * inv, dy * inv);
+  vec4 b1 = textureGrad(uMatB, vec3(uv1, fl), dx * inv, dy * inv);
+  float s2 = inv * 0.578;
+  vec2 uv2 = (TR_ROT * xz) * s2 + vec2(0.43, 0.29) + vec2(0.31, 0.17) * fl;
+  vec2 dx2 = (TR_ROT * dx) * s2, dy2 = (TR_ROT * dy) * s2;
+  vec4 a2 = textureGrad(uMatA, vec3(uv2, fl), dx2, dy2);
+  vec4 b2 = textureGrad(uMatB, vec3(uv2, fl), dx2, dy2);
+  // the rotated tap's tangent normal is in rotated texture space: bring it back to world xz
+  vec2 n2 = b2.xy * 2.0 - 1.0;
+  n2 = n2 * TR_ROT;   // = transpose(TR_ROT) * n2
+  b2.xy = n2 * 0.5 + 0.5;
+  float t = clamp((mask - 0.5) * 6.0 + (a2.a - a1.a) * 0.8 + 0.5, 0.0, 1.0);
+  A = mix(a1, a2, t);
+  B = mix(b1, b2, t);
+}
+`;
+
+/** Replaces <map_fragment>: computes the whole ground surface into tAlbedo/tRough/tAO/tNormalW. */
+export const TERRAIN_FRAGMENT_MAIN = /* glsl */ `
+  vec2 xz = vTerrainXZ;
+  vec2 dxz = dFdx(xz);
+  vec2 dyz = dFdy(xz);
+  vec2 guv = groundUV(xz);
+  float dOut = gardenOutsideDist(xz);
+  vec4 S = texture2D(uSurfaceTex, guv);
+  vec4 S2 = texture2D(uSurfaceTex2, guv);
+  vec4 D = texture2D(uGroundDetailTex, guv);
+  vec4 N1 = texture(uMatB, vec3(xz * (1.0 / 14.0), 5.0));
+  vec4 N2 = texture(uMatB, vec3(xz * (1.0 / 3.3) + 0.5, 5.0));
+  float inside = 1.0 - smoothstep(0.0, 0.3, dOut);
+  if (inside < 1.0) {
+    // neighbours' ground beyond the fence: lawn with a few worn patches, a weedy soil strip along the fence
+    float strip = 1.0 - smoothstep(0.2, 0.8, dOut + (N2.r - 0.5) * 0.9);
+    // explicit gradients: this branch is non-uniform along the garden edge
+    vec4 N3 = textureGrad(uMatB, vec3(xz * (1.0 / 37.0) + 0.27, 5.0), dxz * (1.0 / 37.0), dyz * (1.0 / 37.0));
+    float worn = smoothstep(0.68, 0.8, N3.r + (N2.a - 0.5) * 0.25) * smoothstep(2.0, 5.0, dOut);
+    float gO = (1.0 - strip * 0.75) * (1.0 - worn * 0.6) * (0.9 + 0.1 * N1.g);
+    vec4 So = vec4(gO, 0.0, (1.0 - gO) * 0.2, 0.4);
+    vec4 S2o = vec4(0.0, 0.5, 0.5, 0.14 + 0.1 * N1.r);
+    vec3 nv = normalize(vTerrainN);
+    vec4 Do = vec4(-nv.x / nv.y, -nv.z / nv.y, 0.0, 0.0);
+    S = mix(So, S, inside);
+    S2 = mix(S2o, S2, inside);
+    D = mix(Do, D, inside);
+  }
+  float grass = S.r;
+  float gravelT = S.g * 0.04;
+  float looseT = S.b * 0.03;
+  float comp = S.a;
+  float flatG = S2.r;
+  float wet = S2.a;
+  float dig = D.z;
+  float cav = D.w;
+
+  // ---- layer weights from the simulated surface state
+  float wGrav = smoothstep(0.0008, 0.013, gravelT);
+  float lawn = smoothstep(0.55, 0.95, grass);
+  float worn = smoothstep(0.03, 0.45, grass) * (1.0 - lawn);
+  float soil = max(1.0 - lawn - worn, 0.0);
+  float looseAmt = smoothstep(0.0015, 0.012, looseT);
+  looseAmt = max(looseAmt, clamp(dig / 0.012, 0.0, 1.0) * 0.8);
+  looseAmt *= 1.0 - 0.6 * smoothstep(0.5, 1.0, comp);
+  float keep = 1.0 - wGrav;
+  if (uTerrainMisc.x > 8.5) { wGrav = 0.0; lawn = 0.0; worn = 0.0; soil = 0.0; keep = 0.0; }
+  float wl[5];
+  wl[0] = soil * (1.0 - looseAmt) * keep;
+  wl[1] = soil * looseAmt * keep;
+  wl[2] = wGrav;
+  wl[3] = lawn * keep;
+  wl[4] = worn * keep;
+
+  // ---- sample active layers, height-blend
+  float mask = N2.b * 0.6 + N1.a * 0.4;
+  vec4 la[5];
+  vec4 lb[5];
+  float sc[5];
+  float smax = -1.0;
+  for (int L = 0; L < 5; L++) {
+    sc[L] = -1.0;
+    la[L] = vec4(0.0);
+    lb[L] = vec4(0.5, 0.5, 1.0, 1.0);
+    if (wl[L] < 0.004) continue;
+    terrainSampleLayer(L, xz, dxz, dyz, mask, la[L], lb[L]);
+    sc[L] = wl[L] + la[L].a * uTerrainMisc.z * min(wl[L] * 3.0, 1.0);
+    smax = max(smax, sc[L]);
+  }
+  float floorS = smax - uTerrainMisc.w;
+  vec4 accA = vec4(0.0);
+  vec4 accB = vec4(0.0);
+  float accW = 0.0;
+  for (int L = 0; L < 5; L++) {
+    float b = max(sc[L] - floorS, 0.0);
+    accA += la[L] * b;
+    accB += lb[L] * b;
+    accW += b;
+  }
+  accA /= max(accW, 1e-5);
+  accB /= max(accW, 1e-5);
+  vec3 albedo = accA.rgb;
+  float hMicro = accA.a;
+  vec2 nxy = accB.xy * 2.0 - 1.0;
+  float rough = accB.z;
+  float ao = accB.w;
+
+  float lawnW = (wl[3] + 0.5 * wl[4]);
+  float soilW = wl[0] + wl[1];
+  // dielectric specular strength (MeshPhysical specularIntensity, scales F0 and F90): dry porous soil is dull
+  float tSpec = (wl[0] * 0.34 + wl[1] * 0.22 + wl[2] * 0.6 + wl[3] * 0.4 + wl[4] * 0.3)
+              / max(wl[0] + wl[1] + wl[2] + wl[3] + wl[4], 1e-4);
+
+  // ---- macro variation (breaks tiling, adds life at distance)
+  float mac = N1.r - 0.5;
+  float mac2 = N2.g - 0.5;
+  albedo *= uTerrainLook.x * (1.0 + 0.24 * mac + 0.12 * mac2);
+  vec3 lush = vec3(0.82, 1.0, 0.78);
+  vec3 dry = vec3(1.22, 1.1, 0.72);
+  albedo *= mix(vec3(1.0), mix(lush, dry, smoothstep(0.3, 0.75, N1.g)), lawnW * 0.55);
+  albedo *= mix(vec3(1.0), vec3(1.06, 0.98, 0.92), soilW * smoothstep(0.4, 0.8, N1.b) * 0.8);
+  // mowing stripes (garden: east-west passes, neighbours: north-south)
+  float stripeC = inside > 0.5 ? xz.y : xz.x;
+  float stripe = smoothstep(-0.25, 0.25, sin(stripeC * 3.14159 / 0.85));
+  albedo *= 1.0 + lawnW * (stripe - 0.5) * uTerrainLook.w;
+  // flattened grass shows lighter, yellower, slightly glossy blade backs
+  albedo = mix(albedo, albedo * vec3(1.32, 1.24, 0.86), flatG * lawnW * 0.75);
+  rough -= flatG * lawnW * 0.12;
+  // compaction: the driving line darkens and polishes
+  albedo *= 1.0 - 0.1 * comp * soilW;
+  rough -= 0.1 * comp * soilW * (1.0 - looseAmt);
+  tSpec += 0.12 * comp * soilW * (1.0 - looseAmt);
+  // dug below the pristine surface: subsoil is darker, redder and holds moisture
+  float dug = smoothstep(0.004, 0.03, -dig) * keep * (1.0 - lawnW);
+  albedo *= mix(vec3(1.0), vec3(0.94, 0.9, 0.87), dug);
+  wet = clamp(wet + dug * wet * 0.5, 0.0, 1.0);
+
+  // ---- wetness: darker, glossier, smoother mud; water pools in rut floors
+  float wetS = smoothstep(0.22, 0.85, wet);
+  float porosity = mix(1.0, 0.35, wGrav) * mix(1.0, 0.55, lawnW);
+  albedo *= 1.0 - uTerrainLook.y * wetS * porosity;
+  float wetRough = mix(0.55, 0.36, smoothstep(0.6, 1.0, wet));
+  rough = mix(rough, min(rough, wetRough), wetS * mix(1.0, 0.4, lawnW));
+  float microK = 1.0 - 0.6 * wetS * keep * (1.0 - lawnW);
+  // standing water only where it is very wet AND locally concave (rut floors, tyre scoops), filling the
+  // micro-relief from the bottom up
+  float pool = smoothstep(0.7, 0.98, wet) * clamp(-cav / 0.003 - dig / 0.08, 0.0, 1.0);
+  float water = clamp(pool * 1.5 - hMicro, 0.0, 1.0) * (1.0 - lawnW);
+  albedo *= 1.0 - 0.3 * water;
+  rough = mix(rough, 0.03, water);
+  // wet films: F0 of water ~0.02 => specularIntensity ~0.5-0.6 (three scales F90 with it too)
+  tSpec = mix(tSpec, 0.6, max(wetS * mix(1.0, 0.5, lawnW), water));
+  microK *= 1.0 - water;
+
+  // ---- cavity occlusion (rut floors, hoof prints of the tyres), slight crest lift
+  ao *= clamp(1.0 + cav * uTerrainLook.z, 0.45, 1.0);
+  albedo *= 1.0 + clamp(cav * 6.0, 0.0, 0.06);
+
+  // ---- normal: macro (live height field) + micro (material), UDN-style
+  vec3 Nm = normalize(vec3(-D.x, 1.0, -D.y));
+  vec3 Tm = normalize(vec3(1.0, D.x, 0.0));
+  vec3 Bm = normalize(vec3(0.0, D.y, 1.0));
+  nxy *= uTerrainMisc.y * microK;
+  vec3 nT = vec3(nxy, sqrt(max(1.0 - dot(nxy, nxy), 0.04)));
+  vec3 tNormalW = normalize(Tm * nT.x + Bm * nT.y + Nm * nT.z);
+  // specular anti-aliasing: normal variance within the pixel footprint raises roughness
+  vec3 nfw = fwidth(tNormalW);
+  rough = clamp(rough + 0.6 * max(max(nfw.x, nfw.y), nfw.z), 0.03, 1.0);
+
+  vec3 tAlbedo = clamp(albedo, 0.0, 1.0);
+  float tRough = rough;
+  float tAO = clamp(ao, 0.0, 1.0);
+
+  if (uTerrainMisc.x > 0.5) {
+    int dbg = int(uTerrainMisc.x + 0.5);
+    if (dbg == 1) {
+      int lv = int(vTerrainLevel + 0.5);
+      vec3 lc = lv == 0 ? vec3(1.0, 0.2, 0.2) : lv == 1 ? vec3(1.0, 0.7, 0.1) : lv == 2 ? vec3(0.9, 1.0, 0.1)
+              : lv == 3 ? vec3(0.2, 1.0, 0.3) : lv == 4 ? vec3(0.1, 0.8, 1.0) : lv == 5 ? vec3(0.3, 0.3, 1.0)
+              : lv == 6 ? vec3(0.8, 0.3, 1.0) : vec3(1.0);
+      tAlbedo = lc * mix(0.35, 1.0, 1.0 - vTerrainMorphK);
+    } else if (dbg == 2) {
+      tAlbedo = tNormalW * 0.5 + 0.5;
+    } else if (dbg == 3) {
+      tAlbedo = vec3(soilW, lawnW, wGrav);
+    } else if (dbg == 4) {
+      tAlbedo = vec3(tRough);
+    } else if (dbg == 5) {
+      tAlbedo = vec3(tSpec);
+    } else if (dbg == 6) {
+      tAlbedo = vec3(tAO);
+    } else if (dbg == 7) {
+      tAlbedo = vec3(clamp(-dig / 0.03, 0.0, 1.0), clamp(dig / 0.015, 0.0, 1.0), clamp(-cav / 0.01, 0.0, 1.0));
+    }
+  }
+  diffuseColor.rgb = tAlbedo;
+`;
+
+export const TERRAIN_AO_FRAGMENT = /* glsl */ `
+  {
+    float dotNVao = saturate(dot(geometryNormal, geometryViewDir));
+    reflectedLight.indirectDiffuse *= tAO;
+    float specOcc = saturate(pow(dotNVao + tAO, exp2(-16.0 * material.roughness - 1.0)) - 1.0 + tAO);
+    reflectedLight.indirectSpecular *= specOcc;
+    // micro-shadowing: crevices also lose some direct light
+    float micro = mix(1.0, tAO, 0.55);
+    reflectedLight.directDiffuse *= micro;
+    reflectedLight.directSpecular *= micro;
+  }
+`;
