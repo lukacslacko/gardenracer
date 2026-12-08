@@ -70,6 +70,10 @@ export class LapTimer {
   private readonly prevQ = new Float64Array([0, 0, 0, 1]);
   private hasPrevQ = false;
   private readonly pose: GhostPose = { x: 0, y: 0, z: 0, qx: 0, qy: 0, qz: 0, qw: 1 };
+  /** car position at the last tick (the ghost hides while it sits right on the car) */
+  private carX = 0;
+  private carZ = 0;
+  private ghostHidden = false;
 
   constructor() {
     for (let i = 0; i < 4; i++) this.crossings.push({ gate: 0, tau: 0, sign: 1 });
@@ -140,6 +144,8 @@ export class LapTimer {
       this.storePrevQ(quat);
       return;
     }
+    this.carX = pos.x;
+    this.carZ = pos.z;
     const lapBefore = s.lapTime;
     if (s.running) s.lapTime += dt;
 
@@ -210,6 +216,13 @@ export class LapTimer {
     p.qy = qy / l;
     p.qz = qz / l;
     p.qw = qw / l;
+    // a translucent double exactly on top of the car only looks like a glitch: hide it while overlapping
+    const d = Math.hypot(p.x - this.carX, p.z - this.carZ);
+    if (this.ghostHidden ? d < 0.42 : d < 0.26) {
+      this.ghostHidden = true;
+      return null;
+    }
+    this.ghostHidden = false;
     return p;
   }
 

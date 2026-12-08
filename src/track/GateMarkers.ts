@@ -62,7 +62,8 @@ export class GateMarkers {
   private track: TrackDef | null = null;
   private ends: EndInfo[] = [];
   private states = new Int8Array(MAX_GATES).fill(-1);
-  private lastKey = '';
+  /** lap state the markers currently show: running * 1000 + nextGate (-1 = needs refresh) */
+  private lastKey = -1;
   private heightT = 0;
   private lastVersion = -1;
 
@@ -233,7 +234,7 @@ export class GateMarkers {
   setTrack(t: TrackDef | null): void {
     this.track = t && t.gates.length ? t : null;
     this.build();
-    this.lastKey = '';
+    this.lastKey = -1;
     this.states.fill(-1);
   }
 
@@ -243,7 +244,7 @@ export class GateMarkers {
     const t = this.track;
     if (!t) return;
     // gate states from the lap
-    const key = `${lap.running ? 1 : 0}|${lap.nextGate}`;
+    const key = (lap.running ? 1000 : 0) + lap.nextGate;
     if (key !== this.lastKey) {
       this.lastKey = key;
       this.applyStates(lap);
@@ -306,7 +307,8 @@ export class GateMarkers {
       const sz = az + (bz - az) * tt;
       const o = isA ? oa : ob;
       if (o && (o.kind === 'tree' || o.kind === 'lamp')) {
-        const r = o.radius + (o.kind === 'lamp' ? 0.012 : 0.016);
+        // a little looser than the collision radius: bark / paint is never exactly the collision cylinder
+        const r = o.radius + (o.kind === 'lamp' ? 0.012 : 0.022);
         return {
           gate: gi, ring: true, x: o.x, z: o.z, ringR: r,
           hx: o.x + dx * r, hz: o.z + dz * r, dx, dz,

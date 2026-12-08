@@ -2,23 +2,29 @@
 // which the player draws gates between obstacles, plus track management (new / duplicate / delete / rename /
 // import / export / activate). Owner: track agent.
 //
-// Keys while open: M / Esc close · V select · G add gate · F flip · Shift+F either-way · Del delete ·
-// Ctrl+Z / Ctrl+Shift+Z undo/redo · [ ] previous/next gate · 0 fit · +/- zoom · L labels · Alt = no snapping.
-// The game keeps running (and rendering) underneath; Game disables driving input through onOpenChange.
+// Keys while open: M / Esc close · Enter race this track (activate + close) · V select · G add gate · F flip ·
+// Shift+F either-way · Del delete · Ctrl+Z / Ctrl+Shift+Z undo/redo · [ ] previous/next gate · 0 fit · +/- zoom ·
+// L labels · Alt = free point (no snapping) · Space/right/middle drag = pan · wheel = zoom.
+// Mouse: Add tool = click-click (or press-drag-release) between two anchors; Select tool = click a gate, drag its
+// ends to re-anchor, double-click flips it, drag empty map to pan. Gate list: drag to reorder, per-row actions.
+// The game keeps running (and rendering) underneath — autopilot demos keep driving and the car marker / ruts update
+// live; Game disables driving input through onOpenChange. Edits are saved immediately; edits of the active track are
+// pushed to the game at once via onTrackChanged (LapTimer + GateMarkers rebuild, the running lap restarts).
+// Programmatic hooks for tests/tools: open/close/toggle, selectTrack(id), addGateAt(ax,az,bx,bz), activate().
 import { WORLD } from '../core/config';
 import { bus } from '../core/events';
 import type { GateEndpoint, TrackDef } from '../core/types';
 import type { GroundSim } from '../ground/GroundSim';
-import { OBSTACLE_BY_ID, OBSTACLES, type Obstacle } from '../world/layout';
+import { GARDEN_GATE, OBSTACLE_BY_ID, OBSTACLES, type Obstacle } from '../world/layout';
 import { EDITOR_CSS, ICONS } from './editorStyles';
 import { GroundMap } from './GroundMap';
 import {
   COLORS, drawBoard, drawCar, drawGate, drawObstacleRing, drawObstacles, drawRoute, routeSpline, toSX, toSY, toWX, toWZ,
   type MapView,
 } from './mapDraw';
-import { clearRecord, getRecord } from './records';
+import { clearRecord, decodeGhost, getRecord } from './records';
 import {
-  CAR_WIDTH, clampToGarden, cloneTrack, FENCE_ANCHOR, gateLabel, gateName, gateOpening, inferDir, obstacleSurfaceDist,
+  CAR_WIDTH, clampToGarden, cloneTrack, FENCE_ANCHOR, gateLabel, gateName, gateOpening, inferDir, obstacleSurfaceDist, projectToFence,
   refreshAutoDirs, snapPoint, validateTrack, type GateOpening, type SnapResult, type TrackGate, type TrackIssue,
 } from './trackGeom';
 import type { TrackStore } from './TrackStore';
@@ -28,7 +34,8 @@ type Hover =
   | { kind: 'none' }
   | { kind: 'end'; gate: number; end: 'a' | 'b' }
   | { kind: 'gate'; gate: number }
-  | { kind: 'obstacle'; o: Obstacle };
+  | { kind: 'obstacle'; o: Obstacle }
+  | { kind: 'fence'; gardenGate: boolean };
 type Drag =
   | { kind: 'pan'; sx: number; sy: number; cx: number; cz: number; moved: boolean; clickGate: number }
   | { kind: 'end'; gate: number; end: 'a' | 'b'; before: string; moved: boolean; sx: number; sy: number }
@@ -93,6 +100,9 @@ export class TrackEditor {
   private issues: TrackIssue[] = [];
   private levels: Array<'ok' | 'warn' | 'error'> = [];
   private readonly route: number[] = [];
+  /** best-lap racing line (x,z pairs) from the stored ghost, or null */
+  private bestLine: Float32Array | null = null;
+  private bestLineFor = '';
   private routeLen = 0;
   private sel = -1;
   private tool: Tool = 'select';
@@ -138,6 +148,13 @@ export class TrackEditor {
     });
     bus.on('carReset', () => {
       this.liveNext = 0;
+    });
+    // new best laps (set while the planner is open over a running autopilot) refresh list, stats and best line
+    store.onChange(() => {
+      if (!this.isOpen || !this.root) return;
+      this.loadBestLine();
+      this.renderTrackList();
+      this.renderStats();
     });
   }
 
@@ -269,7 +286,28 @@ export class TrackEditor {
     this.undoStack = [];
     this.redoStack = [];
     this.recompute();
+    this.loadBestLine();
     if (this.root) this.renderPanels();
+  }
+
+  /** Racing line of the stored best lap (decoded from the ghost), shown faintly on the map. */
+  private loadBestLine(): void {
+    const t = this.track;
+    const rec = t ? getRecord(t) : null;
+    const key = t && rec?.ghost ? `${t.id}|${rec.date}|${rec.sig}` : '';
+    if (key === this.bestLineFor) return;
+    this.bestLineFor = key;
+    this.bestLine = null;
+    if (!rec?.ghost) return;
+    const g = decodeGhost(rec.ghost);
+    if (!g) return;
+    const n = rec.ghost.n;
+    const xz = new Float32Array(n * 2);
+    for (let i = 0; i < n; i++) {
+      xz[i * 2] = g[i * 7];
+      xz[i * 2 + 1] = g[i * 7 + 2];
+    }
+    this.bestLine = xz;
   }
 
   private recompute(): void {
@@ -490,6 +528,8 @@ export class TrackEditor {
           <span class="tp-sw" style="background:#4e3d2e"></span><span>Packed</span>
           <span class="tp-sw" style="background:#a9a294"></span><span>Gravel</span>
           <span class="tp-sw" style="background:#3c4c55"></span><span>Water</span>
+          <span class="tp-sw" style="height:3px;background:#ff8040"></span><span>Best-lap line</span>
+          <span class="tp-sw" style="height:0;border-top:2px dotted #fff"></span><span>Gate order</span>
         </div>
         <div class="tp-foot"></div>
       </div>
@@ -1124,7 +1164,14 @@ export class TrackEditor {
         }
       }
     }
-    return bo ? { kind: 'obstacle', o: bo } : { kind: 'none' };
+    if (bo) return { kind: 'obstacle', o: bo };
+    const f = projectToFence(wx, wz);
+    const outside = wx < WORLD.minX || wx > WORLD.maxX || wz < WORLD.minZ || wz > WORLD.maxZ;
+    if (outside || f.dist < Math.max(0.12, 6 / v.scale)) {
+      const gardenGate = Math.abs(f.z - WORLD.maxZ) < 0.1 && f.x > GARDEN_GATE.x0 && f.x < GARDEN_GATE.x1;
+      return { kind: 'fence', gardenGate };
+    }
+    return { kind: 'none' };
   }
 
   private readonly onPointerDown = (e: PointerEvent): void => {
@@ -1265,6 +1312,8 @@ export class TrackEditor {
       }
     } else if (this.hover.kind === 'obstacle') {
       html = `${esc(this.hover.o.name)}<small>${KIND_LABEL[this.hover.o.kind] ?? ''}</small>`;
+    } else if (this.hover.kind === 'fence') {
+      html = this.hover.gardenGate ? 'Garden gate<small>closed · part of the fence</small>' : 'Fence<small>gate ends can be tied to it</small>';
     } else if (this.hover.kind === 'gate' && t) {
       const g = t.gates[this.hover.gate];
       html = `${this.hover.gate === 0 ? 'Start / finish' : `Gate ${this.hover.gate}`}<small>${esc(gateLabel(g))} · gap ${fmtM(Math.max(0, this.openings[this.hover.gate]?.width ?? 0))}</small>`;
@@ -1444,6 +1493,7 @@ export class TrackEditor {
     if (this.hover.kind === 'obstacle' && this.tool === 'select') drawObstacleRing(ctx, v, this.hover.o, 'rgba(255,255,255,0.7)', 1.5);
 
     if (t) {
+      if (this.bestLine && t.gates.length > 1) this.drawBestLine(ctx);
       drawRoute(ctx, v, this.route, this.time);
       const isActive = this.store.activeId === t.id;
       for (let i = t.gates.length - 1; i >= 0; i--) {
@@ -1521,6 +1571,29 @@ export class TrackEditor {
     if (this.labels) this.drawLabels(ctx);
     if (this.car.valid) drawCar(ctx, v, this.car.x, this.car.z, this.car.yaw, this.time);
     this.zoomEl.textContent = `${(v.scale / this.fitScale).toFixed(1)}×`;
+  }
+
+  private drawBestLine(ctx: CanvasRenderingContext2D): void {
+    const l = this.bestLine!;
+    const v = this.view;
+    const n = l.length / 2;
+    ctx.save();
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    for (let i = 0; i < n; i++) {
+      const x = toSX(v, l[i * 2]);
+      const y = toSY(v, l[i * 2 + 1]);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.strokeStyle = 'rgba(20,10,0,0.35)';
+    ctx.lineWidth = 4;
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(255,128,64,0.85)';
+    ctx.lineWidth = 1.8;
+    ctx.stroke();
+    ctx.restore();
   }
 
   private dot(ctx: CanvasRenderingContext2D, x: number, z: number, color: string): void {
