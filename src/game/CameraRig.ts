@@ -519,7 +519,7 @@ export class CameraRig {
     this.speedSm += (vh - this.speedSm) * damp(2.5, dt);
 
     // look into the turn (steer right -> look right = negative yaw)
-    const lookT = clamp(-s.steer * 0.11 + s.angularVelocity.y * 0.05, -0.3, 0.3) * (this.sub === 0 ? 1 : 0.5);
+    const lookT = clamp(-s.steer * 0.11 + this.yawRateSm * 0.05, -0.3, 0.3) * (this.sub === 0 ? 1 : 0.5);
     this.cockLook += (lookT - this.cockLook) * damp(4.5, dt);
 
     // neck stabilisation: partially level pitch / roll (only while the car is roughly upright)
