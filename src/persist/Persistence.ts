@@ -190,6 +190,7 @@ async function gzip(data: Uint8Array<ArrayBuffer>, urgent: boolean): Promise<Arr
     const cs = new CompressionStream('gzip');
     const writer = cs.writable.getWriter();
     const result = new Response(cs.readable).arrayBuffer();
+    result.catch(() => undefined); // a failed write rejects this too; handled via the outer try
     const CHUNK = 1 << 18;
     for (let off = 0; off < data.byteLength; off += CHUNK) {
       await writer.write(data.subarray(off, Math.min(data.byteLength, off + CHUNK)));
