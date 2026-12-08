@@ -24,6 +24,8 @@ export const HUD_CSS = /* css */ `
   -webkit-font-smoothing: antialiased;
 }
 .gr-hud.gr-night { --gr-text: #e3e8de; --gr-dim: rgba(222, 230, 216, 0.56); --gr-faint: rgba(222, 230, 216, 0.32); --gr-line: rgba(255, 255, 255, 0.1); }
+.gr-hud.gr-lowfx { --gr-glass-a: rgba(26, 32, 28, 0.78); --gr-glass-b: rgba(10, 13, 12, 0.7); }
+.gr-hud.gr-lowfx *, .gr-hud.gr-lowfx .gr-layer { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
 .gr-hud * { box-sizing: border-box; }
 .gr-hud svg { display: block; }
 .gr-panel {

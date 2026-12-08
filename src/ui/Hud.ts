@@ -40,8 +40,17 @@ export class Hud {
   onAction: ((a: GameAction) => void) | null = null;
   /** Quality preset chosen in settings (Game.setQuality reloads the page). */
   onQuality: ((level: QualityLevel) => void) | null = null;
-  /** Current quality preset (shown in settings). */
-  qualityLevel: QualityLevel | null = null;
+  private quality: QualityLevel | null = null;
+
+  /** Current quality preset (shown in settings; 'low' also drops the HUD's backdrop blur). */
+  get qualityLevel(): QualityLevel | null {
+    return this.quality;
+  }
+
+  set qualityLevel(q: QualityLevel | null) {
+    this.quality = q;
+    setClass(this.el, 'gr-lowfx', q === 'low');
+  }
 
   private readonly speedo: Speedometer;
   private readonly lapPanel: LapPanel;
