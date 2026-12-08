@@ -1,0 +1,109 @@
+// Ground-sim self test (owner: ground-sim). Runs inside the page via scripts/ground-probe.mjs:
+//   node scripts/ground-probe.mjs --params "test=1&pause=1" --script scripts/ground-selftest.js
+// Drives a virtual car (window.__gp.vcar, independent of the physics module) and checks volume conservation,
+// rut/berm formation, ejecta kinematics, robustness against garbage input, cost, persistence round trip and
+// step-size independence. The probe exits with code 1 when `ok` is false.
+(async () => {
+  const gp = window.__gp;
+  const game = window.__game;
+  const g = game.ground;
+  const checks = [];
+  const check = (name, ok, value) => checks.push({ name, ok: !!ok, value });
+  const S = () => ({ height: 0, nx: 0, ny: 1, nz: 0, grass: 0, grassFlat: 0, gravel: 0, loose: 0, compaction: 0, wetness: 0, water: 0, mu: 0, rollingResistance: 0, softness: 0 });
+
+  g.reset();
+  g.resetStats();
+  // 1. ruts + berms on the dirt patch, conservation
+  gp.vcar({ path: 'circle', cx: -4.5, cz: -4.2, r: 2.3, dir: 1, speed: 5, seconds: 20, spin: 0.3, slide: 0.3 });
+  const prof = gp.profile(-4.5 + 2.3 - 0.4, -4.2, -4.5 + 2.3 + 0.4, -4.2, 40).map((s) => s.d);
+  check('rut depth (mm) < -4', Math.min(...prof) < -4, Math.min(...prof));
+  check('berm height (mm) > 0.5', Math.max(...prof) > 0.5, Math.max(...prof));
+  let bal = g.volumeBalance();
+  check('volume residual < 1e-6 m3', Math.abs(bal.residual) < 1e-6, bal.residual);
+  check('cost: applyWheel avg < 0.05 ms', g.stats.applyWheelMsTotal / g.stats.applyWheelCalls < 0.05, g.stats.applyWheelMsTotal / g.stats.applyWheelCalls);
+  check('cost: tick avg < 0.5 ms', g.stats.tickMs < 0.5, g.stats.tickMs);
+
+  // 2. drift: berm on the outside of the corner
+  gp.vcar({ path: 'circle', cx: -6.2, cz: -3.0, r: 1.2, dir: -1, speed: 3.5, seconds: 10, spin: 1.2, slide: 1.0 });
+  const dp = gp.profile(-6.2 + 1.2 - 0.4, -3.0, -6.2 + 1.2 + 0.4, -3.0, 40).map((s) => s.d);
+  const inner = Math.max(...dp.slice(0, 26));
+  const outer = Math.max(...dp.slice(26));
+  check('drift: outer berm > inner berm', outer > inner, [inner, outer]);
+
+  // 3. ejecta kinematics: wheelspin launch throws dirt backwards and up
+  const rec = [];
+  const orig = g.onEjecta;
+  g.onEjecta = (e) => { rec.push({ ...e }); orig && orig(e); };
+  gp.vcar({ path: 'line', ax: -1.5, az: -6.0, bx: -3.0, bz: -6.0, speed: 1.5, seconds: 0.8, spin: 6 });
+  g.onEjecta = orig;
+  const dirt = rec.filter((e) => e.kind === 'dirt');
+  const vLong = dirt.reduce((a, e) => a - e.vx, 0) / Math.max(1, dirt.length); // heading is -x
+  const vy = dirt.reduce((a, e) => a + e.vy, 0) / Math.max(1, dirt.length);
+  check('launch roost: dirt ejecta emitted', dirt.length > 20, dirt.length);
+  check('launch roost: thrown backwards (m/s < -1)', vLong < -1, vLong);
+  check('launch roost: thrown upwards (m/s > 1)', vy > 1, vy);
+
+  // 4. lawn & gravel
+  gp.vcar({ path: 'line', ax: -1, az: -0.5, bx: -1, bz: 4, speed: 4, seconds: 10, spin: 0.1 });
+  const lawn = g.sample(-1 + 0.18, 1, S());
+  check('lawn flattened in the wheel line', lawn.grassFlat > 0.5, lawn.grassFlat);
+  gp.vcar({ path: 'line', ax: -13, az: 7, bx: -9.5, bz: 7, speed: 4, seconds: 30, spin: 0.2 });
+  const gl = g.sample(-11, 7 + 0.18, S());
+  check('gravel thinned in the wheel line (mm < 20)', gl.gravel < 0.02, gl.gravel * 1000);
+  const mud = g.sample(-5.6, -5.9, S());
+  check('puddle is slippery & draggy', mud.mu < 0.55 && mud.rollingResistance > 0.15, [mud.mu, mud.rollingResistance]);
+
+  // 5. garbage input
+  const c = { wheel: 0, x0: 0, z0: 0, x1: 0, z1: 0, fwdX: 0, fwdZ: -1, width: 0.068, radius: 0.072, load: 10, slipLong: 0, slipLat: 0, speed: 0, omega: 0, dt: 1 / 120 };
+  for (const b of [NaN, Infinity, -Infinity, 1e30, -1e30, 0, -5]) {
+    for (const key of Object.keys(c)) {
+      const cc = { ...c, x0: 13.98, z0: 9.98, x1: 14.0, z1: 10.0 };
+      cc[key] = b;
+      g.applyWheel(cc);
+    }
+  }
+  for (let i = 0; i < 240; i++) {
+    g.applyWheel({ ...c, wheel: 3, x0: 13.9, z0: 0, x1: 13.9, z1: 0, fwdX: 1, fwdZ: 0, slipLong: 60, slipLat: 20, load: 80 });
+    g.tick(1 / 120);
+  }
+  g.deposit(NaN, 0, 1e-6, 'dirt');
+  g.deposit(100, 100, 1e-6, 'dirt', 5);
+  g.deposit(0, 0, Infinity, 'gravel');
+  gp.settle(1);
+  const bad = gp.finiteCheck();
+  check('all fields finite after garbage input', Object.keys(bad).length === 0, bad);
+  bal = g.volumeBalance();
+  check('volume residual after garbage < 1e-6 m3', Math.abs(bal.residual) < 1e-6, bal.residual);
+
+  // 6. persistence round trip
+  const P = game.persistence;
+  const f = g.persistentFields();
+  const snap = {};
+  for (const [k, a] of Object.entries(f)) snap[k] = a.slice();
+  await P.save();
+  g.reset();
+  const loaded = await P.load();
+  let maxErrH = 0;
+  for (let i = 0; i < f.height.length; i++) maxErrH = Math.max(maxErrH, Math.abs(f.height[i] - snap.height[i]));
+  check('persistence: loaded', loaded, loaded);
+  check('persistence: height error < 0.1 mm', maxErrH < 1e-4, maxErrH);
+  check('persistence: compressed size < 1 MB', P.stats.lastSaveBytes < 1e6, P.stats.lastSaveBytes);
+  await P.clear();
+  g.reset();
+  check('persistence: nothing after clear', !(await P.load()), null);
+
+  // 7. step-size independence
+  const net = (sub, every) => {
+    g.reset();
+    gp.vcar({ path: 'circle', cx: -4.5, cz: -4.2, r: 2.3, dir: 1, speed: 8, seconds: 5, spin: 0.3, slide: 0.3, particles: false, sub, every });
+    return g.volumeBalance().net;
+  };
+  const a = net(1, 1);
+  const b = net(4, 1);
+  const d = net(1, 2);
+  check('step independence: 4 substeps within 10 %', Math.abs(b / a - 1) < 0.1, b / a);
+  check('step independence: half-rate calls within 10 %', Math.abs(d / a - 1) < 0.1, d / a);
+  g.reset();
+
+  return { ok: checks.every((x) => x.ok), failed: checks.filter((x) => !x.ok).map((x) => x.name), checks };
+})()

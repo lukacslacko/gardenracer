@@ -4,6 +4,7 @@
 // script returns as { images: { name: dataURL } } into --img-dir.
 //
 //   node scripts/ground-probe.mjs --params "test=1&pause=1" --script probe.js --img-dir shots/ground-sim [--shot out.png]
+//   node scripts/ground-probe.mjs --params "test=1&pause=1" --script scripts/ground-selftest.js   (exit 1 on failure)
 import { createServer } from 'vite';
 import puppeteer from 'puppeteer-core';
 import fs from 'node:fs';
@@ -82,6 +83,7 @@ try {
     delete obj.images;
   }
   console.log('[result] ' + JSON.stringify(obj, null, 1));
+  if (obj && obj.ok === false) failed = true;
   if (shot) {
     await new Promise((r) => setTimeout(r, 700));
     await page.screenshot({ path: path.resolve(shot) });

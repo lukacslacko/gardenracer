@@ -16,7 +16,9 @@
   function vcar(o) {
     const g = window.__game;
     const ground = g.ground;
-    const dt = 1 / 120;
+    const sub = o.sub ?? 1; // applyWheel calls per tick (physics substeps)
+    const every = o.every ?? 1; // or: one applyWheel call every N ticks (coarser physics)
+    const dt = 1 / 120 / sub;
     const wb = 0.36;
     const tr = 0.36;
     const n = Math.round((o.seconds ?? 10) / dt);
@@ -80,6 +82,7 @@
         const outside = o.path === 'circle' ? (turnRight ? left : !left) : false;
         const load = o.path === 'circle' ? load0 + (outside ? dF : -dF) : load0;
         const p = prev[w];
+        if (p && step % every !== every - 1) continue;
         if (p) {
           c.wheel = w;
           c.x0 = p[0];
@@ -94,6 +97,7 @@
           c.slipLat = o.path === 'circle' ? (turnRight ? -sl : sl) : sl;
           c.speed = o.path === 'spin' ? 0 : v;
           c.omega = (c.speed + c.slipLong) / 0.072;
+          c.dt = dt * every;
           const a = performance.now();
           ground.applyWheel(c);
           wheelMs += performance.now() - a;
@@ -101,12 +105,12 @@
           prev[w][1] = z;
         } else prev[w] = [x, z];
       }
-      if (o.tick !== false) {
+      if (o.tick !== false && step % sub === sub - 1) {
         const a = performance.now();
-        ground.tick(dt);
+        ground.tick(dt * sub);
         tickMs += performance.now() - a;
       }
-      if (o.particles !== false && step % 4 === 3) g.particles.update(dt * 4, g.cameraRig.camera, 0);
+      if (o.particles !== false && step % (4 * sub) === 4 * sub - 1) g.particles.update(dt * 4 * sub, g.cameraRig.camera, 0);
     }
     return { steps: n, ms: performance.now() - t0, wheelMsPerTick: wheelMs / n, tickMsPerTick: tickMs / n };
   }
