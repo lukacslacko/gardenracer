@@ -123,6 +123,10 @@ export class Game {
     this.input = new Input(window);
     this.input.onAction = (a) => this.action(a);
     this.hud = new Hud(container);
+    this.hud.onAction = (a) => this.action(a);
+    this.hud.onQuality = (level) => this.setQuality(level);
+    this.hud.qualityLevel = q.level;
+    this.input.vehicle = this.physics.state;
     this.audio = new AudioEngine();
     if (this.params.test) this.audio.setMuted(true);
 

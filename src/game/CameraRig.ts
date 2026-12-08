@@ -1,36 +1,195 @@
-// Camera modes: chase (behind the car), cockpit (sitting in the car), standing (a person in the garden
-// watching the car), orbit (free mouse orbit around the car), top (debug, high above).
-// STUB (owner: camera-input-hud agent).
+// Camera modes:
+//  - chase    cinematic spring-damped follow cam behind the car (drift-aware yaw, speed-dependent distance / FOV,
+//             look-ahead, gentle banking), never inside the fence, trunks, shed, rocks, bushes or the ground.
+//             Sub-view 1 = high chase.
+//  - cockpit  "sitting in the car": rigidly attached at car.cockpitEye (bumps and body roll are felt, slight neck
+//             stabilisation, looks into turns). Sub-view 1 = bumper cam at car.hoodEye.
+//  - standing a spectator at a layout VIEWPOINT tracking the car with human-like lag, zooming in as the car gets far
+//             away (like watching your RC car from the patio). view = 0..N-1 fixed, N = auto (nearest spot with
+//             line of sight, TV-style cuts).
+//  - orbit    mouse / touch / right-stick orbit around the car, wheel / pinch zoom, collision aware.
+//  - top      debug view from high above the car (used by tests).
+// Mode / view switches blend smoothly (car-relative start pose, eased, slight arc). Mouse drag / right stick look
+// around in every mode; impacts shake the camera (setting). Owner: camera-input-hud.
 import * as THREE from 'three';
+import { bus } from '../core/events';
+import { clamp, damp, lerp, noise2, smoothstep, wrapAngle } from '../core/math';
 import type { CameraMode } from '../core/params';
 import type { VehicleState } from '../core/types';
-import { damp } from '../core/math';
 import type { GroundSim } from '../ground/GroundSim';
+import { settings } from '../ui/settings';
 import type { CarModel } from '../vehicle/CarModel';
 import { VIEWPOINTS } from '../world/layout';
+import { CameraCollision } from './cameraCollision';
+import { FollowSolver, type FollowOptions } from './cameraFollow';
+import { AngleSpring, DEG, Spring, easeInOutCubic, yawOf } from './cameraMath';
+import { lookInput } from './inputShared';
 
 export const CAMERA_MODES: CameraMode[] = ['chase', 'cockpit', 'standing', 'orbit'];
 
+/** number of sub-views cycled by next() before moving to the next mode */
+const SUBVIEWS: Record<CameraMode, number> = { chase: 2, cockpit: 2, standing: 1, orbit: 1, top: 1 };
+const NEAR: Record<CameraMode, number> = { chase: 0.03, cockpit: 0.01, standing: 0.05, orbit: 0.03, top: 0.1 };
+const MAX_BLEND = 0.95;
+const CHASE_FOLLOW: FollowOptions = { minDist: 0.5, clearance: 0.1, crane: 0.55, smooth: 18 };
+const ORBIT_FOLLOW: FollowOptions = { minDist: 0.7, clearance: 0.08, crane: 0.3, smooth: 22 };
+
+const _Y = new THREE.Vector3(0, 1, 0);
+
 export class CameraRig {
-  readonly camera = new THREE.PerspectiveCamera(60, 16 / 9, 0.03, 300);
+  readonly camera = new THREE.PerspectiveCamera(62, 16 / 9, 0.03, 300);
   mode: CameraMode = 'chase';
-  /** viewpoint index used by 'standing' */
-  view = 0;
-  private readonly tmp = new THREE.Vector3();
+  /** sub-view of the current mode (chase: 0 near / 1 high; cockpit: 0 driver / 1 bumper) */
+  sub = 0;
+  /** viewpoint chosen by the auto spectator */
+  autoView = 0;
 
-  constructor(_dom: HTMLElement, private readonly ground: GroundSim) {}
+  private viewIdx = VIEWPOINTS.length; // auto by default
+  private readonly col: CameraCollision;
+  private initialized = false;
+  private modeInit = true;
+  private readonly lastCarPos = new THREE.Vector3();
+  private time = 0;
+  private labelCache = '';
+  private labelDirty = true;
 
-  get label(): string {
-    return this.mode === 'standing' ? `Standing: ${VIEWPOINTS[this.view].name}` : this.mode;
+  // target pose of the active mode
+  private readonly tPos = new THREE.Vector3();
+  private readonly tQuat = new THREE.Quaternion();
+  private tFov = 62;
+  private tNear = 0.03;
+
+  // mode transition
+  private blendT = 1;
+  private blendDur = 0;
+  private blendPending = false;
+  private blendArc = 0;
+  private blendFov = 62;
+  private blendNear = 0.03;
+  private readonly blendOff = new THREE.Vector3();
+  private readonly blendQuat = new THREE.Quaternion();
+
+  // chase
+  private readonly chaseYaw = new AngleSpring(4);
+  private readonly chaseY = new Spring(7);
+  private readonly chaseDist = new Spring(2.6);
+  private readonly chaseH = new Spring(3);
+  private readonly chaseFollow: FollowSolver;
+  private readonly lookYawSm = new AngleSpring(6);
+  private aheadSm = 0.2;
+  private lastHeading = 0;
+  private speedSm = 0;
+  private bank = 0;
+  private zoomChase = 1;
+
+  // cockpit
+  private cockLook = 0;
+
+  // standing
+  private readonly standYaw = new AngleSpring(4.2);
+  private readonly standPitch = new Spring(4.2);
+  private readonly standFov = new Spring(2.2);
+  private zoomStanding = 1;
+  private autoTimer = 0;
+  private noLosTime = 0;
+  private betterTime = 0;
+
+  // orbit
+  private orbitAz = 0;
+  private orbitEl = 0.35;
+  private orbitR = 2.2;
+  private orbitVAz = 0;
+  private orbitVEl = 0;
+  private readonly orbitFollow: FollowSolver;
+  private readonly orbitTX = new Spring(14);
+  private readonly orbitTY = new Spring(10);
+  private readonly orbitTZ = new Spring(14);
+
+  // user look (mouse drag / right stick) offsets
+  private lookYaw = 0;
+  private lookPitch = 0;
+  private lookHold = 0;
+  private stickLook = false;
+
+  // shake
+  private shake = 0;
+
+  // pointer
+  private dragging = false;
+  private readonly pointers = new Map<number, { x: number; y: number }>();
+  private pinchDist = 0;
+  private lastMoveT = 0;
+
+  // scratch
+  private readonly v1 = new THREE.Vector3();
+  private readonly v2 = new THREE.Vector3();
+  private readonly v3 = new THREE.Vector3();
+  private readonly q1 = new THREE.Quaternion();
+  private readonly q2 = new THREE.Quaternion();
+  private readonly m4 = new THREE.Matrix4();
+  private readonly v4 = new THREE.Vector3();
+  private readonly e1 = new THREE.Euler(0, 0, 0, 'YXZ');
+
+  constructor(private readonly dom: HTMLElement, ground: GroundSim) {
+    this.col = new CameraCollision(ground);
+    this.chaseFollow = new FollowSolver(this.col);
+    this.orbitFollow = new FollowSolver(this.col);
+    this.camera.rotation.order = 'YXZ';
+    this.installPointer();
+    bus.on('impact', (e) => {
+      if (e.speed < 0.7) return;
+      const k = clamp((e.speed - 0.7) / 4.5, 0, 1) * (e.target === 'ground' ? 0.65 : 1);
+      this.shake = Math.min(1, this.shake + k);
+    });
   }
 
-  setMode(m: CameraMode): void {
+  // ---- public API --------------------------------------------------------------------------------
+
+  /** viewpoint index used by 'standing': 0..N-1 fixed viewpoints, N = auto */
+  get view(): number {
+    return this.viewIdx;
+  }
+
+  set view(v: number) {
+    const n = VIEWPOINTS.length + 1;
+    const idx = (((Math.round(v) || 0) % n) + n) % n;
+    if (idx === this.viewIdx) return;
+    this.viewIdx = idx;
+    this.labelDirty = true;
+    if (this.mode === 'standing') {
+      this.beginBlend();
+      this.modeInit = true;
+    }
+  }
+
+  get isAutoView(): boolean {
+    return this.viewIdx >= VIEWPOINTS.length;
+  }
+
+  get label(): string {
+    if (this.labelDirty) {
+      this.labelDirty = false;
+      this.labelCache = this.makeLabel();
+    }
+    return this.labelCache;
+  }
+
+  setMode(m: CameraMode, sub = 0): void {
+    if (m === this.mode && sub === this.sub) return;
+    this.beginBlend();
     this.mode = m;
+    this.sub = clamp(sub, 0, SUBVIEWS[m] - 1);
+    this.modeInit = true;
+    this.labelDirty = true;
   }
 
   next(): void {
+    if (this.sub + 1 < SUBVIEWS[this.mode]) {
+      this.setMode(this.mode, this.sub + 1);
+      return;
+    }
     const i = CAMERA_MODES.indexOf(this.mode);
-    this.setMode(CAMERA_MODES[(i + 1) % CAMERA_MODES.length]);
+    this.setMode(CAMERA_MODES[(i + 1) % CAMERA_MODES.length], 0);
   }
 
   resize(aspect: number): void {
@@ -39,31 +198,592 @@ export class CameraRig {
   }
 
   update(dt: number, s: VehicleState, car: CarModel): void {
-    const cam = this.camera;
+    this.time += dt;
     const p = s.position;
-    if (this.mode === 'cockpit') {
-      cam.position.copy(car.cockpitEye).applyQuaternion(s.quaternion).add(p);
-      cam.quaternion.copy(s.quaternion);
+    const teleported = !this.initialized || p.distanceToSquared(this.lastCarPos) > 2.5 * 2.5;
+    if (teleported) {
+      this.blendT = 1;
+      this.blendDur = 0;
+      this.blendPending = false;
+      this.modeInit = true;
+    }
+    if (this.modeInit) {
+      this.initMode(s, teleported);
+      this.modeInit = false;
+    }
+    this.updateUserLook(dt);
+
+    switch (this.mode) {
+      case 'chase':
+        this.updateChase(dt, s);
+        break;
+      case 'cockpit':
+        this.updateCockpit(dt, s, car);
+        break;
+      case 'standing':
+        this.updateStanding(dt, s);
+        break;
+      case 'orbit':
+        this.updateOrbit(dt, s);
+        break;
+      default:
+        this.updateTop(s);
+        break;
+    }
+
+    const cam = this.camera;
+    let fov = this.tFov;
+    let near = this.tNear;
+    if (this.blendT < this.blendDur || this.blendPending) {
+      if (this.blendPending) {
+        this.blendPending = false;
+        const start = this.v1.copy(p).add(this.blendOff);
+        const d = start.distanceTo(this.tPos);
+        const intoCar = this.mode === 'cockpit';
+        this.blendDur = intoCar ? 0.55 : clamp(0.45 + 0.06 * d, 0.5, MAX_BLEND);
+        this.blendArc = intoCar ? 0 : Math.min(1.4, 0.1 * d);
+        this.blendT = 0;
+      }
+      this.blendT += dt;
+      const u = easeInOutCubic(clamp(this.blendT / this.blendDur, 0, 1));
+      const start = this.v1.copy(p).add(this.blendOff);
+      cam.position.lerpVectors(start, this.tPos, u);
+      cam.position.y += this.blendArc * Math.sin(Math.PI * u);
+      cam.quaternion.slerpQuaternions(this.blendQuat, this.tQuat, u);
+      fov = lerp(this.blendFov, this.tFov, u);
+      near = Math.min(this.blendNear, this.tNear);
+    } else {
+      cam.position.copy(this.tPos);
+      cam.quaternion.copy(this.tQuat);
+    }
+
+    // impact shake (+ a whisper of high-speed vibration in the cockpit)
+    this.shake *= Math.exp(-4.2 * dt);
+    let amp = 0;
+    if (settings.cameraShake) {
+      const modeAmp = this.mode === 'cockpit' ? 0.05 : this.mode === 'chase' ? 0.032 : this.mode === 'orbit' ? 0.012 : 0;
+      amp = this.shake * this.shake * modeAmp;
+      if (this.mode === 'cockpit') amp += 0.0018 * smoothstep(3, 16, this.speedSm);
+    }
+    if (amp > 1e-5) {
+      const t = this.time * 21;
+      this.e1.set(noise2(t, 3.1) * amp, noise2(t, 7.7) * amp, noise2(t, 12.9) * amp * 0.7, 'YXZ');
+      cam.quaternion.multiply(this.q1.setFromEuler(this.e1));
+    }
+
+    if (Math.abs(cam.fov - fov) > 1e-3 || cam.near !== near) {
+      cam.fov = fov;
+      cam.near = near;
+      cam.updateProjectionMatrix();
+    }
+    cam.updateMatrixWorld();
+    this.lastCarPos.copy(p);
+    this.initialized = true;
+  }
+
+  // ---- internals ---------------------------------------------------------------------------------
+
+  private makeLabel(): string {
+    switch (this.mode) {
+      case 'chase':
+        return this.sub === 0 ? 'Chase cam' : 'Chase cam · high';
+      case 'cockpit':
+        return this.sub === 0 ? 'Driver cam' : 'Bumper cam';
+      case 'standing': {
+        if (this.isAutoView) return `Spectator · ${VIEWPOINTS[this.autoView % VIEWPOINTS.length].name} (auto)`;
+        return `Spectator · ${VIEWPOINTS[this.viewIdx].name}`;
+      }
+      case 'orbit':
+        return 'Orbit cam';
+      default:
+        return 'Top view';
+    }
+  }
+
+  private beginBlend(): void {
+    if (!this.initialized) return;
+    const cam = this.camera;
+    this.blendOff.copy(cam.position).sub(this.lastCarPos);
+    this.blendQuat.copy(cam.quaternion);
+    this.blendFov = cam.fov;
+    this.blendNear = cam.near;
+    this.blendPending = true;
+  }
+
+  private heading(s: VehicleState): number {
+    const f = this.v3.set(0, 0, -1).applyQuaternion(s.quaternion);
+    if (f.x * f.x + f.z * f.z > 0.04) this.lastHeading = yawOf(f.x, f.z);
+    return this.lastHeading;
+  }
+
+  private upY(s: VehicleState): number {
+    return this.v3.set(0, 1, 0).applyQuaternion(s.quaternion).y;
+  }
+
+  private initMode(s: VehicleState, snap: boolean): void {
+    const p = s.position;
+    const heading = this.heading(s);
+    this.lookYaw = 0;
+    this.lookPitch = 0;
+    this.stickLook = false;
+    const vh = Math.hypot(s.velocity.x, s.velocity.z);
+    if (snap) this.speedSm = vh;
+    switch (this.mode) {
+      case 'chase':
+        this.chaseYaw.reset(heading);
+        this.lookYawSm.reset(heading);
+        this.chaseY.reset(p.y, 0);
+        this.chaseDist.reset(this.chaseBaseDist());
+        this.chaseH.reset(this.chaseBaseHeight());
+        this.aheadSm = 0.2;
+        this.v4.set(
+          p.x + Math.sin(heading) * this.chaseDist.x,
+          p.y + this.chaseH.x,
+          p.z + Math.cos(heading) * this.chaseDist.x,
+        );
+        this.chaseFollow.reset(p, this.v4);
+        break;
+      case 'cockpit':
+        this.cockLook = 0;
+        break;
+      case 'standing': {
+        if (this.isAutoView) {
+          this.autoView = this.pickViewpoint(p, -1);
+          this.noLosTime = 0;
+          this.betterTime = 0;
+          this.autoTimer = 0.3;
+          this.labelDirty = true;
+        }
+        this.aimStanding(s, true);
+        break;
+      }
+      case 'orbit': {
+        this.orbitTX.reset(p.x);
+        this.orbitTY.reset(p.y + 0.08);
+        this.orbitTZ.reset(p.z);
+        const cam = this.camera.position;
+        const ox = cam.x - p.x;
+        const oy = cam.y - (p.y + 0.08);
+        const oz = cam.z - p.z;
+        const r = Math.hypot(ox, oy, oz);
+        if (!snap && r > 0.3 && r < 4.5) {
+          // continue from a nearby camera (chase / cockpit) without a jump
+          this.orbitR = clamp(r, 1.0, 3.5);
+          this.orbitAz = Math.atan2(ox, oz);
+          this.orbitEl = clamp(Math.asin(clamp(oy / r, -1, 1)), 0.05, 1.4);
+        } else {
+          // a flattering front three-quarter view
+          this.orbitR = 1.9;
+          this.orbitAz = heading - 2.3;
+          this.orbitEl = 0.32;
+        }
+        this.orbitVAz = 0;
+        this.orbitVEl = 0;
+        this.v4.set(
+          p.x + this.orbitR * Math.cos(this.orbitEl) * Math.sin(this.orbitAz),
+          p.y + 0.08 + this.orbitR * Math.sin(this.orbitEl),
+          p.z + this.orbitR * Math.cos(this.orbitEl) * Math.cos(this.orbitAz),
+        );
+        this.v2.set(p.x, p.y + 0.08, p.z);
+        this.orbitFollow.reset(this.v2, this.v4);
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  private updateUserLook(dt: number): void {
+    if (this.mode === 'orbit' || this.mode === 'top') {
+      this.lookYaw = 0;
+      this.lookPitch = 0;
       return;
     }
-    if (this.mode === 'standing') {
-      const v = VIEWPOINTS[this.view % VIEWPOINTS.length];
-      cam.position.set(v.x, this.ground.heightAt(v.x, v.z) + v.eye, v.z);
-      cam.lookAt(p);
+    const stick = lookInput.x !== 0 || lookInput.y !== 0;
+    if (stick) {
+      const k = damp(9, dt);
+      const maxYaw = this.mode === 'standing' ? 0.6 : 2.6;
+      this.lookYaw += (-lookInput.x * maxYaw - this.lookYaw) * k;
+      this.lookPitch += (lookInput.y * 0.45 - this.lookPitch) * k;
+      this.lookHold = 0;
+      this.stickLook = true;
+    } else if (this.dragging) {
+      this.lookHold = 0;
+    } else {
+      this.lookHold += dt;
+      if (this.lookHold > (this.stickLook ? 0 : 0.9)) {
+        const k = damp(this.stickLook ? 7 : 2.4, dt);
+        this.lookYaw -= this.lookYaw * k;
+        this.lookPitch -= this.lookPitch * k;
+        if (Math.abs(this.lookYaw) < 1e-3 && Math.abs(this.lookPitch) < 1e-3) this.stickLook = false;
+      }
+    }
+  }
+
+  // ---- chase -------------------------------------------------------------------------------------
+
+  private chaseBaseDist(): number {
+    const k = smoothstep(0.5, 14, this.speedSm);
+    return (this.sub === 1 ? 2.5 + 0.9 * k : 1.3 + 0.62 * k) * this.zoomChase;
+  }
+
+  private chaseBaseHeight(): number {
+    const k = smoothstep(0.5, 14, this.speedSm);
+    return (this.sub === 1 ? 1.0 + 0.25 * k : 0.47 + 0.15 * k) * Math.pow(this.zoomChase, 0.85);
+  }
+
+  private updateChase(dt: number, s: VehicleState): void {
+    const p = s.position;
+    const v = s.velocity;
+    const heading = this.heading(s);
+    const upY = this.upY(s);
+    const vh = Math.hypot(v.x, v.z);
+    this.speedSm += (vh - this.speedSm) * damp(2.5, dt);
+
+    // yaw target: heading blended towards the direction of travel, so slides and drifts read beautifully
+    // (fades back to the heading for big slip angles: spins and reversing stay continuous at |slip| = pi)
+    let desired = heading;
+    if (vh > 0.8) {
+      const slip = wrapAngle(yawOf(v.x, v.z) - heading);
+      desired = heading + slip * 0.5 * smoothstep(1, 6, vh) * (1 - smoothstep(1.3, 2.1, Math.abs(slip)));
+    }
+    let omega = 3.0 + 0.22 * Math.min(this.speedSm, 14);
+    if (s.airborne) omega *= 0.35;
+    if (upY < 0.35) omega *= 0.3; // on its side / roof: hold the view steady
+    this.chaseYaw.update(desired, dt, s.airborne ? 0 : s.angularVelocity.y * 0.35, omega);
+
+    const dist = this.chaseDist.update(this.chaseBaseDist(), dt);
+    const h = this.chaseH.update(this.chaseBaseHeight(), dt);
+    // vertical follow: filters bumps, feed-forward keeps up with jumps
+    const fy = this.chaseY.update(p.y, dt, v.y, s.airborne ? 5 : 8);
+
+    // camera on a sphere around the pivot (user look orbits it)
+    const pivotY = fy + 0.16;
+    const yaw = this.chaseYaw.x + this.lookYaw;
+    const dirX = -Math.sin(yaw);
+    const dirZ = -Math.cos(yaw);
+    const r = Math.hypot(dist, h - 0.16);
+    const el = clamp(Math.atan2(h - 0.16, dist) + this.lookPitch, -0.1, 1.35);
+    const des = this.v4.set(p.x - dirX * r * Math.cos(el), pivotY + r * Math.sin(el), p.z - dirZ * r * Math.cos(el));
+    const pivot = this.v1.set(p.x, pivotY, p.z);
+    const pos = this.chaseFollow.solve(dt, p, pivot, des, CHASE_FOLLOW, this.tPos);
+
+    // look slightly ahead of the car along its (drift-aware) direction of travel — in turns the target swings into
+    // the corner ahead of the lagging camera, so the car drifts towards the outside of the frame (a little behind
+    // it when reversing)
+    this.lookYawSm.update(desired, dt, 0, 6);
+    const fwdYaw = this.lookYawSm.x;
+    const aheadT = s.forwardSpeed >= -0.3 ? Math.min(0.22 + 0.045 * this.speedSm, 0.8) : -Math.min(0.1 + 0.04 * this.speedSm, 0.35);
+    this.aheadSm += (aheadT - this.aheadSm) * damp(2.5, dt);
+    const tgt = this.v2.set(p.x - Math.sin(fwdYaw) * this.aheadSm, fy + 0.09, p.z - Math.cos(fwdYaw) * this.aheadSm);
+    this.lookAtQuat(pos, tgt, this.tQuat);
+
+    // subtle bank into turns
+    const bankT = s.airborne ? 0 : clamp(s.angularVelocity.y * this.speedSm * 0.006, -0.045, 0.045);
+    this.bank += (bankT - this.bank) * damp(3, dt);
+    if (Math.abs(this.bank) > 1e-5) this.tQuat.multiply(this.q1.setFromAxisAngle(this.v3.set(0, 0, 1), this.bank));
+
+    this.tFov = (this.sub === 1 ? 56 : 63) + 9 * smoothstep(1.5, 16, this.speedSm);
+    this.tNear = NEAR.chase;
+  }
+
+  private lookAtQuat(eye: THREE.Vector3, target: THREE.Vector3, out: THREE.Quaternion): void {
+    this.m4.lookAt(eye, target, _Y);
+    out.setFromRotationMatrix(this.m4);
+  }
+
+  // ---- cockpit -----------------------------------------------------------------------------------
+
+  private updateCockpit(dt: number, s: VehicleState, car: CarModel): void {
+    const p = s.position;
+    const q = s.quaternion;
+    const eye = this.sub === 0 ? car.cockpitEye : car.hoodEye;
+    this.tPos.copy(eye).applyQuaternion(q).add(p);
+    const vh = Math.hypot(s.velocity.x, s.velocity.z);
+    this.speedSm += (vh - this.speedSm) * damp(2.5, dt);
+
+    // look into the turn (steer right -> look right = negative yaw)
+    const lookT = clamp(-s.steer * 0.11 + s.angularVelocity.y * 0.05, -0.3, 0.3) * (this.sub === 0 ? 1 : 0.5);
+    this.cockLook += (lookT - this.cockLook) * damp(4.5, dt);
+
+    // neck stabilisation: partially level pitch / roll (only while the car is roughly upright)
+    const heading = this.heading(s);
+    const upY = this.upY(s);
+    this.q2.setFromAxisAngle(_Y, heading);
+    const stab = (this.sub === 0 ? 0.22 : 0.06) * smoothstep(0.3, 0.8, upY);
+    this.tQuat.copy(q).slerp(this.q2, stab);
+    this.e1.set(this.lookPitch * 0.7, this.cockLook + this.lookYaw, 0, 'YXZ');
+    this.tQuat.multiply(this.q1.setFromEuler(this.e1));
+
+    const k = smoothstep(2, 16, this.speedSm);
+    this.tFov = this.sub === 0 ? 77 + 4 * k : 70 + 6 * k;
+    this.tNear = NEAR.cockpit;
+  }
+
+  // ---- standing (spectator) ----------------------------------------------------------------------
+
+  private standingIndex(): number {
+    return this.isAutoView ? this.autoView % VIEWPOINTS.length : this.viewIdx;
+  }
+
+  /** Viewpoint closest to `p` with line of sight (penalised otherwise). `exclude` < 0 = none. */
+  private pickViewpoint(p: THREE.Vector3, exclude: number): number {
+    let best = 0;
+    let bestScore = Infinity;
+    for (let i = 0; i < VIEWPOINTS.length; i++) {
+      if (i === exclude) continue;
+      const sc = this.viewScore(i, p);
+      if (sc < bestScore) {
+        bestScore = sc;
+        best = i;
+      }
+    }
+    return best;
+  }
+
+  private viewScore(i: number, p: THREE.Vector3): number {
+    const vp = VIEWPOINTS[i];
+    const ey = this.col.groundAt(vp.x, vp.z) + vp.eye;
+    const d = Math.hypot(vp.x - p.x, vp.z - p.z);
+    const los = !this.col.blocked(vp.x, ey, vp.z, p.x, p.y + 0.08, p.z);
+    return d * (los ? 1 : 3.5);
+  }
+
+  private updateAutoView(dt: number, s: VehicleState): void {
+    this.autoTimer -= dt;
+    if (this.autoTimer > 0) return;
+    const step = 0.25;
+    this.autoTimer = step;
+    const p = s.position;
+    const cur = this.autoView % VIEWPOINTS.length;
+    const vp = VIEWPOINTS[cur];
+    const curLos = !this.col.blocked(vp.x, this.col.groundAt(vp.x, vp.z) + vp.eye, vp.z, p.x, p.y + 0.08, p.z);
+    const curScore = this.viewScore(cur, p);
+    const best = this.pickViewpoint(p, cur);
+    const bestScore = this.viewScore(best, p);
+    this.noLosTime = curLos ? 0 : this.noLosTime + step;
+    this.betterTime = bestScore < curScore * 0.6 ? this.betterTime + step : 0;
+    if ((this.noLosTime >= 0.75 && bestScore < curScore) || this.betterTime >= 1.5) {
+      // TV-style cut to the better spectator position
+      this.autoView = best;
+      this.noLosTime = 0;
+      this.betterTime = 0;
+      this.labelDirty = true;
+      this.aimStanding(s, true);
+    }
+  }
+
+  private aimStanding(s: VehicleState, snap: boolean): void {
+    const vp = VIEWPOINTS[this.standingIndex()];
+    const ey = this.col.groundAt(vp.x, vp.z) + vp.eye;
+    const p = s.position;
+    const dx = p.x - vp.x;
+    const dy = p.y + 0.05 - ey;
+    const dz = p.z - vp.z;
+    const hd = Math.hypot(dx, dz);
+    if (snap) {
+      this.standYaw.reset(yawOf(dx, dz));
+      this.standPitch.reset(Math.atan2(dy, hd));
+      this.standFov.reset(this.standingFov(Math.hypot(hd, dy)));
+    }
+  }
+
+  private standingFov(dist: number): number {
+    // visible height at the car's distance grows slowly with distance: the car stays readable without
+    // feeling like a telephoto lens
+    const frame = (2.1 + 0.085 * dist) * this.zoomStanding;
+    return clamp((2 * Math.atan(frame / 2 / Math.max(dist, 0.5))) / DEG, 9, 60);
+  }
+
+  private updateStanding(dt: number, s: VehicleState): void {
+    if (this.isAutoView) this.updateAutoView(dt, s);
+    const vp = VIEWPOINTS[this.standingIndex()];
+    const t = this.time;
+    // a real person: breathing, a little sway
+    const ex = vp.x + 0.012 * noise2(t * 0.35, 1.7);
+    const ez = vp.z + 0.012 * noise2(t * 0.31, 5.3);
+    const ey = this.col.groundAt(vp.x, vp.z) + vp.eye + 0.006 * Math.sin(t * 1.35);
+    this.tPos.set(ex, ey, ez);
+
+    const p = s.position;
+    const v = s.velocity;
+    // aim slightly ahead of the car (people anticipate)
+    const ax = p.x + v.x * 0.16;
+    const ay = p.y + 0.05 + v.y * 0.05;
+    const az = p.z + v.z * 0.16;
+    const dx = ax - ex;
+    const dy = ay - ey;
+    const dz = az - ez;
+    const hd = Math.max(Math.hypot(dx, dz), 0.05);
+    // angular velocity of the aim point (feed-forward: a person tracks a moving car smoothly, with a little lag)
+    const h2 = hd * hd;
+    const yawRate = (dz * v.x - dx * v.z) / h2;
+    const hdRate = (dx * v.x + dz * v.z) / hd;
+    const pitchRate = (v.y * hd - dy * hdRate) / (h2 + dy * dy);
+    const yaw = this.standYaw.update(yawOf(dx, dz), dt, yawRate * 0.8);
+    const pitch = this.standPitch.update(Math.atan2(dy, hd), dt, pitchRate * 0.8);
+    const jitter = 0.0018;
+    this.e1.set(
+      pitch + this.lookPitch + jitter * noise2(t * 0.9, 9.1),
+      yaw + this.lookYaw + jitter * noise2(t * 0.8, 3.3),
+      0.004 * noise2(t * 0.25, 6.6),
+      'YXZ',
+    );
+    this.tQuat.setFromEuler(this.e1);
+    this.tFov = this.standFov.update(this.standingFov(Math.hypot(hd, dy)), dt);
+    this.tNear = NEAR.standing;
+  }
+
+  // ---- orbit -------------------------------------------------------------------------------------
+
+  private updateOrbit(dt: number, s: VehicleState): void {
+    const p = s.position;
+    const v = s.velocity;
+    // right stick: rate control
+    this.orbitAz -= lookInput.x * 2.4 * dt;
+    this.orbitEl += lookInput.y * 1.5 * dt;
+    if (!this.dragging) {
+      this.orbitAz += this.orbitVAz * dt;
+      this.orbitEl += this.orbitVEl * dt;
+      const k = Math.exp(-4 * dt);
+      this.orbitVAz *= k;
+      this.orbitVEl *= k;
+    }
+    this.orbitEl = clamp(this.orbitEl, -0.05, 1.45);
+    const tx = this.orbitTX.update(p.x, dt, v.x);
+    const ty = this.orbitTY.update(p.y + 0.08, dt, v.y);
+    const tz = this.orbitTZ.update(p.z, dt, v.z);
+    const r = this.orbitR;
+    const ce = Math.cos(this.orbitEl);
+    const base = this.v2.set(tx, ty, tz);
+    const des = this.v4.set(tx + r * ce * Math.sin(this.orbitAz), ty + r * Math.sin(this.orbitEl), tz + r * ce * Math.cos(this.orbitAz));
+    const pos = this.orbitFollow.solve(dt, base, base, des, ORBIT_FOLLOW, this.tPos);
+    this.lookAtQuat(pos, base, this.tQuat);
+    this.tFov = 55;
+    this.tNear = NEAR.orbit;
+  }
+
+  // ---- top (debug) -------------------------------------------------------------------------------
+
+  private updateTop(s: VehicleState): void {
+    const p = s.position;
+    this.tPos.set(p.x, p.y + 6, p.z + 0.01);
+    this.lookAtQuat(this.tPos, p, this.tQuat);
+    this.tFov = 60;
+    this.tNear = NEAR.top;
+  }
+
+  // ---- pointer (mouse / touch) -------------------------------------------------------------------
+
+  private installPointer(): void {
+    const el = this.dom;
+    el.style.touchAction = 'none';
+    el.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'mouse' && e.button !== 0 && e.button !== 2) return;
+      this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      try {
+        el.setPointerCapture(e.pointerId);
+      } catch {
+        /* ignore */
+      }
+      this.dragging = true;
+      this.orbitVAz = 0;
+      this.orbitVEl = 0;
+      if (this.pointers.size === 2) this.pinchDist = this.pinchSpan();
+      this.lastMoveT = e.timeStamp;
+    });
+    el.addEventListener('pointermove', (e) => {
+      const prev = this.pointers.get(e.pointerId);
+      if (!prev) return;
+      const dx = e.clientX - prev.x;
+      const dy = e.clientY - prev.y;
+      prev.x = e.clientX;
+      prev.y = e.clientY;
+      if (this.pointers.size >= 2) {
+        const span = this.pinchSpan();
+        if (this.pinchDist > 0 && span > 0) this.zoom(this.pinchDist / span);
+        this.pinchDist = span;
+        return;
+      }
+      this.drag(dx, dy, e.timeStamp);
+    });
+    const end = (e: PointerEvent): void => {
+      this.pointers.delete(e.pointerId);
+      if (this.pointers.size < 2) this.pinchDist = 0;
+      if (this.pointers.size === 0) {
+        this.dragging = false;
+        if (e.timeStamp - this.lastMoveT > 80) {
+          this.orbitVAz = 0;
+          this.orbitVEl = 0;
+        }
+      }
+    };
+    el.addEventListener('pointerup', end);
+    el.addEventListener('pointercancel', end);
+    el.addEventListener('lostpointercapture', end);
+    el.addEventListener('contextmenu', (e) => e.preventDefault());
+    el.addEventListener(
+      'wheel',
+      (e) => {
+        e.preventDefault();
+        const dy = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY;
+        this.zoom(Math.exp(clamp(dy, -200, 200) * 0.0012));
+      },
+      { passive: false },
+    );
+  }
+
+  private pinchSpan(): number {
+    let ax = 0, ay = 0, bx = 0, by = 0, n = 0;
+    for (const p of this.pointers.values()) {
+      if (n === 0) {
+        ax = p.x;
+        ay = p.y;
+      } else if (n === 1) {
+        bx = p.x;
+        by = p.y;
+      }
+      n++;
+    }
+    return n >= 2 ? Math.hypot(bx - ax, by - ay) : 0;
+  }
+
+  private drag(dx: number, dy: number, t: number): void {
+    const h = Math.max(200, this.dom.clientHeight || 720);
+    const sx = dx / h;
+    const sy = dy / h;
+    const mt = Math.max(1, t - this.lastMoveT) / 1000;
+    this.lastMoveT = t;
+    if (this.mode === 'orbit') {
+      const dAz = -sx * 3.2;
+      const dEl = sy * 2.4;
+      this.orbitAz += dAz;
+      this.orbitEl = clamp(this.orbitEl + dEl, -0.05, 1.45);
+      this.orbitVAz = clamp(dAz / mt, -6, 6) * 0.6;
+      this.orbitVEl = clamp(dEl / mt, -4, 4) * 0.6;
       return;
     }
-    if (this.mode === 'top') {
-      cam.position.set(p.x, p.y + 6, p.z + 0.01);
-      cam.lookAt(p);
-      return;
+    if (this.mode === 'top') return;
+    const gain = this.mode === 'standing' ? 0.9 : 2.6;
+    this.lookYaw = clamp(this.lookYaw - sx * gain, -Math.PI, Math.PI);
+    this.lookPitch = clamp(this.lookPitch - sy * 1.6, -0.5, 0.9);
+    this.lookHold = 0;
+    this.stickLook = false;
+  }
+
+  private zoom(f: number): void {
+    switch (this.mode) {
+      case 'orbit':
+        this.orbitR = clamp(this.orbitR * f, 0.6, 8);
+        break;
+      case 'chase':
+        this.zoomChase = clamp(this.zoomChase * f, 0.7, 2.3);
+        break;
+      case 'standing':
+        this.zoomStanding = clamp(this.zoomStanding * f, 0.35, 2.5);
+        break;
+      default:
+        break;
     }
-    // chase
-    const back = this.tmp.set(0, 0, 1).applyQuaternion(s.quaternion);
-    back.y = 0;
-    back.normalize();
-    const target = new THREE.Vector3(p.x + back.x * 1.4, p.y + 0.55, p.z + back.z * 1.4);
-    target.y = Math.max(target.y, this.ground.heightAt(target.x, target.z) + 0.25);
-    cam.position.lerp(target, damp(6, dt));
-    cam.lookAt(p.x, p.y + 0.1, p.z);
   }
 }

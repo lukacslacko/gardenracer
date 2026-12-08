@@ -1,0 +1,381 @@
+// Modal layer: help / controls, pause menu, settings, confirmation dialog. Keyboard (via uiBridge.onKey) and
+// gamepad (uiBridge.onPadMenu) aware. Owner: camera-input-hud.
+import type { QualityLevel } from '../core/config';
+import { GAMEPAD_HELP, KEYBOARD_HELP, type GameAction } from '../game/inputBindings';
+import type { ConfirmRequest } from './bridge';
+import { button, esc, h, kbds } from './dom';
+import { ICONS } from './icons';
+import { saveSettings, settings, setFlag } from './settings';
+
+export type ModalKind = 'help' | 'settings' | 'confirm';
+
+export interface OverlayHost {
+  action(a: GameAction): void;
+  setQuality(level: QualityLevel): void;
+  readonly qualityLevel: QualityLevel | null;
+}
+
+const DRIVE_CODES = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']);
+const QUALITY_LEVELS: QualityLevel[] = ['low', 'medium', 'high', 'ultra'];
+const QUALITY_NAMES: Record<QualityLevel, string> = { low: 'Low', medium: 'Medium', high: 'High', ultra: 'Ultra' };
+
+interface Switch {
+  el: HTMLButtonElement;
+  on: boolean;
+}
+
+export class Overlays {
+  readonly layer: HTMLDivElement;
+  modal: ModalKind | null = null;
+  paused = false;
+
+  private readonly helpCard: HTMLDivElement;
+  private readonly pauseCard: HTMLDivElement;
+  private readonly settingsCard: HTMLDivElement;
+  private readonly confirmCard: HTMLDivElement;
+  private confirmReq: ConfirmRequest | null = null;
+  private confirmReturn: ModalKind | null = null;
+  private helpFirstRun = false;
+
+  private readonly qualityBtns = new Map<QualityLevel, HTMLButtonElement>();
+  private readonly dayBtn: HTMLButtonElement;
+  private readonly nightBtn: HTMLButtonElement;
+  private readonly kmhBtn: HTMLButtonElement;
+  private readonly mphBtn: HTMLButtonElement;
+  private readonly lightsSw: Switch;
+  private readonly soundSw: Switch;
+  private readonly shakeSw: Switch;
+  private readonly fpsSw: Switch;
+  private night = -1;
+  private qualityShown: QualityLevel | null | undefined = undefined;
+  /** fired when a modal opens / closes */
+  onChange: (() => void) | null = null;
+
+  constructor(parent: HTMLElement, private readonly host: OverlayHost) {
+    this.layer = h('div', 'gr-layer', undefined, parent);
+    this.layer.hidden = true;
+    this.layer.addEventListener('click', (e) => {
+      if (e.target === this.layer) this.backdrop();
+    });
+    // keep pointer / wheel interaction inside the overlay away from the game canvas
+    this.layer.addEventListener('pointerdown', (e) => e.stopPropagation());
+
+    // ---- help ------------------------------------------------------------------------------------
+    this.helpCard = h('div', 'gr-card', undefined, this.layer);
+    this.helpCard.setAttribute('role', 'dialog');
+    this.helpCard.setAttribute('aria-label', 'Garden Racer controls');
+    button('gr-card-close', ICONS.close, () => this.closeModal(), this.helpCard, 'Close');
+    h('div', 'gr-card-head', `<span class="gr-logo">${ICONS.logo}</span><div class="gr-card-title"><small>RC off-road in the back garden</small>Garden Racer</div>`, this.helpCard);
+    h(
+      'p',
+      'gr-lead',
+      'Drive a 1:8 electric truggy around the garden. <b>The ground is alive</b>: every pass packs the soil, digs ruts and throws dirt — keep driving the same line and a real track appears, changing how the car handles.',
+      this.helpCard,
+    );
+    const cols = h('div', 'gr-cols', undefined, this.helpCard);
+    for (const sec of KEYBOARD_HELP) {
+      const c = h('div', '', `<div class="gr-sec-title">${esc(sec.title)}</div>`, cols);
+      for (const r of sec.rows) h('div', 'gr-row', `<span class="gr-keys">${kbds(r.keys)}</span><span class="gr-desc">${esc(r.label)}</span>`, c);
+    }
+    h(
+      'div',
+      'gr-tips',
+      `<div class="gr-tip">${ICONS.flag}<div><b>Lay out a track</b>On the map (M) mark gates between obstacles — a tree and a lamp, two lamps, a bush and the fence.</div></div>
+       <div class="gr-tip">${ICONS.camera}<div><b>Pick your view</b>Chase, driver, bumper, spectator and orbit cams. V walks between spectator spots.</div></div>
+       <div class="gr-tip">${ICONS.moon}<div><b>Ride at night</b>Garden lamps and your headlights light the dirt after dark.</div></div>`,
+      this.helpCard,
+    );
+    const pad = h('div', 'gr-pad', `<div class="gr-sec-title">Gamepad</div>`, this.helpCard);
+    const padGrid = h('div', 'gr-pad-grid', undefined, pad);
+    for (const r of GAMEPAD_HELP) h('span', '', `${r.keys.map((k) => `<span class="gr-kbd">${esc(k)}</span>`).join('')}${esc(r.label)}`, padGrid);
+    const foot = h('div', 'gr-card-foot', '<span class="gr-foot-hint">Press <kbd>H</kbd> any time to see this again</span>', this.helpCard);
+    button('gr-btn gr-primary', `Let's drive ${ICONS.play}`, () => this.closeModal(), foot);
+
+    // ---- pause -----------------------------------------------------------------------------------
+    this.pauseCard = h('div', 'gr-card gr-small', undefined, this.layer);
+    this.pauseCard.setAttribute('role', 'dialog');
+    h('div', 'gr-pause-title', `<div class="gr-pi">${ICONS.pause}</div><div class="gr-card-title"><small>Garden Racer</small>Paused</div>`, this.pauseCard);
+    const menu = h('div', 'gr-menu', undefined, this.pauseCard);
+    button('gr-btn gr-primary', `${ICONS.play}Resume<kbd>Esc</kbd>`, () => this.host.action('pause'), menu);
+    button('gr-btn', `${ICONS.restart}Restart lap<kbd>T</kbd>`, () => {
+      this.host.action('restartLap');
+      this.host.action('pause');
+    }, menu);
+    button('gr-btn', `${ICONS.car}Reset car<kbd>R</kbd>`, () => {
+      this.host.action('reset');
+      this.host.action('pause');
+    }, menu);
+    button('gr-btn', `${ICONS.map}Track editor<kbd>M</kbd>`, () => {
+      this.host.action('pause');
+      this.host.action('map');
+    }, menu);
+    button('gr-btn', `${ICONS.settings}Settings`, () => this.openSettings(), menu);
+    button('gr-btn', `${ICONS.keyboard}Controls<kbd>H</kbd>`, () => this.openHelp(false), menu);
+
+    // ---- settings --------------------------------------------------------------------------------
+    this.settingsCard = h('div', 'gr-card gr-medium', undefined, this.layer);
+    this.settingsCard.setAttribute('role', 'dialog');
+    button('gr-card-close', ICONS.close, () => this.closeModal(), this.settingsCard, 'Close');
+    h('div', 'gr-card-head', `<div class="gr-card-title"><small>Garden Racer</small>Settings</div>`, this.settingsCard);
+    const set = h('div', 'gr-set', undefined, this.settingsCard);
+    const row = (label: string, sub = ''): HTMLDivElement => {
+      const r = h('div', 'gr-set-row', `<div class="gr-set-l">${esc(label)}${sub ? `<small>${esc(sub)}</small>` : ''}</div>`, set);
+      return r;
+    };
+    const qSeg = h('div', 'gr-seg', undefined, row('Graphics quality', 'Applying reloads the game'));
+    for (const q of QUALITY_LEVELS) {
+      this.qualityBtns.set(q, button('', QUALITY_NAMES[q], () => this.pickQuality(q), qSeg));
+    }
+    const tSeg = h('div', 'gr-seg', undefined, row('Time of day'));
+    this.dayBtn = button('', 'Day', () => {
+      if (this.night > 0.5) this.host.action('dayNight');
+    }, tSeg);
+    this.nightBtn = button('', 'Night', () => {
+      if (this.night <= 0.5) this.host.action('dayNight');
+    }, tSeg);
+    this.lightsSw = this.makeSwitch(row('Headlights'), () => this.host.action('headlights'));
+    this.soundSw = this.makeSwitch(row('Sound'), () => this.host.action('mute'));
+    this.shakeSw = this.makeSwitch(row('Camera shake', 'On impacts and hard landings'), () => {
+      settings.cameraShake = !settings.cameraShake;
+      saveSettings();
+      this.setSwitch(this.shakeSw, settings.cameraShake);
+    });
+    const steerRow = row('Steering speed', 'How fast keyboard steering builds up');
+    const range = h('input', 'gr-range', undefined, steerRow);
+    range.type = 'range';
+    range.min = '0.6';
+    range.max = '1.6';
+    range.step = '0.05';
+    range.value = String(settings.steerSpeed);
+    range.setAttribute('aria-label', 'Steering speed');
+    range.addEventListener('input', () => {
+      settings.steerSpeed = parseFloat(range.value) || 1;
+      saveSettings();
+    });
+    range.addEventListener('change', () => range.blur());
+    const uSeg = h('div', 'gr-seg', undefined, row('Speed units'));
+    this.kmhBtn = button('', 'km/h', () => this.setUnits('kmh'), uSeg);
+    this.mphBtn = button('', 'mph', () => this.setUnits('mph'), uSeg);
+    this.fpsSw = this.makeSwitch(row('Show frame rate'), () => {
+      settings.showFps = !settings.showFps;
+      saveSettings();
+      this.setSwitch(this.fpsSw, settings.showFps);
+    });
+    const gRow = row('Garden', 'Smooth away every rut, berm and racing line');
+    button('gr-btn gr-danger', 'Restore garden…', () => this.askResetGarden(), gRow);
+    const sFoot = h('div', 'gr-card-foot', '<span class="gr-foot-hint"><kbd>Esc</kbd> closes</span>', this.settingsCard);
+    button('gr-btn gr-primary', 'Done', () => this.closeModal(), sFoot);
+    this.setSwitch(this.shakeSw, settings.cameraShake);
+    this.setSwitch(this.fpsSw, settings.showFps);
+    this.syncUnits();
+
+    // ---- confirm ---------------------------------------------------------------------------------
+    this.confirmCard = h('div', 'gr-card gr-small', undefined, this.layer);
+    this.confirmCard.setAttribute('role', 'alertdialog');
+
+    this.refresh();
+  }
+
+  // ---- public ----------------------------------------------------------------------------------
+
+  get isOpen(): boolean {
+    return this.modal !== null || this.paused;
+  }
+
+  openHelp(firstRun: boolean): void {
+    this.helpFirstRun = firstRun;
+    this.modal = 'help';
+    this.refresh();
+  }
+
+  toggleHelp(): void {
+    if (this.modal === 'help') this.closeModal();
+    else this.openHelp(false);
+  }
+
+  openSettings(): void {
+    this.modal = 'settings';
+    this.syncQuality();
+    this.refresh();
+  }
+
+  toggleSettings(): void {
+    if (this.modal === 'settings') this.closeModal();
+    else this.openSettings();
+  }
+
+  openConfirm(req: ConfirmRequest): void {
+    if (this.modal !== 'confirm') this.confirmReturn = this.modal;
+    this.confirmReq = req;
+    this.confirmCard.textContent = '';
+    h('div', 'gr-confirm-icon', req.danger ? ICONS.warn : ICONS.info, this.confirmCard);
+    h('div', 'gr-card-title', esc(req.title), this.confirmCard).style.fontSize = '21px';
+    h('p', 'gr-confirm-text', esc(req.text), this.confirmCard);
+    const row = h('div', 'gr-btnrow', undefined, this.confirmCard);
+    button('gr-btn', esc(req.cancel ?? 'Cancel'), () => this.resolveConfirm(false), row);
+    // (deliberately not focused: Space is the handbrake and must never confirm a destructive dialog)
+    button(`gr-btn ${req.danger ? 'gr-danger gr-solid' : 'gr-primary'}`, esc(req.ok), () => this.resolveConfirm(true), row);
+    h('div', 'gr-foot-hint', '<kbd>Enter</kbd> confirm · <kbd>Esc</kbd> cancel', this.confirmCard).style.marginTop = '12px';
+    this.modal = 'confirm';
+    this.refresh();
+  }
+
+  closeModal(): void {
+    if (this.modal === 'confirm') {
+      this.resolveConfirm(false);
+      return;
+    }
+    if (this.modal === 'help') {
+      setFlag('helpSeen');
+      this.helpFirstRun = false;
+    }
+    this.modal = null;
+    this.refresh();
+  }
+
+  setPaused(p: boolean): void {
+    if (p === this.paused) return;
+    this.paused = p;
+    this.refresh();
+  }
+
+  /** reflect game state in the settings controls (cheap; only touches the DOM on change) */
+  sync(night: number, headlights: boolean, muted: boolean): void {
+    const n = night > 0.5 ? 1 : 0;
+    if (n !== this.night) {
+      this.night = n;
+      this.dayBtn.classList.toggle('gr-on', n === 0);
+      this.nightBtn.classList.toggle('gr-on', n === 1);
+    }
+    if (headlights !== this.lightsSw.on) this.setSwitch(this.lightsSw, headlights);
+    if (!muted !== this.soundSw.on) this.setSwitch(this.soundSw, !muted);
+  }
+
+  /** Keyboard hook (uiBridge.onKey). */
+  onKey(e: KeyboardEvent): boolean {
+    const code = e.code;
+    if (this.modal === 'confirm') {
+      if (code === 'Escape') this.resolveConfirm(false);
+      else if (code === 'Enter' || code === 'NumpadEnter') {
+        if (this.focusedButton()) return false;
+        this.resolveConfirm(true);
+      }
+      return code !== 'Tab';
+    }
+    if (this.modal === 'help' || this.modal === 'settings') {
+      if (code === 'Escape') {
+        this.closeModal();
+        return true;
+      }
+      if (this.modal === 'help') {
+        if (this.helpFirstRun && DRIVE_CODES.has(code)) {
+          this.closeModal();
+          return false;
+        }
+        if ((code === 'Enter' || code === 'Space') && !this.focusedButton()) {
+          this.closeModal();
+          return true;
+        }
+      }
+      return false;
+    }
+    return false;
+  }
+
+  /** Gamepad A / B while a menu is up. */
+  onPad(b: 'ok' | 'back'): boolean {
+    if (this.modal === 'confirm') {
+      this.resolveConfirm(b === 'ok');
+      return true;
+    }
+    if (this.modal) {
+      this.closeModal();
+      return true;
+    }
+    if (this.paused) {
+      this.host.action('pause');
+      return true;
+    }
+    return false;
+  }
+
+  // ---- internals -------------------------------------------------------------------------------
+
+  private focusedButton(): boolean {
+    const a = document.activeElement;
+    return a instanceof HTMLButtonElement && this.layer.contains(a);
+  }
+
+  private backdrop(): void {
+    if (this.modal) this.closeModal();
+  }
+
+  private refresh(): void {
+    const showPause = this.paused && this.modal === null;
+    this.layer.hidden = !(this.modal !== null || showPause);
+    this.helpCard.hidden = this.modal !== 'help';
+    this.settingsCard.hidden = this.modal !== 'settings';
+    this.confirmCard.hidden = this.modal !== 'confirm';
+    this.pauseCard.hidden = !showPause;
+    this.onChange?.();
+  }
+
+  private resolveConfirm(ok: boolean): void {
+    const req = this.confirmReq;
+    this.confirmReq = null;
+    this.modal = this.confirmReturn;
+    this.confirmReturn = null;
+    this.refresh();
+    if (ok && req) req.onOk();
+  }
+
+  private makeSwitch(parent: HTMLElement, onToggle: () => void): Switch {
+    const el = button('gr-switch', '', onToggle, parent);
+    el.setAttribute('role', 'switch');
+    el.setAttribute('aria-checked', 'false');
+    return { el, on: false };
+  }
+
+  private setSwitch(s: Switch, on: boolean): void {
+    s.on = on;
+    s.el.setAttribute('aria-checked', on ? 'true' : 'false');
+  }
+
+  private setUnits(u: 'kmh' | 'mph'): void {
+    settings.units = u;
+    saveSettings();
+    this.syncUnits();
+  }
+
+  private syncUnits(): void {
+    this.kmhBtn.classList.toggle('gr-on', settings.units === 'kmh');
+    this.mphBtn.classList.toggle('gr-on', settings.units === 'mph');
+  }
+
+  private syncQuality(): void {
+    const q = this.host.qualityLevel;
+    if (q === this.qualityShown) return;
+    this.qualityShown = q;
+    for (const [lvl, b] of this.qualityBtns) b.classList.toggle('gr-on', lvl === q);
+  }
+
+  private pickQuality(q: QualityLevel): void {
+    if (q === this.host.qualityLevel) return;
+    this.openConfirm({
+      title: `Switch to ${QUALITY_NAMES[q]} quality?`,
+      text: 'The game reloads to apply the new graphics preset.',
+      ok: 'Reload now',
+      onOk: () => this.host.setQuality(q),
+    });
+  }
+
+  private askResetGarden(): void {
+    this.openConfirm({
+      title: 'Restore the garden?',
+      text: 'Every rut, berm and packed racing line you have dug will be smoothed away and the lawn grows back.',
+      ok: 'Restore garden',
+      danger: true,
+      onOk: () => this.host.action('resetGarden'),
+    });
+  }
+}
