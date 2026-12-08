@@ -322,6 +322,25 @@ export function gateNormal(g: Gate, out: { x: number; z: number }): { x: number;
   return out;
 }
 
+/**
+ * A good place to put the car for a fresh lap: `back` metres before the start/finish passage, facing through it
+ * (yaw convention: forward = (-sin yaw, 0, -cos yaw)). Null for tracks without gates.
+ */
+export function startPose(t: TrackDef, back = 1.6): { x: number; z: number; yaw: number } | null {
+  const g = t.gates[0];
+  if (!g) return null;
+  const c = passageCentre(g, { x: 0, z: 0 });
+  let n = gateNormal(g, { x: 0, z: 0 });
+  if (g.dir === 0 && t.gates.length > 1) {
+    // either-way start: face towards gate 1
+    const g1 = passageCentre(t.gates[1], { x: 0, z: 0 });
+    if ((g1.x - c.x) * n.x + (g1.z - c.z) * n.z < 0) n = { x: -n.x, z: -n.z };
+  }
+  const x = c.x - n.x * back;
+  const z = c.z - n.z * back;
+  return { x, z, yaw: Math.atan2(-n.x, -n.z) };
+}
+
 /** Stable short hash of a track's gate geometry: records (best lap, ghost) are only valid for the same gates. */
 export function trackSignature(t: TrackDef): string {
   let h = 2166136261 >>> 0;

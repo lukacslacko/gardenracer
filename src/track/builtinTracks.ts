@@ -51,3 +51,6 @@ export const DIRT_OVAL: TrackDef = {
 };
 
 export const BUILTIN_TRACKS: TrackDef[] = [GARDEN_LOOP, DIRT_OVAL];
+
+/** Earlier shipped versions of built-ins: an unmodified saved copy of one of these is upgraded on load. */
+export const LEGACY_BUILTINS: TrackDef[] = [DEFAULT_TRACK];

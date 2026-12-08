@@ -99,7 +99,8 @@ export const EDITOR_CSS = /* css */ `
 .tp-track.sel::before { content: ""; position: absolute; left: 4px; top: 10px; bottom: 10px; width: 3px; border-radius: 2px; background: var(--tp-sel); }
 .tp-track-name { font-weight: 650; font-size: 13.5px; display: flex; align-items: center; gap: 6px; }
 .tp-track-name span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.tp-track-sub { color: var(--tp-muted); font-size: 11.5px; margin-top: 2px; font-variant-numeric: tabular-nums; }
+.tp-track-sub { color: var(--tp-muted); font-size: 11.5px; margin-top: 3px; font-variant-numeric: tabular-nums; display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.tp-track-sub span:first-child { margin-right: auto; }
 .tp-tag { font-size: 9.5px; font-weight: 800; letter-spacing: 0.08em; padding: 1px 5px; border-radius: 4px; flex: none; }
 .tp-tag.live { background: var(--tp-good); color: #0b1f10; }
 .tp-tag.builtin { border: 1px solid var(--tp-line-2); color: var(--tp-faint); }

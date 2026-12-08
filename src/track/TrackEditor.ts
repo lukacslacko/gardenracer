@@ -116,6 +116,8 @@ export class TrackEditor {
   private liveNext = -1;
   private toastTimer = 0;
   private modalKind: 'none' | 'import' | 'export' | 'confirm' = 'none';
+  /** the input event (if any) during which the planner was opened: never handled again as a planner shortcut */
+  private openEvent: Event | null = null;
   private confirmAction: (() => void) | null = null;
 
   constructor(private readonly container: HTMLElement, private readonly ground: GroundSim, private readonly store: TrackStore) {
@@ -143,6 +145,8 @@ export class TrackEditor {
 
   open(): void {
     if (this.isOpen) return;
+    // window.event: the key press that made the game open us must not immediately close us again
+    this.openEvent = (window as unknown as { event?: Event }).event ?? null;
     this.ensureDom();
     if (!this.map) this.map = new GroundMap(this.ground);
     this.map.requestRefresh();
@@ -232,8 +236,11 @@ export class TrackEditor {
     return this.finishGate(b);
   }
 
-  /** Make the edited track the active (raced) one. Returns false if it is not raceable. */
-  activate(): boolean {
+  /**
+   * Make the edited track the active (raced) one; with `closeAfter` the planner closes so the player can drive
+   * straight away. Returns false if the track is not raceable (fewer than 2 gates).
+   */
+  activate(closeAfter = false): boolean {
     const t = this.track;
     if (!t) return false;
     if (t.gates.length < 2) {
@@ -242,6 +249,11 @@ export class TrackEditor {
     }
     this.store.activeId = t.id;
     this.pushActive();
+    bus.emit('notify', { text: `Track: ${t.name}`, kind: 'good' });
+    if (closeAfter) {
+      this.close();
+      return true;
+    }
     this.toast(`Racing on “${t.name}” — close the map to drive`);
     this.renderPanels();
     return true;
@@ -464,7 +476,7 @@ export class TrackEditor {
         <div class="tp-brand">${ICONS.brand}<span>Track planner</span></div>
         <input class="tp-name" spellcheck="false" maxlength="48" aria-label="Track name" />
         <div class="tp-chips"></div>
-        <button class="tp-btn primary" data-act="activate" title="Race this track (Enter)">${ICONS.play}<span>Race this track</span></button>
+        <button class="tp-btn primary" data-act="activate" title="Race this track and close the map (Enter)">${ICONS.play}<span>Race this track</span></button>
         <button class="tp-btn ghost" data-act="close" title="Close (M / Esc)">${ICONS.close}<span class="tp-kbd">M</span></button>
       </div>
       <div class="tp-left">
@@ -512,6 +524,7 @@ export class TrackEditor {
       <div class="tp-modal-bg"><div class="tp-modal"></div></div>`;
     this.container.appendChild(r);
     this.root = r;
+    r.addEventListener('keydown', this.onRootKeyDown);
     const q = <T extends Element>(s: string) => r.querySelector(s) as T;
     this.canvas = q<HTMLCanvasElement>('canvas');
     this.ctx = this.canvas.getContext('2d')!;
@@ -646,7 +659,7 @@ export class TrackEditor {
         this.close();
         break;
       case 'activate':
-        this.activate();
+        this.activate(true);
         break;
       case 'undo':
         this.undo();
@@ -810,9 +823,9 @@ export class TrackEditor {
           this.store.isBuiltin(t.id) ? '<span class="tp-tag builtin">BUILT-IN</span>' : '',
         ].join('');
         const sub = `${t.gates.length} gate${t.gates.length === 1 ? '' : 's'}${rec ? ` · best ${fmtTime(rec.bestLap)}` : ''}`;
-        return `<div class="tp-track${t.id === cur ? ' sel' : ''}" data-track="${esc(t.id)}" title="Click to edit · double-click to race">
-          <div class="tp-track-name"><span>${esc(t.name)}</span>${tags}</div>
-          <div class="tp-track-sub">${sub}</div></div>`;
+        return `<div class="tp-track${t.id === cur ? ' sel' : ''}" data-track="${esc(t.id)}" title="${esc(t.name)} · click to edit · double-click to race">
+          <div class="tp-track-name"><span>${esc(t.name)}</span></div>
+          <div class="tp-track-sub"><span>${sub}</span>${tags}</div></div>`;
       })
       .join('');
     const t = this.track;
@@ -1269,20 +1282,21 @@ export class TrackEditor {
 
   // ---- keyboard ------------------------------------------------------------------------------------------
 
+  /**
+   * Window capture-phase keydown: runs before the game's Input. While the planner is open no key reaches the game
+   * (Input would re-toggle the map on M). Keys typed into the planner's own text fields are let through to the
+   * field and stopped at the planner root instead (see onRootKeyDown), so the field's own handlers still run.
+   */
   private readonly onKeyDown = (e: KeyboardEvent): void => {
-    if (!this.isOpen) return;
-    // the game must not see keys while the planner is open (Input would re-toggle the map on M)
-    e.stopImmediatePropagation();
+    if (!this.isOpen || e === this.openEvent) return;
     if (e.key === 'Alt') this.altDown = true;
     const tgt = e.target as HTMLElement | null;
-    const typing = !!tgt && (tgt.tagName === 'INPUT' || tgt.tagName === 'TEXTAREA');
+    const typing = !!tgt && (tgt.tagName === 'INPUT' || tgt.tagName === 'TEXTAREA') && !!this.root?.contains(tgt);
+    if (typing) return;
+    e.stopImmediatePropagation();
     if (this.modalKind !== 'none') {
       if (e.key === 'Escape') this.closeModal();
       else if (e.key === 'Enter' && this.modalKind === 'confirm') this.modalOk();
-      return;
-    }
-    if (typing) {
-      if (e.key === 'Escape') tgt!.blur();
       return;
     }
     if (e.code === 'Space') {
@@ -1360,7 +1374,7 @@ export class TrackEditor {
         this.zoomBy(1 / 1.4, this.view.w / 2, this.view.h / 2);
         break;
       case 'Enter':
-        this.activate();
+        this.activate(true);
         break;
       default:
         handled = false;
@@ -1368,10 +1382,19 @@ export class TrackEditor {
     if (handled) e.preventDefault();
   };
 
+  /** Key-ups always reach the game (a driving key released while the planner is open must not stay held). */
   private readonly onKeyUp = (e: KeyboardEvent): void => {
     if (e.key === 'Alt') this.altDown = false;
     if (e.code === 'Space') this.spaceDown = false;
-    if (this.isOpen) e.stopImmediatePropagation();
+  };
+
+  /** Keydowns typed into the planner's fields stop here (bubble phase) so they never reach the game. */
+  private readonly onRootKeyDown = (e: KeyboardEvent): void => {
+    e.stopPropagation();
+    const tgt = e.target as HTMLElement | null;
+    if (e.key !== 'Escape' || !tgt) return;
+    if (this.modalKind !== 'none') this.closeModal();
+    else tgt.blur();
   };
 
   // ---- drawing -----------------------------------------------------------------------------------------

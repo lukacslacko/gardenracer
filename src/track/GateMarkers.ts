@@ -585,7 +585,7 @@ const GLOW_FS = /* glsl */ `
 {
   float isNext = step(0.9, vGlow);
   float pulse = 0.5 + 0.5 * sin(uTime * 5.0);
-  float k = mix(0.18, 2.6, uNight) * vGlow * (1.0 + isNext * (0.9 * pulse));
+  float k = mix(0.16, 1.5, uNight) * vGlow * (1.0 + isNext * (0.55 * pulse));
   totalEmissiveRadiance += diffuseColor.rgb * k;
 }
 `;

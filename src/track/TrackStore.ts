@@ -1,7 +1,7 @@
 // Track persistence (localStorage): CRUD, built-in tracks, duplicate/rename, JSON import/export, and per-track
 // lap records (best lap, splits, compact best-lap ghost). Owner: track agent.
 import type { TrackDef } from '../core/types';
-import { BUILTIN_TRACKS } from './builtinTracks';
+import { BUILTIN_TRACKS, LEGACY_BUILTINS } from './builtinTracks';
 import { clearRecord, getRecord, onRecordsChanged, setRecord, type LapRecord } from './records';
 import { cloneTrack, refreshAutoDirs, resolveEndpoint, sanitizeTrack, trackSignature, type TrackGate } from './trackGeom';
 
@@ -61,7 +61,11 @@ export class TrackStore {
     // built-ins: always present (in front, in their defined order); a saved edited copy wins
     const builtins: TrackDef[] = [];
     for (const b of BUILTIN_TRACKS) {
-      const saved = this.tracks.find((t) => t.id === b.id);
+      let saved = this.tracks.find((t) => t.id === b.id);
+      // an unedited copy of a superseded built-in (e.g. saved by an older build) gets the current version
+      if (saved && LEGACY_BUILTINS.some((l) => l.id === b.id && l.name === saved!.name && trackSignature(prepare(cloneTrack(l))) === trackSignature(saved!))) {
+        saved = undefined;
+      }
       builtins.push(saved ?? prepare(cloneTrack(b)));
     }
     this.tracks = [...builtins, ...this.tracks.filter((t) => !BUILTIN_TRACKS.some((b) => b.id === t.id))];

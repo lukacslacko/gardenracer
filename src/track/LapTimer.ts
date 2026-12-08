@@ -277,6 +277,12 @@ export class LapTimer {
     }
     const later = cr.gate === 0 || cr.gate > s.nextGate;
     if (!later || s.nextGate === 0) return false; // re-crossing an already passed gate
+    if (cr.gate === 0 && s.splits.length === 0) {
+      // backed over the start line and crossed it again before gate 1: simply restart the lap
+      this.beginLap(cr.tau, dt);
+      this.emit('start', 0, 0);
+      return true;
+    }
     // skipped s.nextGate: the lap no longer counts
     if (this.lapValid) {
       this.lapValid = false;
