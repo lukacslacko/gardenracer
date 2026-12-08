@@ -30,7 +30,9 @@
 //       and a loose cushion reduce the rate; moisture near the optimum (w ~ 0.6) speeds it up.
 //    4. Bearing failure: capacity q_b = qBear (0.2 + 0.8 c_eff^1.5)(1 - 0.8 wet)(1 + depth/hardDepth)^2. Where the
 //       local pressure exceeds it, the tyre sinks plastically and pushes the soil aside (berms) and ahead (bow
-//       wave). Depth hardening makes ruts saturate (~1 cm dry, 3-4 cm in mud).
+//       wave). Below failure every load cycle still leaves a little permanent shear deformation (cyclic creep,
+//       zCyclic (p/q_b)^2, suppressed by turf): ruts keep deepening and berms keep growing lap after lap.
+//       Depth hardening makes both saturate (~1-1.5 cm on the dry dirt patch, 3-4 cm in the mud).
 //    5. Gravel is pushed aside (kGravelPush per pass, more with slip) and scattered: the wheel line thins until
 //       soil shows.
 //    6. Slip digging: slip work E = mu p tanh(v_slip / slipSat) v_slip * t_under (J/m^2) tears the turf (kTear)
@@ -38,7 +40,12 @@
 //       protected by roots; wet soil churns easily). A share (up to ejectSpin / ejectSlide) is thrown as ejecta
 //       with the tread velocity (wheelspin: backwards, 17-46 deg up; sliding: outwards; braking: pushed ahead),
 //       the rest piles just behind the patch (roost mound) or beside it on the slide side (corner berms).
-//   Water: tyres that went through the puddle are wet and print darker wet tracks that dry within ~1-2 min.
+//   Patch length grows with the local sinkage (a tyre spinning in its own hole touches a longer arc), so holes
+//   dug by wheelspin lengthen as they deepen. Segments much longer than the reported speed allows (respawn,
+//   landing after a jump) are not rolled over — only the end point is loaded.
+//   Water & mud: tyres that went through the puddle are wet and print darker wet tracks that dry within ~1-2 min;
+//   sticky mud clings to the tyres (`tyreMud`, counted in the volume balance) and is shed over the next metre or
+//   two. Water stands at the puddle level within 1.35x the puddle ellipse, so ruts dug there fill with water.
 //   Visual-only ejecta: 'dust' on dry fast dirt, 'water' spray in the puddle, 'grass' clippings when turf tears.
 //
 // tick(dt) — slow processes on ACTIVE 16x16-cell tiles only (budgeted, round robin):
@@ -88,9 +95,18 @@ const SEED = 0x6a7d3c1;
 interface PuddleBox {
   x: number;
   z: number;
-  r2: number;
+  /** rotated ellipse axes scaled by 1/radius (u = (dx*c + dz*s) * iu, v = (-dx*s + dz*c) * iv) */
+  c: number;
+  s: number;
+  iu: number;
+  iv: number;
   level: number;
 }
+
+/** Water stands at the puddle level inside the puddle ellipse scaled by this (ruts dug at its rim fill up)... */
+const PUDDLE_REACH = 1.35;
+/** ...fading out over the outer part so a rut leaving the puddle does not end in a water cliff. */
+const PUDDLE_FADE0 = 1.15;
 
 export class GroundSim {
   readonly nx: number = GRID.nx;
@@ -140,8 +156,10 @@ export class GroundSim {
     ejectedVolume: 0, depositedVolume: 0, compactedVolume: 0, lostVolume: 0, ejectaEvents: 0, applyWheelCalls: 0,
     applyWheelMs: 0, tickMs: 0, tickMsMax: 0, applyWheelMsTotal: 0, tickMsTotal: 0, relaxTiles: 0, slowTiles: 0,
   };
-  /** per-wheel tyre wetness 0..1 (wet / muddy tyres) — handy for CarModel visuals; index = wheel */
+  /** per-wheel tyre wetness 0..1 (wet tyres) — handy for CarModel visuals; index = wheel */
   readonly tyreWet = new Float32Array(8);
+  /** per-wheel mud carried on the tyre (m^3; ~0..6e-6) — CarModel can render muddy tyres from it */
+  readonly tyreMud = new Float32Array(8);
 
   /** tile bookkeeping (dirty / touched / active work queues) */
   readonly tiles: TileTracker;
@@ -171,7 +189,9 @@ export class GroundSim {
     this.compaction0 = new Float32Array(n);
     this.wetness0 = new Float32Array(n);
     this.tiles = new TileTracker(this.nx, this.nz);
-    this.puddles = PUDDLES.map((p) => ({ x: p.x, z: p.z, r2: (p.rx + 1) * (p.rx + 1), level: p.level }));
+    this.puddles = PUDDLES.map((p) => ({
+      x: p.x, z: p.z, c: Math.cos(p.rot), s: Math.sin(p.rot), iu: 1 / p.rx, iv: 1 / p.rz, level: p.level,
+    }));
     this.buildPristine();
     this.deformer = new WheelDeformer(this);
     this.slow = new SlowProcesses(this);
@@ -209,6 +229,7 @@ export class GroundSim {
     this.flatDirX.fill(0);
     this.flatDirZ.fill(0);
     this.tyreWet.fill(0);
+    this.tyreMud.fill(0);
     this.tiles.reset();
     this.deformer.reset();
     this.rand = rng(SEED);
@@ -285,15 +306,31 @@ export class GroundSim {
     return out.set(-hx, 2 * span, -hz).normalize();
   }
 
-  /** Water depth above the ground at (x, z) (m). Water stands at the puddle level wherever the ground is lower. */
+  /**
+   * Water depth above the ground at (x, z) (m). Water stands at the puddle level wherever the ground is lower,
+   * within 1.35x the puddle ellipse (so ruts dug into its rim fill with water; fades out over the outer rim).
+   */
   waterDepthAt(x: number, z: number): number {
+    return this.waterAbove(x, z, this.heightAt(x, z));
+  }
+
+  private waterAbove(x: number, z: number, h: number): number {
     let d = 0;
     for (let q = 0; q < this.puddles.length; q++) {
       const p = this.puddles[q];
       const dx = x - p.x;
       const dz = z - p.z;
-      if (!(dx * dx + dz * dz <= p.r2)) continue;
-      const w = p.level - this.heightAt(x, z);
+      const u = (dx * p.c + dz * p.s) * p.iu;
+      const v = (-dx * p.s + dz * p.c) * p.iv;
+      const r2 = u * u + v * v;
+      if (!(r2 < PUDDLE_REACH * PUDDLE_REACH)) continue;
+      let w = p.level - h;
+      if (w <= 0) continue;
+      const r = Math.sqrt(r2);
+      if (r > PUDDLE_FADE0) {
+        const t = (r - PUDDLE_FADE0) / (PUDDLE_REACH - PUDDLE_FADE0);
+        w *= 1 - t * t * (3 - 2 * t);
+      }
       if (w > d) d = w;
     }
     return d;
@@ -334,16 +371,7 @@ export class GroundSim {
     out.loose = lerp4(this.loose, k, this.nx, tx, tz);
     out.compaction = lerp4(this.compaction, k, this.nx, tx, tz);
     out.wetness = lerp4(this.wetness, k, this.nx, tx, tz);
-    let w = 0;
-    for (let q = 0; q < this.puddles.length; q++) {
-      const p = this.puddles[q];
-      const dx = x - p.x;
-      const dz = z - p.z;
-      if (!(dx * dx + dz * dz <= p.r2)) continue;
-      const d = p.level - out.height;
-      if (d > w) w = d;
-    }
-    out.water = w;
+    out.water = this.waterAbove(x, z, out.height);
     return deriveSurface(out);
   }
 
@@ -452,9 +480,11 @@ export class GroundSim {
 
   /**
    * Debug: volume bookkeeping over the whole grid (~5 ms). `residual` should be ~0: net height change equals
-   * deposited - ejected - compacted (- lost).
+   * deposited - ejected - compacted - carried on tyres (- lost).
    */
-  volumeBalance(): { net: number; deposited: number; ejected: number; compacted: number; inFlight: number; residual: number } {
+  volumeBalance(): {
+    net: number; deposited: number; ejected: number; compacted: number; carried: number; inFlight: number; residual: number;
+  } {
     let s = 0;
     const H = this.height;
     const B = this.base;
@@ -462,13 +492,16 @@ export class GroundSim {
     const a = this.cell * this.cell;
     const st = this.stats;
     const net = s * a;
+    let carried = 0;
+    for (let i = 0; i < this.tyreMud.length; i++) carried += this.tyreMud[i];
     return {
       net,
       deposited: st.depositedVolume,
       ejected: st.ejectedVolume,
       compacted: st.compactedVolume,
+      carried,
       inFlight: st.ejectedVolume - st.depositedVolume,
-      residual: net - (st.depositedVolume - st.lostVolume - st.ejectedVolume - st.compactedVolume),
+      residual: net - (st.depositedVolume - st.lostVolume - st.ejectedVolume - st.compactedVolume - carried),
     };
   }
 

@@ -97,6 +97,12 @@ export const DEFAULT_SIM_PARAMS = {
   kGravelPush: 0.02,
 
   // ---- water ---------------------------------------------------------------------------------------
+  /** fraction of wet loose soil (mud) that sticks to the tyre per pass */
+  mudPick: 0.05,
+  /** max mud carried per tyre (m^3) */
+  mudCapacity: 6e-6,
+  /** carried mud is shed exponentially over this distance (m) on drier ground */
+  mudDropDist: 1.2,
   /** distance (m) over which a wet tyre dries out on dry ground */
   tyreDryDist: 3.5,
   /** drying time constant (s) of wet tyre tracks back to the base moisture */

@@ -101,6 +101,13 @@ export class WheelDeformer {
   private cMl = -1;
   private cLat = 1;
   private cTyreWet = 0;
+  private cWheel = 0;
+  /** mud pickup allowed (wet ground) / shedding allowed (drier ground) */
+  private cMudPick = false;
+  private cMudDrop = false;
+  /** room left on the tyre for mud (m^3) and picked-up height this call */
+  private mudRoom = 0;
+  private picked = 0;
   // ---- per-call accumulators (height units * position) ----
   private eS = 0;
   private eSX = 0;
@@ -141,7 +148,9 @@ export class WheelDeformer {
     let dx = x1 - x0;
     let dz = z1 - z0;
     let dist = Math.sqrt(dx * dx + dz * dz);
-    if (dist > P.teleportDist) {
+    // a segment much longer than the reported speeds allow (respawn, landing after a jump) is not rolled over
+    const vMax = (Number.isFinite(c.speed) ? Math.abs(c.speed) : 0) + Math.abs(Number.isFinite(c.slipLat) ? c.slipLat : 0);
+    if (dist > P.teleportDist || dist > Math.max(0.15, vMax * dt * 3)) {
       x0 = x1;
       z0 = z1;
       dx = dz = dist = 0;
@@ -216,6 +225,11 @@ export class WheelDeformer {
     this.cMl = sl >= 0 ? -1 : 1;
     this.cLat = st >= 0 ? 1 : -1;
     this.cTyreWet = g.tyreWet[wi];
+    this.cWheel = wi;
+    this.cMudPick = wetAt > 0.45 && looseAt > 1e-4;
+    this.cMudDrop = wetAt < 0.4 && water <= 0;
+    this.mudRoom = Math.max(0, P.mudCapacity - g.tyreMud[wi]);
+    this.picked = 0;
 
     this.eS = this.eSX = this.eSZ = 0;
     this.eG = this.eGX = this.eGZ = 0;
@@ -231,6 +245,7 @@ export class WheelDeformer {
       this.segment(x0 + dx * a, z0 + dz * a, x0 + dx * b, z0 + dz * b, sdt, 0);
     }
     g.version++;
+    if (this.picked > 0) g.tyreMud[wi] += this.picked * g.cell * g.cell;
 
     // ---- tyre water: wet tyres print wet tracks and dry over a few metres ----
     let tw = g.tyreWet[wi];
@@ -415,6 +430,8 @@ export class WheelDeformer {
     const slideK = 1 + this.cSlide;
     const bow = P.bowShare;
     const tyreWet = this.cTyreWet;
+    const mudPick = this.cMudPick;
+    const ca = cell * cell;
     const mlx = this.cMl * fx;
     const mlz = this.cMl * fz;
     const latx = this.cLat * rx;
@@ -648,6 +665,16 @@ export class WheelDeformer {
           latG = dg * keep * aT;
         }
 
+        // sticky mud clings to the tyre (shed again on drier ground, see below)
+        if (mudPick && wetF > 0.45 && L > 1e-5 && this.mudRoom > 0) {
+          let pk = L * P.mudPick * pf * wetF;
+          if (pk * ca > this.mudRoom) pk = this.mudRoom / ca;
+          L -= pk;
+          h -= pk;
+          this.mudRoom -= pk * ca;
+          this.picked += pk;
+        }
+
         // wet tyres print wet tracks
         if (tyreWet > 0.03) {
           const w0 = W0[k];
@@ -744,6 +771,25 @@ export class WheelDeformer {
       }
     }
     g.stats.compactedVolume += compacted * cell * cell;
+
+    // shed carried mud along the segment (exponential over mudDropDist of travel)
+    const wi = this.cWheel;
+    const carried = g.tyreMud[wi];
+    if (this.cMudDrop && carried > 1e-10 && dist > 0) {
+      const vol = carried * (1 - Math.exp(-dist / P.mudDropDist));
+      g.tyreMud[wi] = carried - vol;
+      const a = vol / ca / 4;
+      const ox = rx * hw * 0.45;
+      const oz = rz * hw * 0.45;
+      const x1 = ax + Dx * 0.25;
+      const z1 = az + Dz * 0.25;
+      const x2 = ax + Dx * 0.75;
+      const z2 = az + Dz * 0.75;
+      this.splat(addL, x1 + ox, z1 + oz, a);
+      this.splat(addL, x1 - ox, z1 - oz, a);
+      this.splat(addL, x2 + ox, z2 + oz, a);
+      this.splat(addL, x2 - ox, z2 - oz, a);
+    }
 
     // apply the deferred additions
     for (let r = 0; r < wh; r++) {
