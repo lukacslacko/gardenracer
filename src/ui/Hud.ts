@@ -60,7 +60,6 @@ export class Hud {
   private visible = true;
   private camLabel = '';
   private camTimer = 0;
-  private frames = 0;
   private fpsTimer = 0;
   private fpsShown = -1;
   private lights: boolean | null = null;
@@ -138,9 +137,6 @@ export class Hud {
     bus.on('notify', (n) => this.toasts.show(n.text, n.kind === 'good' ? 'good' : n.kind === 'warn' ? 'warn' : 'info', n.duration ?? 2.8));
     bus.on('lap', (e) => this.onLap(e));
     bus.on('cameraMode', (c) => this.showCamera(c.label));
-    bus.on('groundReset', () => {
-      /* toast comes from Game via 'notify' */
-    });
 
     if (!params.test) {
       if (!getFlag('helpSeen')) this.overlays.openHelp(true);
@@ -222,6 +218,8 @@ export class Hud {
     if (n !== this.night) {
       this.night = n;
       this.timeChip.innerHTML = n ? ICONS.moon : ICONS.sun;
+      // softer whites at night so the HUD doesn't glare over a dark garden
+      setClass(this.el, 'gr-night', n === 1);
     }
     if (uiBridge.gamepadName !== this.padShown) {
       this.padShown = uiBridge.gamepadName;
@@ -229,8 +227,7 @@ export class Hud {
       this.padChip.title = this.padShown ?? '';
     }
 
-    // fps
-    this.frames++;
+    // fps (refreshed twice a second)
     this.fpsTimer += dt;
     if (this.fpsTimer >= 0.5) {
       const show = settings.showFps || this.debug;
@@ -240,7 +237,6 @@ export class Hud {
         this.fpsEl.textContent = show ? `${f} fps` : '';
       }
       this.fpsTimer = 0;
-      this.frames = 0;
     }
     this.knownBest = d.lap ? d.lap.bestLap : null;
   }

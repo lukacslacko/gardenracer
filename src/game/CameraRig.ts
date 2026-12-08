@@ -97,7 +97,9 @@ export class CameraRig {
   private betterTime = 0;
 
   // orbit
+  /** orbit azimuth relative to the lazily followed car heading */
   private orbitAz = 0;
+  private readonly orbitHeading = new AngleSpring(1.6);
   private orbitEl = 0.35;
   private orbitR = 2.2;
   private orbitVAz = 0;
@@ -374,23 +376,27 @@ export class CameraRig {
         const oy = cam.y - (p.y + 0.08);
         const oz = cam.z - p.z;
         const r = Math.hypot(ox, oy, oz);
+        // the orbit angle is relative to a lazily followed heading: a chosen view (side-on, front 3/4...) stays
+        // while the car drives around
+        this.orbitHeading.reset(heading);
         if (!snap && r > 0.3 && r < 4.5) {
           // continue from a nearby camera (chase / cockpit) without a jump
           this.orbitR = clamp(r, 1.0, 3.5);
-          this.orbitAz = Math.atan2(ox, oz);
+          this.orbitAz = Math.atan2(ox, oz) - heading;
           this.orbitEl = clamp(Math.asin(clamp(oy / r, -1, 1)), 0.05, 1.4);
         } else {
           // a flattering front three-quarter view
           this.orbitR = 1.9;
-          this.orbitAz = heading - 2.3;
+          this.orbitAz = -2.3;
           this.orbitEl = 0.32;
         }
         this.orbitVAz = 0;
         this.orbitVEl = 0;
+        const az = heading + this.orbitAz;
         this.v4.set(
-          p.x + this.orbitR * Math.cos(this.orbitEl) * Math.sin(this.orbitAz),
+          p.x + this.orbitR * Math.cos(this.orbitEl) * Math.sin(az),
           p.y + 0.08 + this.orbitR * Math.sin(this.orbitEl),
-          p.z + this.orbitR * Math.cos(this.orbitEl) * Math.cos(this.orbitAz),
+          p.z + this.orbitR * Math.cos(this.orbitEl) * Math.cos(az),
         );
         this.v2.set(p.x, p.y + 0.08, p.z);
         this.orbitFollow.reset(this.v2, this.v4);
@@ -659,13 +665,18 @@ export class CameraRig {
       this.orbitVEl *= k;
     }
     this.orbitEl = clamp(this.orbitEl, -0.05, 1.45);
+    if (this.orbitAz > Math.PI * 4 || this.orbitAz < -Math.PI * 4) this.orbitAz = wrapAngle(this.orbitAz);
+    // lazily follow the car's heading (held while it tumbles)
+    const heading = this.heading(s);
+    this.orbitHeading.update(heading, dt, 0, this.upY(s) > 0.3 ? 1.6 : 0);
     const tx = this.orbitTX.update(p.x, dt, v.x);
     const ty = this.orbitTY.update(p.y + 0.08, dt, this.vySm);
     const tz = this.orbitTZ.update(p.z, dt, v.z);
     const r = this.orbitR;
     const ce = Math.cos(this.orbitEl);
+    const az = this.orbitHeading.x + this.orbitAz;
     const base = this.v2.set(tx, ty, tz);
-    const des = this.v4.set(tx + r * ce * Math.sin(this.orbitAz), ty + r * Math.sin(this.orbitEl), tz + r * ce * Math.cos(this.orbitAz));
+    const des = this.v4.set(tx + r * ce * Math.sin(az), ty + r * Math.sin(this.orbitEl), tz + r * ce * Math.cos(az));
     const pos = this.orbitFollow.solve(dt, base, base, des, ORBIT_FOLLOW, this.tPos);
     this.lookAtQuat(pos, base, this.tQuat);
     this.tFov = 55;

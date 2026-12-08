@@ -23,6 +23,7 @@ export const HUD_CSS = /* css */ `
   text-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
   -webkit-font-smoothing: antialiased;
 }
+.gr-hud.gr-night { --gr-text: #e3e8de; --gr-dim: rgba(222, 230, 216, 0.56); --gr-faint: rgba(222, 230, 216, 0.32); --gr-line: rgba(255, 255, 255, 0.1); }
 .gr-hud * { box-sizing: border-box; }
 .gr-hud svg { display: block; }
 .gr-panel {

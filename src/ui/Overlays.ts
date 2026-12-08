@@ -88,7 +88,7 @@ export class Overlays {
     const pad = h('div', 'gr-pad', `<div class="gr-sec-title">Gamepad</div>`, this.helpCard);
     const padGrid = h('div', 'gr-pad-grid', undefined, pad);
     for (const r of GAMEPAD_HELP) h('span', '', `${r.keys.map((k) => `<span class="gr-kbd">${esc(k)}</span>`).join('')}${esc(r.label)}`, padGrid);
-    const foot = h('div', 'gr-card-foot', '<span class="gr-foot-hint">Press <kbd>H</kbd> any time to see this again</span>', this.helpCard);
+    const foot = h('div', 'gr-card-foot', '<span class="gr-foot-hint">Hit <kbd>W</kbd> to start driving · <kbd>H</kbd> brings this back</span>', this.helpCard);
     button('gr-btn gr-primary', `Let's drive ${ICONS.play}`, () => this.closeModal(), foot);
 
     // ---- pause -----------------------------------------------------------------------------------
@@ -215,7 +215,9 @@ export class Overlays {
     button('gr-btn', esc(req.cancel ?? 'Cancel'), () => this.resolveConfirm(false), row);
     // (deliberately not focused: Space is the handbrake and must never confirm a destructive dialog)
     button(`gr-btn ${req.danger ? 'gr-danger gr-solid' : 'gr-primary'}`, esc(req.ok), () => this.resolveConfirm(true), row);
-    h('div', 'gr-foot-hint', '<kbd>Enter</kbd> confirm · <kbd>Esc</kbd> cancel', this.confirmCard).style.marginTop = '12px';
+    const hint = h('div', 'gr-foot-hint', '<kbd>Enter</kbd> confirm · <kbd>Esc</kbd> cancel', this.confirmCard);
+    hint.style.marginTop = '12px';
+    hint.style.justifyContent = 'flex-end';
     this.modal = 'confirm';
     this.refresh();
   }

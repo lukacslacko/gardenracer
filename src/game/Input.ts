@@ -130,6 +130,7 @@ export class Input {
       if (code === 'KeyM' && !e.repeat) this.fire('map');
       return;
     }
+    if (code === 'Tab' && uiBridge.modalOpen()) return; // keyboard navigation inside menus
     if (PREVENT_DEFAULT.has(code)) e.preventDefault();
     if (DRIVE_CODES.has(code)) {
       this.keys.add(code);

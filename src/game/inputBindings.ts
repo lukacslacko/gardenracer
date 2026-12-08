@@ -89,7 +89,7 @@ export const KEYBOARD_HELP: HelpSection[] = [
     title: 'Camera',
     rows: [
       { keys: ['C'], label: 'Next camera' },
-      { keys: ['V'], label: 'Standing viewpoint' },
+      { keys: ['V'], label: 'Spectator spot' },
       { keys: ['Drag'], label: 'Look around · orbit' },
       { keys: ['Wheel'], label: 'Zoom' },
       { keys: ['L'], label: 'Headlights' },
