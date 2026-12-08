@@ -1,0 +1,976 @@
+// Tyre → ground interaction (GroundSim.applyWheel). Owner: ground-sim. The model is documented in GroundSim.ts.
+//
+// Implementation notes
+// * The contact patch (W x Lp rectangle aligned with the wheel heading) is swept along the segment exactly: for
+//   each cell the time interval spent under the moving patch is solved analytically per axis. This yields the
+//   pass fraction (rolling processes) and time under the patch (slip work) without gaps or double counting.
+// * All material moved by one segment (berms, bow wave, roost pile, gravel scatter) is accumulated in a small
+//   scratch window and applied after the cell loop (Jacobi style), so the result does not depend on the order in
+//   which cells are visited.
+// * Ejecta are accumulated per wheel and kind and emitted at ~60 Hz with volume-weighted positions and velocities
+//   from the tread kinematics; tiny remainders are re-deposited locally so volume is always conserved.
+import { GRAVITY } from '../core/config';
+import type { Ejecta, MaterialKind, WheelGroundContact } from '../core/types';
+import type { GroundSim } from './GroundSim';
+
+const SCR = 64;
+const MARGIN = 8;
+const MAXW = 8;
+
+const sstep = (e0: number, e1: number, x: number): number => {
+  let t = (x - e0) / (e1 - e0);
+  t = t < 0 ? 0 : t > 1 ? 1 : t;
+  return t * t * (3 - 2 * t);
+};
+
+/** clamp with a fallback for NaN / ±Infinity */
+const num = (v: number, lo: number, hi: number, fallback: number): number =>
+  v >= lo ? (v <= hi ? v : hi) : v < lo ? lo : fallback;
+
+/** Per-wheel pending ejecta + latest kinematics. */
+class WheelAcc {
+  dVol = 0;
+  dX = 0;
+  dZ = 0;
+  dAge = 0;
+  gVol = 0;
+  gX = 0;
+  gZ = 0;
+  gAge = 0;
+  clip = 0;
+  cX = 0;
+  cZ = 0;
+  cAge = 0;
+  dust = 0;
+  water = 0;
+  idle = 0;
+  fx = 0;
+  fz = -1;
+  vpx = 0;
+  vpz = 0;
+  /** wheel surface speed relative to the hub (m/s, + = rolling forward) */
+  tread = 0;
+  sl = 0;
+  st = 0;
+  aL = 1;
+  speed = 0;
+  y = 0;
+  wet = 0;
+  px = 0;
+  pz = 0;
+  hw = 0.034;
+
+  clear(): void {
+    this.dVol = this.dX = this.dZ = this.dAge = 0;
+    this.gVol = this.gX = this.gZ = this.gAge = 0;
+    this.clip = this.cX = this.cZ = this.cAge = 0;
+    this.dust = this.water = this.idle = 0;
+    this.vpx = this.vpz = this.tread = this.sl = this.st = this.speed = 0;
+  }
+}
+
+export class WheelDeformer {
+  private readonly addL = new Float32Array(SCR * SCR);
+  private readonly addG = new Float32Array(SCR * SCR);
+  private wi0 = 0;
+  private wj0 = 0;
+  private ww = 0;
+  private wh = 0;
+  // bounds of splat targets in the current segment (cells)
+  private mi0 = 0;
+  private mi1 = 0;
+  private mj0 = 0;
+  private mj1 = 0;
+  private readonly acc: WheelAcc[] = [];
+  private readonly ej: Ejecta = { kind: 'dirt', x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, volume: 0, size: 0.004, count: 1 };
+
+  // ---- per-call constants ----
+  private cFx = 0;
+  private cFz = -1;
+  private cW = 0.068;
+  private cHW = 0.034;
+  private cHL = 0.018;
+  private cP = 5000;
+  private cAL = 1;
+  private cAT = 0;
+  private cSlipPow = 0;
+  private cSlipF = 0;
+  private cFEj = 0;
+  private cSideR = 0.5;
+  private cSlide = 0;
+  private cMl = -1;
+  private cLat = 1;
+  private cTyreWet = 0;
+  // ---- per-call accumulators (height units * position) ----
+  private eS = 0;
+  private eSX = 0;
+  private eSZ = 0;
+  private eG = 0;
+  private eGX = 0;
+  private eGZ = 0;
+  private eC = 0;
+  private eCX = 0;
+  private eCZ = 0;
+  private anySlow = false;
+
+  constructor(private readonly g: GroundSim) {
+    for (let i = 0; i < MAXW; i++) this.acc.push(new WheelAcc());
+  }
+
+  reset(): void {
+    for (const a of this.acc) a.clear();
+  }
+
+  apply(c: WheelGroundContact): void {
+    const g = this.g;
+    const P = g.params;
+    let load = c.load;
+    if (!(load > 0)) return;
+    if (load > 1000) load = 1000;
+    const x1 = c.x1;
+    const z1 = c.z1;
+    if (!(Number.isFinite(x1) && Number.isFinite(z1))) return;
+    if (x1 < g.minX - 0.3 || x1 > g.maxX + 0.3 || z1 < g.minZ - 0.3 || z1 > g.maxZ + 0.3) return;
+    let x0 = c.x0;
+    let z0 = c.z0;
+    if (!(Number.isFinite(x0) && Number.isFinite(z0))) {
+      x0 = x1;
+      z0 = z1;
+    }
+    const dt = num(c.dt, 1e-4, 0.05, 1 / 120);
+    let dx = x1 - x0;
+    let dz = z1 - z0;
+    let dist = Math.sqrt(dx * dx + dz * dz);
+    if (dist > P.teleportDist) {
+      x0 = x1;
+      z0 = z1;
+      dx = dz = dist = 0;
+    }
+    let fx = c.fwdX;
+    let fz = c.fwdZ;
+    const fl = Math.sqrt(fx * fx + fz * fz);
+    if (!(fl > 1e-6 && fl < 1e6)) {
+      if (dist > 1e-6) {
+        fx = dx / dist;
+        fz = dz / dist;
+      } else {
+        fx = 0;
+        fz = -1;
+      }
+    } else {
+      fx /= fl;
+      fz /= fl;
+    }
+    const W = num(c.width, 0.02, 0.2, 0.068);
+    const R = num(c.radius, 0.02, 0.3, 0.072);
+    const sl = num(c.slipLong, -60, 60, 0);
+    const st = num(c.slipLat, -60, 60, 0);
+    const speed = num(c.speed, 0, 80, dist / dt);
+    const wi = (c.wheel | 0) & (MAXW - 1);
+    const A = this.acc[wi];
+
+    // ---- surface at the patch → patch geometry ----
+    const s = g.probe(x1, z1);
+    const water = s.water;
+    const wetAt = s.wetness;
+    const muAt = s.mu;
+    const looseAt = s.loose;
+    const grassAt = s.grass;
+    const gravelAt = s.gravel;
+    const hAt = s.height;
+    let defl = load / P.tyreStiffness;
+    if (defl > 0.4 * R) defl = 0.4 * R;
+    // a tyre sitting in a hole / rut touches a longer arc: Lp = 2 sqrt(2 R (deflection + sinkage))
+    let sunk = g.sampleField(g.base, x1, z1) - hAt;
+    if (!(sunk > 0)) sunk = 0;
+    else if (sunk > 0.5 * R) sunk = 0.5 * R;
+    let Lp = 2 * Math.sqrt(2 * R * (defl + s.softness * P.softSink + 0.5 * sunk));
+    if (Lp < 0.012) Lp = 0.012;
+    else if (Lp > 1.3 * R) Lp = 1.3 * R;
+    this.cFx = fx;
+    this.cFz = fz;
+    this.cW = W;
+    this.cHW = W * 0.5;
+    this.cHL = Lp * 0.5;
+    this.cP = load / (W * Lp);
+
+    // ---- slip ----
+    const asl = Math.abs(sl);
+    const ast = Math.abs(st);
+    const vs = Math.sqrt(sl * sl + st * st);
+    const aL = asl + ast > 1e-6 ? asl / (asl + ast) : 1;
+    this.cAL = aL;
+    this.cAT = 1 - aL;
+    this.cSlipPow = vs > 0.02 ? muAt * Math.tanh(vs / P.slipSat) * vs : 0;
+    this.cSlipF = Math.tanh(vs / 1.5);
+    let ejL = P.ejectSpin * sstep(0.3, 3, asl);
+    if (sl < 0) ejL *= 0.25; // braking mostly ploughs material ahead
+    const ejT = P.ejectSlide * sstep(0.8, 4, ast);
+    let fEj = (aL * ejL + (1 - aL) * ejT) * (1 + 0.25 * sstep(0.5, 0.9, wetAt));
+    if (fEj > 0.85) fEj = 0.85;
+    this.cFEj = fEj;
+    this.cSideR = 0.5 + 0.5 * Math.tanh(st / 0.6);
+    let slide = (P.slidePush * ast) / (speed + 0.5);
+    if (slide > 4) slide = 4;
+    this.cSlide = slide;
+    this.cMl = sl >= 0 ? -1 : 1;
+    this.cLat = st >= 0 ? 1 : -1;
+    this.cTyreWet = g.tyreWet[wi];
+
+    this.eS = this.eSX = this.eSZ = 0;
+    this.eG = this.eGX = this.eGZ = 0;
+    this.eC = this.eCX = this.eCZ = 0;
+    this.anySlow = false;
+
+    let nSeg = 1;
+    if (dist > P.maxSegment) nSeg = Math.ceil(dist / P.maxSegment);
+    const sdt = dt / nSeg;
+    for (let q = 0; q < nSeg; q++) {
+      const a = q / nSeg;
+      const b = (q + 1) / nSeg;
+      this.segment(x0 + dx * a, z0 + dz * a, x0 + dx * b, z0 + dz * b, sdt, 0);
+    }
+    g.version++;
+
+    // ---- tyre water: wet tyres print wet tracks and dry over a few metres ----
+    let tw = g.tyreWet[wi];
+    if (water > 0.003 || wetAt > 0.8) tw += (1 - tw) * Math.min(1, dt * 10);
+    else tw *= Math.exp(-dist / P.tyreDryDist);
+    g.tyreWet[wi] = tw;
+
+    // ---- kinematics for ejecta velocities ----
+    const rx = -fz;
+    const rz = fx;
+    A.fx = fx;
+    A.fz = fz;
+    if (dist > 1e-7) {
+      A.vpx = dx / dt;
+      A.vpz = dz / dt;
+    } else {
+      A.vpx = A.vpz = 0;
+    }
+    const vLong = A.vpx * fx + A.vpz * fz;
+    A.tread = vLong + sl; // slipLong := wheel surface speed - ground speed along fwd
+    A.sl = sl;
+    A.st = st;
+    A.aL = aL;
+    A.speed = speed;
+    A.y = hAt;
+    A.wet = wetAt;
+    A.px = x1;
+    A.pz = z1;
+    A.hw = this.cHW;
+    A.idle = 0;
+
+    // ---- accumulate this call's ejecta (positions shifted to the release edge of the patch) ----
+    const ca = g.cell * g.cell;
+    const offX = (this.cMl * fx * this.cHL) * aL + this.cLat * rx * this.cHW * (1 - aL);
+    const offZ = (this.cMl * fz * this.cHL) * aL + this.cLat * rz * this.cHW * (1 - aL);
+    if (this.eS > 0) {
+      const v = this.eS * ca;
+      A.dVol += v;
+      A.dX += (this.eSX / this.eS + offX) * v;
+      A.dZ += (this.eSZ / this.eS + offZ) * v;
+    }
+    if (this.eG > 0) {
+      const v = this.eG * ca;
+      A.gVol += v;
+      A.gX += (this.eGX / this.eG + offX) * v;
+      A.gZ += (this.eGZ / this.eG + offZ) * v;
+    }
+    if (this.eC > 0) {
+      const v = this.eC * ca;
+      A.clip += v;
+      A.cX += (this.eCX / this.eC + offX) * v;
+      A.cZ += (this.eCZ / this.eC + offZ) * v;
+    }
+    if (A.dVol > 0) A.dAge += dt;
+    if (A.gVol > 0) A.gAge += dt;
+    if (A.clip > 0) A.cAge += dt;
+
+    // dust: dry, bare, fast dirt (and wheelspin on it)
+    if (wetAt < 0.35 && grassAt < 0.35 && gravelAt < 0.006 && water <= 0) {
+      const sp = Math.max(0, speed - 1.5) + 0.6 * Math.max(0, vs - 1);
+      if (sp > 0) {
+        A.dust += P.dustRate * sp * (0.35 + sstep(0, 0.008, looseAt)) * (1 - wetAt / 0.35) * (1 - grassAt / 0.35) * dt;
+      }
+    }
+    // spray when the tyre runs through water
+    if (water > 0.001) A.water += P.splashRate * Math.min(water, 0.05) * (speed + 0.5 * vs) * dt;
+
+    this.emit(A, false);
+  }
+
+  /** Called every tick: flush ejecta of wheels that stopped touching the ground. */
+  idle(dt: number): void {
+    for (let i = 0; i < MAXW; i++) {
+      const A = this.acc[i];
+      if (A.dVol === 0 && A.gVol === 0 && A.clip === 0) continue;
+      A.idle += dt;
+      if (A.idle > 0.05) this.emit(A, true);
+    }
+  }
+
+  // ------------------------------------------------------------------------------------------------
+
+  private segment(ax: number, az: number, bx: number, bz: number, dts: number, depth: number): void {
+    const g = this.g;
+    const P = g.params;
+    const nx = g.nx;
+    const nz = g.nz;
+    const cell = g.cell;
+    const inv = 1 / cell;
+    const minX = g.minX;
+    const minZ = g.minZ;
+    const fx = this.cFx;
+    const fz = this.cFz;
+    const rx = -fz;
+    const rz = fx;
+    const hl = this.cHL;
+    const hw = this.cHW;
+    const W = this.cW;
+    const Dx = bx - ax;
+    const Dz = bz - az;
+    const dist = Math.sqrt(Dx * Dx + Dz * Dz);
+    const Du = Dx * fx + Dz * fz;
+    const Dv = Dx * rx + Dz * rz;
+    const ex = Math.abs(fx) * hl + Math.abs(rx) * hw;
+    const ez = Math.abs(fz) * hl + Math.abs(rz) * hw;
+    let ci0 = Math.ceil((Math.min(ax, bx) - ex - minX) * inv - 0.5);
+    let ci1 = Math.floor((Math.max(ax, bx) + ex - minX) * inv - 0.5);
+    let cj0 = Math.ceil((Math.min(az, bz) - ez - minZ) * inv - 0.5);
+    let cj1 = Math.floor((Math.max(az, bz) + ez - minZ) * inv - 0.5);
+    if (ci0 < 0) ci0 = 0;
+    if (cj0 < 0) cj0 = 0;
+    if (ci1 > nx - 1) ci1 = nx - 1;
+    if (cj1 > nz - 1) cj1 = nz - 1;
+    if (ci1 < ci0 || cj1 < cj0) return;
+    const wi0 = Math.max(0, ci0 - MARGIN);
+    const wi1 = Math.min(nx, ci1 + 1 + MARGIN);
+    const wj0 = Math.max(0, cj0 - MARGIN);
+    const wj1 = Math.min(nz, cj1 + 1 + MARGIN);
+    const ww = wi1 - wi0;
+    const wh = wj1 - wj0;
+    if (ww > SCR || wh > SCR) {
+      if (depth < 8) {
+        const mx = (ax + bx) * 0.5;
+        const mz = (az + bz) * 0.5;
+        this.segment(ax, az, mx, mz, dts * 0.5, depth + 1);
+        this.segment(mx, mz, bx, bz, dts * 0.5, depth + 1);
+      }
+      return;
+    }
+    this.wi0 = wi0;
+    this.wj0 = wj0;
+    this.ww = ww;
+    this.wh = wh;
+    this.mi0 = ci0;
+    this.mi1 = ci1;
+    this.mj0 = cj0;
+    this.mj1 = cj1;
+    const addL = this.addL;
+    const addG = this.addG;
+    for (let r = 0; r < wh; r++) {
+      addL.fill(0, r * SCR, r * SCR + ww);
+      addG.fill(0, r * SCR, r * SCR + ww);
+    }
+
+    // motion direction and mean chord of the patch along it (pass fraction = travelled / chord)
+    let mdx = fx;
+    let mdz = fz;
+    let invChord = 0;
+    if (dist > 1e-7) {
+      mdx = Dx / dist;
+      mdz = Dz / dist;
+      const mf = Math.abs(mdx * fx + mdz * fz);
+      const mr = Math.abs(mdx * rx + mdz * rz);
+      const chord = (2 * hl * W) / (2 * hl * mr + W * mf);
+      invChord = dist / chord;
+    }
+    const creep = dts / P.creepTime;
+    const front = Du >= 0 ? 1 : -1;
+
+    const H = g.height;
+    const B = g.base;
+    const GV = g.gravel;
+    const LV = g.loose;
+    const CV = g.compaction;
+    const GR = g.grass;
+    const GF = g.grassFlat;
+    const FX = g.flatDirX;
+    const FZ = g.flatDirZ;
+    const WV = g.wetness;
+    const W0 = g.wetness0;
+
+    const pRef = P.pRef;
+    const invPRef = 1 / pRef;
+    const pPatch = this.cP * 1.25; // crowned profile mean is 0.8
+    const slipPow = this.cSlipPow;
+    const slipF = this.cSlipF;
+    const fEj = this.cFEj;
+    const keep = 1 - fEj;
+    const aL = this.cAL;
+    const aT = this.cAT;
+    const sideR = this.cSideR;
+    const slideK = 1 + this.cSlide;
+    const bow = P.bowShare;
+    const tyreWet = this.cTyreWet;
+    const mlx = this.cMl * fx;
+    const mlz = this.cMl * fz;
+    const latx = this.cLat * rx;
+    const latz = this.cLat * rz;
+    const o1 = hw + 0.6 * cell;
+    const o2 = hw + 1.8 * cell;
+    const oBack1 = hl + 0.8 * cell;
+    const oBack2 = hl + 2.0 * cell;
+    const oFront = hl + 0.7 * cell;
+    const kDigG = P.kDigGravel;
+    const kDigL = P.kDigLoose;
+    const kDigF = P.kDigFirm;
+    const hdDry = P.hardDepthDry;
+    const hdWet = P.hardDepthWet;
+    const rand = g.rand;
+    let compacted = 0;
+
+    for (let j = cj0; j <= cj1; j++) {
+      const zc = minZ + (j + 0.5) * cell;
+      const az_ = zc - az;
+      for (let i = ci0; i <= ci1; i++) {
+        const xc = minX + (i + 0.5) * cell;
+        const ax_ = xc - ax;
+        const u = ax_ * fx + az_ * fz;
+        const v = ax_ * rx + az_ * rz;
+        // time interval [lo, hi] (fraction of the segment) during which the cell is under the patch
+        let lo = 0;
+        let hi = 1;
+        if (Du > 1e-9 || Du < -1e-9) {
+          const t1 = (u - hl) / Du;
+          const t2 = (u + hl) / Du;
+          if (t1 < t2) {
+            if (t1 > lo) lo = t1;
+            if (t2 < hi) hi = t2;
+          } else {
+            if (t2 > lo) lo = t2;
+            if (t1 < hi) hi = t1;
+          }
+        } else if (u > hl || u < -hl) continue;
+        if (Dv > 1e-9 || Dv < -1e-9) {
+          const t1 = (v - hw) / Dv;
+          const t2 = (v + hw) / Dv;
+          if (t1 < t2) {
+            if (t1 > lo) lo = t1;
+            if (t2 < hi) hi = t2;
+          } else {
+            if (t2 > lo) lo = t2;
+            if (t1 < hi) hi = t1;
+          }
+        } else if (v > hw || v < -hw) continue;
+        if (hi <= lo) continue;
+        const dtau = hi - lo;
+        const tm = 0.5 * (lo + hi);
+        const um = u - Du * tm;
+        const vm = v - Dv * tm;
+        let q = (2 * vm) / W;
+        q *= q;
+        q *= q;
+        let prof = 1 - q;
+        if (prof < 0.05) prof = 0.05;
+        const pc = pPatch * prof;
+        let pr = pc * invPRef;
+        if (pr > 2.5) pr = 2.5;
+        const pf = dtau * (invChord + creep);
+        const tu = dts * dtau;
+        const k = j * nx + i;
+
+        let G = GV[k];
+        let L = LV[k];
+        let h = H[k];
+        let c = CV[k];
+        let gr = GR[k];
+        let wv = WV[k];
+        const dep = B[k] - h;
+        const dpos = dep > 0 ? dep : 0;
+        const wetF = sstep(0.3, 0.95, wv);
+        const gSh = G >= 0.03 ? 1 : G / 0.03;
+        let side = 0;
+        let fwdPile = 0;
+        let backS = 0;
+        let latS = 0;
+        let sideG = 0;
+        let backG = 0;
+        let latG = 0;
+        let ejS = 0;
+        let ejG = 0;
+        let clip = 0;
+
+        // 1. grass: flatten in the travel direction, trample
+        if (gr > 0.003) {
+          const fl0 = GF[k];
+          let a = P.kFlatten * pf * pr;
+          if (a > 1) a = 1;
+          GF[k] = fl0 + (1 - fl0) * a;
+          const wb = fl0 < 0.02 ? 1 : a;
+          let ddx = FX[k] * (1 - wb) + mdx * wb;
+          let ddz = FZ[k] * (1 - wb) + mdz * wb;
+          const dl = Math.sqrt(ddx * ddx + ddz * ddz);
+          if (dl > 1e-6) {
+            ddx /= dl;
+            ddz /= dl;
+          } else {
+            ddx = mdx;
+            ddz = mdz;
+          }
+          FX[k] = ddx;
+          FZ[k] = ddz;
+          let tr = P.kTrample * pf * pr * (0.6 + 0.8 * wetF);
+          if (tr > gr) tr = gr;
+          gr -= tr;
+          this.anySlow = true;
+        }
+
+        // 2. loose layer: compaction into firm soil + lateral bulldozing
+        if (L > 1e-7) {
+          const sat = sstep(0.75, 1.0, wv);
+          let lc = L * P.kLooseCompact * pf * pr * (1 - 0.7 * sat);
+          let lp = L * P.kLoosePush * pf * (0.35 + 0.65 * sstep(0, 0.01, L)) * slideK * (1 + wetF);
+          const tot = lc + lp;
+          if (tot > 0.9 * L) {
+            const f = (0.9 * L) / tot;
+            lc *= f;
+            lp *= f;
+          }
+          L -= lc + lp;
+          const lost = lc * P.looseVoid;
+          h -= lost + lp;
+          compacted += lost;
+          // fresh soil incorporated into the firm top is less compacted
+          if (c > 0.3) {
+            let f = (lc - lost) / 0.02;
+            if (f > 1) f = 1;
+            c -= (c - 0.3) * f;
+          }
+          side += lp * (1 - bow);
+          fwdPile += lp * bow;
+        }
+
+        // 3. firm soil compaction towards c_eq(p)
+        let ceq = P.cEqRef * Math.pow(pc * invPRef, P.cEqExp);
+        if (ceq > 0.98) ceq = 0.98;
+        if (c < ceq) {
+          const moist = wv < 0.6 ? 0.6 + wv : Math.max(0.3, 1.2 - 1.6 * (wv - 0.6));
+          let rate = P.kCompact * pf * moist * (1 - P.rootCompactShield * gr) * (1 - 0.7 * gSh) * (1 - 0.5 * sstep(0, 0.015, L));
+          if (rate > 1) rate = 1;
+          const dc = (ceq - c) * rate;
+          c += dc;
+          const sink = P.sinkFull * dc * (1 - P.rootSinkShield * gr);
+          h -= sink;
+          compacted += sink;
+        }
+
+        // 4. bearing failure: plastic sinkage, soil squeezed aside (berms) and ahead (bow wave)
+        const cEff = c + (1 - c) * P.rootStrength * gr;
+        const hd = hdDry + (hdWet - hdDry) * wetF;
+        const dd = 1 + dpos / hd;
+        const qb = P.qBear * (0.2 + 0.8 * cEff * Math.sqrt(cEff)) * (1 - 0.8 * wetF) * dd * dd * (1 + 2 * gSh);
+        const ratio = pc / qb;
+        let dzp = 0;
+        if (ratio > 1) {
+          let over = ratio - 1;
+          if (over > 2) over = 2;
+          dzp = P.zPlastic * pf * over;
+        }
+        // cyclic creep (permanent deformation per load cycle below failure)
+        const rc = ratio < 1.5 ? ratio : 1.5;
+        dzp += P.zCyclic * pf * rc * rc * (1 - 0.85 * gr);
+        if (dzp > 1e-9) {
+          if (dzp > P.zPlasticMax) dzp = P.zPlasticMax;
+          if (L >= dzp) L -= dzp;
+          else L = 0;
+          h -= dzp;
+          side += dzp * (1 - bow);
+          fwdPile += dzp * bow;
+          if (gr > 0 && ratio > 1) {
+            // the turf is cut where the soil under it fails
+            let tear = dzp * 60;
+            if (tear > gr) tear = gr;
+            gr -= tear;
+            clip += tear;
+          }
+        }
+
+        // 5. gravel pushed aside and scattered
+        if (G > 1e-6) {
+          let gp = G * P.kGravelPush * pf * pr * (1 + 2 * slipF);
+          if (gp > 0.5 * G) gp = 0.5 * G;
+          G -= gp;
+          h -= gp;
+          sideG += gp;
+        }
+
+        // 6. slip digging (slip work → tear turf, excavate gravel → loose → firm)
+        if (slipPow > 0) {
+          // shear acts over the whole tread width (flatter than the pressure crown)
+          let E = slipPow * pPatch * (0.45 + 0.55 * prof) * tu;
+          if (gr > 0.003) {
+            let tear = E * P.kTear * (1 + wetF);
+            if (tear > gr) tear = gr;
+            gr -= tear;
+            clip += tear;
+          }
+          let dg = 0;
+          let dl = 0;
+          let df = 0;
+          if (G > 0) {
+            dg = E * kDigG;
+            if (dg > G) dg = G;
+            E -= dg / kDigG;
+            G -= dg;
+          }
+          if (E > 0 && L > 0) {
+            const kl = kDigL * (1 + 0.5 * P.wetDigBoost * wetF);
+            dl = E * kl;
+            if (dl > L) dl = L;
+            E -= dl / kl;
+            L -= dl;
+          }
+          if (E > 0) {
+            const kf = (kDigF * (1.25 - cEff) * (1 + P.wetDigBoost * wetF) * (1 - 0.92 * gr)) / (dd * dd);
+            df = E * kf;
+            if (df > P.maxDigPerCall) df = P.maxDigPerCall;
+          }
+          h -= dg + dl + df;
+          const soil = dl + df;
+          ejS = soil * fEj;
+          ejG = dg * fEj;
+          backS = soil * keep * aL;
+          latS = soil * keep * aT;
+          backG = dg * keep * aL;
+          latG = dg * keep * aT;
+        }
+
+        // wet tyres print wet tracks
+        if (tyreWet > 0.03) {
+          const w0 = W0[k];
+          const tgt = w0 + (0.72 - w0) * tyreWet;
+          if (wv < tgt) {
+            let f = pf * 1.5;
+            if (f > 1) f = 1;
+            wv += (tgt - wv) * f;
+            this.anySlow = true;
+          }
+        }
+
+        GV[k] = G > 0 ? G : 0;
+        LV[k] = L > 0 ? L : 0;
+        H[k] = h;
+        CV[k] = c < 0 ? 0 : c > 1 ? 1 : c;
+        GR[k] = gr > 0 ? gr : 0;
+        WV[k] = wv;
+
+        // ---- deferred placement of moved material ----
+        // point on the patch axis at this cell's longitudinal position (at mid coverage time)
+        const pcx = ax + Dx * tm;
+        const pcz = az + Dz * tm;
+        const axx = pcx + fx * um;
+        const axz = pcz + fz * um;
+        if (side > 0) {
+          const r = side * sideR;
+          const l = side - r;
+          if (r > 0) {
+            this.splat(addL, axx + rx * o1, axz + rz * o1, r * 0.6);
+            this.splat(addL, axx + rx * o2, axz + rz * o2, r * 0.4);
+          }
+          if (l > 0) {
+            this.splat(addL, axx - rx * o1, axz - rz * o1, l * 0.6);
+            this.splat(addL, axx - rx * o2, axz - rz * o2, l * 0.4);
+          }
+        }
+        if (fwdPile > 0) {
+          const ox = pcx + fx * front * oFront + rx * vm;
+          const oz = pcz + fz * front * oFront + rz * vm;
+          this.splat(addL, ox, oz, fwdPile);
+        }
+        if (backS > 0 || backG > 0) {
+          const bx1 = pcx + mlx * oBack1 + rx * vm;
+          const bz1 = pcz + mlz * oBack1 + rz * vm;
+          const bx2 = pcx + mlx * oBack2 + rx * vm;
+          const bz2 = pcz + mlz * oBack2 + rz * vm;
+          if (backS > 0) {
+            this.splat(addL, bx1, bz1, backS * 0.55);
+            this.splat(addL, bx2, bz2, backS * 0.45);
+          }
+          if (backG > 0) {
+            this.splat(addG, bx1, bz1, backG * 0.5);
+            this.splat(addG, bx2, bz2, backG * 0.5);
+          }
+        }
+        if (latS > 0 || latG > 0) {
+          const lx1 = axx + latx * o1;
+          const lz1 = axz + latz * o1;
+          const lx2 = axx + latx * o2;
+          const lz2 = axz + latz * o2;
+          if (latS > 0) {
+            this.splat(addL, lx1, lz1, latS * 0.6);
+            this.splat(addL, lx2, lz2, latS * 0.4);
+          }
+          if (latG > 0) {
+            this.splat(addG, lx1, lz1, latG * 0.5);
+            this.splat(addG, lx2, lz2, latG * 0.5);
+          }
+        }
+        if (sideG > 0) {
+          // stones are flicked aside: random distance 0.5 .. 4.5 cells beyond the tyre edge
+          const toR = rand() < sideR;
+          const sgn = toR ? 1 : -1;
+          const o = hw + (0.5 + 4 * rand()) * cell;
+          const jit = (rand() - 0.5) * 2 * cell;
+          this.splat(addG, axx + rx * sgn * o + fx * jit, axz + rz * sgn * o + fz * jit, sideG);
+        }
+        if (ejS > 0) {
+          this.eS += ejS;
+          this.eSX += ejS * xc;
+          this.eSZ += ejS * zc;
+        }
+        if (ejG > 0) {
+          this.eG += ejG;
+          this.eGX += ejG * xc;
+          this.eGZ += ejG * zc;
+        }
+        if (clip > 0) {
+          this.eC += clip;
+          this.eCX += clip * xc;
+          this.eCZ += clip * zc;
+        }
+      }
+    }
+    g.stats.compactedVolume += compacted * cell * cell;
+
+    // apply the deferred additions
+    for (let r = 0; r < wh; r++) {
+      const row = (wj0 + r) * nx + wi0;
+      const br = r * SCR;
+      for (let q = 0; q < ww; q++) {
+        const a = addL[br + q];
+        const b = addG[br + q];
+        if (a !== 0 || b !== 0) {
+          const k = row + q;
+          LV[k] += a;
+          GV[k] += b;
+          H[k] += a + b;
+        }
+      }
+    }
+    const T = g.tiles;
+    const i0 = Math.min(ci0, this.mi0);
+    const i1 = Math.max(ci1, this.mi1) + 1;
+    const j0 = Math.min(cj0, this.mj0);
+    const j1 = Math.max(cj1, this.mj1) + 1;
+    T.mark(i0, j0, i1, j1, true);
+    T.activateRelax(i0, j0, i1, j1, g.time + P.relaxHold);
+    if (this.anySlow) T.activateSlow(ci0, cj0, ci1 + 1, cj1 + 1, g.time);
+  }
+
+  /** Bilinear splat of `a` (height units) at world (x, z) into an add buffer of the current window. */
+  private splat(buf: Float32Array, x: number, z: number, a: number): void {
+    const g = this.g;
+    let fx = (x - g.minX) / g.cell - 0.5 - this.wi0;
+    let fz = (z - g.minZ) / g.cell - 0.5 - this.wj0;
+    const mx = this.ww - 1.001;
+    const mz = this.wh - 1.001;
+    if (!(fx > 0)) fx = 0;
+    else if (fx > mx) fx = mx;
+    if (!(fz > 0)) fz = 0;
+    else if (fz > mz) fz = mz;
+    const i = fx | 0;
+    const j = fz | 0;
+    const tx = fx - i;
+    const tz = fz - j;
+    const idx = j * SCR + i;
+    buf[idx] += a * (1 - tx) * (1 - tz);
+    buf[idx + 1] += a * tx * (1 - tz);
+    buf[idx + SCR] += a * (1 - tx) * tz;
+    buf[idx + SCR + 1] += a * tx * tz;
+    const ci = this.wi0 + i;
+    const cj = this.wj0 + j;
+    if (ci < this.mi0) this.mi0 = ci;
+    if (ci + 1 > this.mi1) this.mi1 = ci + 1;
+    if (cj < this.mj0) this.mj0 = cj;
+    if (cj + 1 > this.mj1) this.mj1 = cj + 1;
+  }
+
+  // ---- ejecta --------------------------------------------------------------------------------------
+
+  private emit(A: WheelAcc, flush: boolean): void {
+    const P = this.g.params;
+    const interval = P.emitInterval;
+    if (A.dVol > 0 && (flush || A.dAge >= interval || A.dVol >= P.emitMaxVolume)) {
+      if (A.dVol >= P.emitMinVolume) {
+        this.emitMaterial(A, 'dirt', A.dVol, A.dX / A.dVol, A.dZ / A.dVol);
+        A.dVol = A.dX = A.dZ = A.dAge = 0;
+      } else if (flush || A.dAge >= P.emitHold) {
+        this.g.deposit(A.dX / A.dVol, A.dZ / A.dVol, A.dVol, 'dirt', this.g.cell);
+        this.g.stats.depositedVolume -= A.dVol; // local re-deposit, not a landing
+        A.dVol = A.dX = A.dZ = A.dAge = 0;
+      }
+    }
+    if (A.gVol > 0 && (flush || A.gAge >= interval || A.gVol >= P.emitMaxVolume)) {
+      if (A.gVol >= P.emitMinVolume) {
+        this.emitMaterial(A, 'gravel', A.gVol, A.gX / A.gVol, A.gZ / A.gVol);
+        A.gVol = A.gX = A.gZ = A.gAge = 0;
+      } else if (flush || A.gAge >= P.emitHold) {
+        this.g.deposit(A.gX / A.gVol, A.gZ / A.gVol, A.gVol, 'gravel', this.g.cell);
+        this.g.stats.depositedVolume -= A.gVol;
+        A.gVol = A.gX = A.gZ = A.gAge = 0;
+      }
+    }
+    if (A.clip > 0 && (flush || A.cAge >= interval * 2)) {
+      // clip = m^2 of turf cover torn; a lawn has a few thousand blades per m^2
+      const blades = A.clip * 2500;
+      if (blades >= 1 || flush || A.cAge > 0.3) {
+        if (blades >= 0.25) this.emitClippings(A, A.cX / A.clip, A.cZ / A.clip, blades);
+        A.clip = A.cX = A.cZ = A.cAge = 0;
+      }
+    }
+    if (A.dust >= 1) {
+      this.emitDust(A);
+      A.dust -= 1;
+      if (A.dust > 2) A.dust = 2;
+    }
+    if (A.water >= 1) {
+      this.emitWater(A, A.water);
+      A.water = 0;
+    }
+  }
+
+  private send(e: Ejecta): void {
+    const g = this.g;
+    g.stats.ejectaEvents++;
+    if (e.volume > 0) g.stats.ejectedVolume += e.volume;
+    if (g.onEjecta) {
+      g.onEjecta(e);
+    } else if (e.volume > 0) {
+      // nobody renders particles: land it ballistically right away so volume is conserved
+      const t = (2 * Math.max(0, e.vy)) / GRAVITY + 0.05;
+      g.deposit(e.x + e.vx * t, e.z + e.vz * t, e.volume, e.kind, g.cell * 2);
+    }
+  }
+
+  private emitMaterial(A: WheelAcc, kind: MaterialKind, vol: number, x: number, z: number): void {
+    const rand = this.g.rand;
+    const e = this.ej;
+    const fx = A.fx;
+    const fz = A.fz;
+    const rx = -fz;
+    const rz = fx;
+    let vx = A.vpx;
+    let vz = A.vpz;
+    let vy = 0.25 + 0.35 * rand();
+    const aL = A.aL;
+    const aT = 1 - aL;
+    if (A.sl > 0.05) {
+      // wheelspin: lugs fling material off the tread (relative speed |tread|), backwards and up
+      const f = (0.45 + 0.35 * rand()) * aL;
+      const el = 0.3 + 0.5 * rand(); // 17..46 deg
+      const sp = Math.abs(A.tread) * f;
+      const sgn = A.tread >= 0 ? 1 : -1;
+      const ce = Math.cos(el) * sp * sgn;
+      vx -= fx * ce;
+      vz -= fz * ce;
+      vy += Math.sin(el) * sp;
+    } else if (A.sl < -0.05) {
+      // braking: material ploughed ahead of the tyre, slower than the car
+      const f = 0.3 + 0.4 * rand();
+      vx = A.vpx * (0.5 + 0.4 * rand()) + fx * Math.abs(A.sl) * f * aL;
+      vz = A.vpz * (0.5 + 0.4 * rand()) + fz * Math.abs(A.sl) * f * aL;
+      vy += Math.abs(A.sl) * 0.15 * rand();
+    }
+    if (aT > 0.05) {
+      // lateral slide: the sidewall shoves material outwards
+      const sp = Math.abs(A.st) * (0.6 + 0.6 * rand()) * aT;
+      const sg = A.st >= 0 ? 1 : -1;
+      vx += rx * sg * sp;
+      vz += rz * sg * sp;
+      vy += sp * (0.2 + 0.35 * rand());
+    }
+    // a little random scatter
+    const jit = 0.15 + 0.08 * Math.sqrt(vx * vx + vz * vz);
+    vx += (rand() - 0.5) * jit;
+    vz += (rand() - 0.5) * jit;
+    e.kind = kind;
+    e.x = x;
+    e.z = z;
+    e.y = A.y + 0.012;
+    e.vx = vx;
+    e.vy = vy;
+    e.vz = vz;
+    e.volume = vol;
+    let size: number;
+    if (kind === 'gravel') size = 0.006 + 0.004 * rand();
+    else size = (0.003 + 0.003 * rand()) * (1 + 0.6 * A.wet);
+    e.size = size;
+    const n = Math.round(vol / (4.19 * size * size * size));
+    e.count = n < 1 ? 1 : n > 16 ? 16 : n;
+    this.send(e);
+  }
+
+  private emitClippings(A: WheelAcc, x: number, z: number, blades: number): void {
+    const rand = this.g.rand;
+    const e = this.ej;
+    const fx = A.fx;
+    const fz = A.fz;
+    let vx = A.vpx * 0.6;
+    let vz = A.vpz * 0.6;
+    const sp = Math.min(6, Math.abs(A.tread - (A.vpx * fx + A.vpz * fz)) + Math.abs(A.st)) * (0.3 + 0.3 * rand());
+    const sgn = A.sl >= 0 ? -1 : 1;
+    vx += fx * sgn * sp + (rand() - 0.5) * 0.6;
+    vz += fz * sgn * sp + (rand() - 0.5) * 0.6;
+    e.kind = 'grass';
+    e.x = x;
+    e.z = z;
+    e.y = A.y + 0.02;
+    e.vx = vx;
+    e.vy = 0.6 + 0.4 * sp + 0.4 * rand();
+    e.vz = vz;
+    e.volume = 0;
+    e.size = 0.008 + 0.006 * rand();
+    e.count = Math.max(1, Math.min(10, Math.round(blades)));
+    this.send(e);
+  }
+
+  private emitDust(A: WheelAcc): void {
+    const rand = this.g.rand;
+    const e = this.ej;
+    e.kind = 'dust';
+    e.x = A.px - A.fx * 0.03 + (rand() - 0.5) * 0.04;
+    e.z = A.pz - A.fz * 0.03 + (rand() - 0.5) * 0.04;
+    e.y = A.y + 0.02;
+    e.vx = A.vpx * 0.25 + (rand() - 0.5) * 0.5;
+    e.vz = A.vpz * 0.25 + (rand() - 0.5) * 0.5;
+    e.vy = 0.2 + 0.4 * rand();
+    e.volume = 0;
+    e.size = 0.04 + 0.05 * rand();
+    e.count = 1 + (rand() < 0.4 ? 1 : 0);
+    this.send(e);
+  }
+
+  private emitWater(A: WheelAcc, amount: number): void {
+    const rand = this.g.rand;
+    const e = this.ej;
+    const rx = -A.fz;
+    const rz = A.fx;
+    const side = rand() < 0.5 ? -1 : 1;
+    const sp = A.speed + 0.5 * Math.abs(A.sl);
+    const lat = (0.25 + 0.35 * rand()) * sp * side;
+    e.kind = 'water';
+    e.x = A.px + rx * side * A.hw;
+    e.z = A.pz + rz * side * A.hw;
+    e.y = A.y + 0.01;
+    e.vx = A.vpx * (0.4 + 0.3 * rand()) + rx * lat;
+    e.vz = A.vpz * (0.4 + 0.3 * rand()) + rz * lat;
+    e.vy = 0.5 + (0.15 + 0.2 * rand()) * sp;
+    e.volume = 0;
+    e.size = 0.004 + 0.006 * rand();
+    e.count = Math.max(2, Math.min(14, Math.round(amount * 3)));
+    this.send(e);
+  }
+}
