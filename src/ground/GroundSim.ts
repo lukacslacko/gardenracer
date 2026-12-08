@@ -514,7 +514,7 @@ export class GroundSim {
 
   /**
    * Returns and clears the changed regions since the last call (consumer: GroundTextures). Several rectangles
-   * (16-cell tile granularity, merged into runs). The array and rect objects are reused by the next call.
+   * (16-cell tile granularity, merged into runs) instead of one huge union; fresh objects, safe to keep.
    */
   takeDirtyRects(): DirtyRect[] {
     return this.tiles.takeRects();

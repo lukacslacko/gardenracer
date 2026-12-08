@@ -64,8 +64,6 @@ export class TileTracker {
   readonly slowLast: Float32Array;
   readonly slow: TileQueue;
   private anyDirty = false;
-  private readonly pool: DirtyRect[] = [];
-  private readonly out: DirtyRect[] = [];
   private readonly openA: DirtyRect[] = [];
   private readonly openB: DirtyRect[] = [];
 
@@ -168,15 +166,14 @@ export class TileTracker {
 
   /**
    * Dirty tiles merged into rectangles: horizontal runs per tile row, then vertically stacked runs with the same
-   * column span are joined. The returned array and its rect objects are reused by the next call.
+   * column span are joined. Returns fresh objects (consumers may keep them, e.g. for budgeted uploads); typically
+   * only a handful per frame.
    */
   takeRects(): DirtyRect[] {
-    const out = this.out;
-    out.length = 0;
-    if (!this.anyDirty) return out;
+    if (!this.anyDirty) return EMPTY;
     this.anyDirty = false;
+    const out: DirtyRect[] = [];
     const tx = this.tx;
-    let used = 0;
     let open = this.openA;
     let next = this.openB;
     open.length = 0;
@@ -209,16 +206,7 @@ export class TileTracker {
         if (r) {
           r.j1 = j1;
         } else {
-          r = this.pool[used];
-          if (!r) {
-            r = { i0: 0, j0: 0, i1: 0, j1: 0 };
-            this.pool[used] = r;
-          }
-          used++;
-          r.i0 = i0;
-          r.i1 = i1;
-          r.j0 = j0;
-          r.j1 = j1;
+          r = { i0, j0, i1, j1 };
           out.push(r);
         }
         next.push(r);
@@ -228,6 +216,10 @@ export class TileTracker {
       open = next;
       next = tmp;
     }
+    open.length = 0;
+    next.length = 0;
     return out;
   }
 }
+
+const EMPTY: DirtyRect[] = [];
