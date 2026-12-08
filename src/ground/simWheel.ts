@@ -43,6 +43,7 @@ class WheelAcc {
   cAge = 0;
   dust = 0;
   water = 0;
+  wAge = 0;
   idle = 0;
   fx = 0;
   fz = -1;
@@ -64,7 +65,7 @@ class WheelAcc {
     this.dVol = this.dX = this.dZ = this.dAge = 0;
     this.gVol = this.gX = this.gZ = this.gAge = 0;
     this.clip = this.cX = this.cZ = this.cAge = 0;
-    this.dust = this.water = this.idle = 0;
+    this.dust = this.water = this.wAge = this.idle = 0;
     this.vpx = this.vpz = this.tread = this.sl = this.st = this.speed = 0;
   }
 }
@@ -311,7 +312,10 @@ export class WheelDeformer {
       }
     }
     // spray when the tyre runs through water
-    if (water > 0.001) A.water += P.splashRate * Math.min(water, 0.05) * (speed + 0.5 * vs) * dt;
+    if (water > 0.001) {
+      A.water += P.splashRate * Math.min(water, 0.05) * (speed + 0.5 * vs) * dt;
+      A.wAge += dt;
+    }
 
     this.emit(A, false);
   }
@@ -882,9 +886,10 @@ export class WheelDeformer {
       A.dust -= 1;
       if (A.dust > 2) A.dust = 2;
     }
-    if (A.water >= 1) {
+    if (A.water >= 1 && A.wAge >= P.emitInterval) {
       this.emitWater(A, A.water);
       A.water = 0;
+      A.wAge = 0;
     }
   }
 
@@ -1016,7 +1021,7 @@ export class WheelDeformer {
     e.vy = 0.5 + (0.15 + 0.2 * rand()) * sp;
     e.volume = 0;
     e.size = 0.004 + 0.006 * rand();
-    e.count = Math.max(2, Math.min(14, Math.round(amount * 3)));
+    e.count = Math.max(2, Math.min(12, Math.round(amount * 2)));
     this.send(e);
   }
 }

@@ -92,7 +92,28 @@
   g.reset();
   check('persistence: nothing after clear', !(await P.load()), null);
 
-  // 7. step-size independence
+  // 7. dirty tracking: every changed cell must be inside a reported rect (after relaxation went idle)
+  g.reset();
+  g.takeDirtyRects();
+  const before = { h: g.height.slice(), gr: g.grass.slice(), gf: g.grassFlat.slice(), gv: g.gravel.slice(), w: g.wetness.slice() };
+  const cover = new Uint8Array(g.nx * g.nz);
+  const collect = () => {
+    for (const r of g.takeDirtyRects()) for (let j = r.j0; j < r.j1; j++) cover.fill(1, j * g.nx + r.i0, j * g.nx + r.i1);
+  };
+  for (let s = 0; s < 40; s++) {
+    gp.vcar({ path: 'circle', cx: -6.0, cz: -4.5, r: 1.4, dir: 1, speed: 4, seconds: 0.25, spin: 2, slide: 0.8, theta0: s * 0.25 * 4 / 1.4 });
+    collect();
+  }
+  gp.settle(8);
+  collect();
+  let missed = 0;
+  for (let k = 0; k < cover.length; k++) {
+    if (cover[k]) continue;
+    if (g.height[k] !== before.h[k] || g.grass[k] !== before.gr[k] || g.grassFlat[k] !== before.gf[k] || g.gravel[k] !== before.gv[k] || g.wetness[k] !== before.w[k]) missed++;
+  }
+  check('dirty rects cover every changed cell', missed === 0, missed);
+
+  // 8. step-size independence
   const net = (sub, every) => {
     g.reset();
     gp.vcar({ path: 'circle', cx: -4.5, cz: -4.2, r: 2.3, dir: 1, speed: 8, seconds: 5, spin: 0.3, slide: 0.3, particles: false, sub, every });

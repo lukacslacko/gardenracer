@@ -136,9 +136,9 @@ export const DEFAULT_SIM_PARAMS = {
   emitMinVolume: 1.5e-8,
   emitHold: 0.3,
   /** dust puffs per second per (m/s above 1.5) on dry loose dirt */
-  dustRate: 6,
+  dustRate: 4,
   /** water spray per second per (m water depth * m/s) */
-  splashRate: 900,
+  splashRate: 500,
 };
 
 export type SimParams = { -readonly [K in keyof typeof DEFAULT_SIM_PARAMS]: number };
