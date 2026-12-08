@@ -79,6 +79,8 @@ export class CameraRig {
   private aheadSm = 0.2;
   private lastHeading = 0;
   private speedSm = 0;
+  private yawRateSm = 0;
+  private vySm = 0;
   private bank = 0;
   private zoomChase = 1;
 
@@ -212,6 +214,10 @@ export class CameraRig {
       this.modeInit = false;
     }
     this.updateUserLook(dt);
+    // low-passed rates for feed-forward: follow jumps and steady turns, not suspension chatter
+    const kf = damp(6, dt);
+    this.yawRateSm += ((s.airborne ? 0 : s.angularVelocity.y) - this.yawRateSm) * kf;
+    this.vySm += (s.velocity.y - this.vySm) * kf;
 
     switch (this.mode) {
       case 'chase':
@@ -333,6 +339,8 @@ export class CameraRig {
         this.chaseYaw.reset(heading);
         this.lookYawSm.reset(heading);
         this.chaseY.reset(p.y, 0);
+        this.yawRateSm = 0;
+        this.vySm = 0;
         this.chaseDist.reset(this.chaseBaseDist());
         this.chaseH.reset(this.chaseBaseHeight());
         this.aheadSm = 0.2;
@@ -354,7 +362,7 @@ export class CameraRig {
           this.autoTimer = 0.3;
           this.labelDirty = true;
         }
-        this.aimStanding(s, true);
+        this.snapStandingAim(s);
         break;
       }
       case 'orbit': {
@@ -450,12 +458,12 @@ export class CameraRig {
     let omega = 3.0 + 0.22 * Math.min(this.speedSm, 14);
     if (s.airborne) omega *= 0.35;
     if (upY < 0.35) omega *= 0.3; // on its side / roof: hold the view steady
-    this.chaseYaw.update(desired, dt, s.airborne ? 0 : s.angularVelocity.y * 0.35, omega);
+    this.chaseYaw.update(desired, dt, this.yawRateSm * 0.35, omega);
 
     const dist = this.chaseDist.update(this.chaseBaseDist(), dt);
     const h = this.chaseH.update(this.chaseBaseHeight(), dt);
     // vertical follow: filters bumps, feed-forward keeps up with jumps
-    const fy = this.chaseY.update(p.y, dt, v.y, s.airborne ? 5 : 8);
+    const fy = this.chaseY.update(p.y, dt, this.vySm, s.airborne ? 5 : 7);
 
     // camera on a sphere around the pivot (user look orbits it)
     const pivotY = fy + 0.16;
@@ -466,7 +474,9 @@ export class CameraRig {
     const el = clamp(Math.atan2(h - 0.16, dist) + this.lookPitch, -0.1, 1.35);
     const des = this.v4.set(p.x - dirX * r * Math.cos(el), pivotY + r * Math.sin(el), p.z - dirZ * r * Math.cos(el));
     const pivot = this.v1.set(p.x, pivotY, p.z);
-    const pos = this.chaseFollow.solve(dt, p, pivot, des, CHASE_FOLLOW, this.tPos);
+    // offsets are measured from the vertically smoothed follow point, so body bounce never reaches the camera
+    const base = this.v3.set(p.x, fy, p.z);
+    const pos = this.chaseFollow.solve(dt, base, pivot, des, CHASE_FOLLOW, this.tPos);
 
     // look slightly ahead of the car along its (drift-aware) direction of travel — in turns the target swings into
     // the corner ahead of the lagging camera, so the car drifts towards the outside of the frame (a little behind
@@ -479,7 +489,7 @@ export class CameraRig {
     this.lookAtQuat(pos, tgt, this.tQuat);
 
     // subtle bank into turns
-    const bankT = s.airborne ? 0 : clamp(s.angularVelocity.y * this.speedSm * 0.006, -0.045, 0.045);
+    const bankT = clamp(this.yawRateSm * this.speedSm * 0.006, -0.045, 0.045);
     this.bank += (bankT - this.bank) * damp(3, dt);
     if (Math.abs(this.bank) > 1e-5) this.tQuat.multiply(this.q1.setFromAxisAngle(this.v3.set(0, 0, 1), this.bank));
 
@@ -569,11 +579,12 @@ export class CameraRig {
       this.noLosTime = 0;
       this.betterTime = 0;
       this.labelDirty = true;
-      this.aimStanding(s, true);
+      this.snapStandingAim(s);
     }
   }
 
-  private aimStanding(s: VehicleState, snap: boolean): void {
+  /** Point the spectator straight at the car (new viewpoint / cut). */
+  private snapStandingAim(s: VehicleState): void {
     const vp = VIEWPOINTS[this.standingIndex()];
     const ey = this.col.groundAt(vp.x, vp.z) + vp.eye;
     const p = s.position;
@@ -581,11 +592,9 @@ export class CameraRig {
     const dy = p.y + 0.05 - ey;
     const dz = p.z - vp.z;
     const hd = Math.hypot(dx, dz);
-    if (snap) {
-      this.standYaw.reset(yawOf(dx, dz));
-      this.standPitch.reset(Math.atan2(dy, hd));
-      this.standFov.reset(this.standingFov(Math.hypot(hd, dy)));
-    }
+    this.standYaw.reset(yawOf(dx, dz));
+    this.standPitch.reset(Math.atan2(dy, hd));
+    this.standFov.reset(this.standingFov(Math.hypot(hd, dy)));
   }
 
   private standingFov(dist: number): number {
@@ -609,7 +618,7 @@ export class CameraRig {
     const v = s.velocity;
     // aim slightly ahead of the car (people anticipate)
     const ax = p.x + v.x * 0.16;
-    const ay = p.y + 0.05 + v.y * 0.05;
+    const ay = p.y + 0.05 + this.vySm * 0.05;
     const az = p.z + v.z * 0.16;
     const dx = ax - ex;
     const dy = ay - ey;
@@ -619,7 +628,7 @@ export class CameraRig {
     const h2 = hd * hd;
     const yawRate = (dz * v.x - dx * v.z) / h2;
     const hdRate = (dx * v.x + dz * v.z) / hd;
-    const pitchRate = (v.y * hd - dy * hdRate) / (h2 + dy * dy);
+    const pitchRate = (this.vySm * hd - dy * hdRate) / (h2 + dy * dy);
     const yaw = this.standYaw.update(yawOf(dx, dz), dt, yawRate * 0.8);
     const pitch = this.standPitch.update(Math.atan2(dy, hd), dt, pitchRate * 0.8);
     const jitter = 0.0018;
@@ -651,7 +660,7 @@ export class CameraRig {
     }
     this.orbitEl = clamp(this.orbitEl, -0.05, 1.45);
     const tx = this.orbitTX.update(p.x, dt, v.x);
-    const ty = this.orbitTY.update(p.y + 0.08, dt, v.y);
+    const ty = this.orbitTY.update(p.y + 0.08, dt, this.vySm);
     const tz = this.orbitTZ.update(p.z, dt, v.z);
     const r = this.orbitR;
     const ce = Math.cos(this.orbitEl);

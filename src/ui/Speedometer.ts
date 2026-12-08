@@ -44,11 +44,7 @@ export class Speedometer {
           <linearGradient id="gr-speed-grad" x1="20" y1="0" x2="180" y2="0" gradientUnits="userSpaceOnUse">
             <stop offset="0" stop-color="#9ef06a"/><stop offset="0.55" stop-color="#ffe14d"/><stop offset="1" stop-color="#ff6b3d"/>
           </linearGradient>
-          <radialGradient id="gr-speed-bg" cx="50%" cy="54%" r="50%">
-            <stop offset="0.55" stop-color="rgba(8,11,10,0.5)"/><stop offset="1" stop-color="rgba(8,11,10,0)"/>
-          </radialGradient>
         </defs>
-        <circle cx="${CX}" cy="${CY}" r="${R + 14}" fill="url(#gr-speed-bg)"/>
         <path d="${arc}" fill="none" stroke="rgba(255,255,255,0.16)" stroke-width="9" stroke-linecap="round"/>
         <g class="gr-ticks"></g>
         <path class="gr-fill" d="${arc}" fill="none" stroke="url(#gr-speed-grad)" stroke-width="9" stroke-linecap="round"
@@ -56,6 +52,7 @@ export class Speedometer {
         <g class="gr-tip"><circle cx="${tx.toFixed(2)}" cy="${ty.toFixed(2)}" r="6.5" fill="#fff"/>
           <circle cx="${tx.toFixed(2)}" cy="${ty.toFixed(2)}" r="11" fill="rgba(255,255,255,0.22)"/></g>
       </svg>`;
+    this.el.prepend(h('div', 'gr-disc'));
     this.fill = this.el.querySelector('.gr-fill') as SVGPathElement;
     this.tip = this.el.querySelector('.gr-tip') as SVGGElement;
     this.ticks = this.el.querySelector('.gr-ticks') as SVGGElement;

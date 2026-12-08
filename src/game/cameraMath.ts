@@ -18,8 +18,10 @@ export class Spring {
     this.v = v;
   }
 
+  /** `target` is the target's value at the END of the step; it moved with `targetVel` during the step. */
   update(target: number, dt: number, targetVel = 0, omega = this.omega): number {
-    const e0 = this.x - target;
+    // error relative to where the target was at the start of the step, evolved over dt (exact solution)
+    const e0 = this.x - (target - targetVel * dt);
     const ev0 = this.v - targetVel;
     const ex = Math.exp(-omega * dt);
     const tmp = (ev0 + omega * e0) * dt;

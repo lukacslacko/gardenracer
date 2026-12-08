@@ -131,7 +131,11 @@ export const HUD_CSS = /* css */ `
 .gr-chip kbd { margin-right: 2px; }
 
 /* ---- speedometer -------------------------------------------------------------------------------- */
-.gr-speedo { position: absolute; right: 16px; bottom: 12px; width: 178px; height: 160px; }
+.gr-speedo { position: absolute; right: 18px; bottom: 16px; width: 178px; height: 160px; }
+.gr-speedo .gr-disc { position: absolute; left: 50%; top: 85.4px; width: 164px; height: 164px; transform: translate(-50%, -50%); border-radius: 50%;
+  background: radial-gradient(circle at 50% 32%, rgba(36, 44, 39, 0.62), rgba(8, 11, 10, 0.6) 72%);
+  -webkit-backdrop-filter: blur(12px) saturate(1.35); backdrop-filter: blur(12px) saturate(1.35);
+  border: 1px solid var(--gr-line); box-shadow: var(--gr-shadow), inset 0 1px 0 rgba(255, 255, 255, 0.07); }
 .gr-speedo svg.gr-gauge { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; filter: drop-shadow(0 3px 8px rgba(0,0,0,.35)); }
 .gr-speedo .gr-readout { position: absolute; left: 0; right: 0; top: 50px; text-align: center; }
 .gr-speedo .gr-speed { font-size: 50px; font-weight: 800; line-height: 1; letter-spacing: -0.02em; }
