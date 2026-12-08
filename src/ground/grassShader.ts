@@ -1,0 +1,417 @@
+// Grass blade material (owner: grass): MeshStandardMaterial + onBeforeCompile so the lawn gets three's full
+// lighting (sun/moon + shadows, hemisphere, environment IBL, lamp & headlight spots with shadows, fog).
+//
+// Vertex stage builds every blade procedurally:
+//   tile instance + blade index -> stable world position (R2 sequence + per-tile rotation + jitter)
+//   live ground: height (GROUND_GLSL), grass cover (thins/shortens), loose soil & gravel on top (buries),
+//                grassFlat + flatDir (blades lie down along the driving direction -> mowed-lawn sheen stripes)
+//   static mask: obstacle exclusion, unmowed fringes, dry patches, clover clumps
+//   wind gusts + flutter, real-time push from the car's chassis and tyres
+//   curved, tapered blade (quadratic Bezier with length preservation), LOD fade by rank, >= 1 px width
+// Fragment stage: per-blade colour, root AO, rounded cross-section normal, far-field normal blend,
+//   thin-leaf translucency in RE_Direct (back light & forward scattering, shadowed like the light itself).
+import * as THREE from 'three';
+import { SURFACE_REF } from '../core/config';
+import { GROUND_GLSL, type GroundUniforms } from './GroundTextures';
+import { GRASS_TILE } from './grassGeometry';
+
+export interface GrassUniforms {
+  [name: string]: THREE.IUniform;
+  uTime: THREE.IUniform<number>;
+  uCamPos: THREE.IUniform<THREE.Vector3>;
+  /** world size of one pixel per metre of distance */
+  uPixelAngle: THREE.IUniform<number>;
+  /** x full-density radius D0, y density falloff exponent, z max range, w unused */
+  uLod: THREE.IUniform<THREE.Vector4>;
+  /** x min height, y max height, z base width, w jitter (fraction of blade spacing, in m) */
+  uBlade: THREE.IUniform<THREE.Vector4>;
+  /** xy wind direction, z strength (rad of lean), w unused */
+  uWind: THREE.IUniform<THREE.Vector4>;
+  /** gust field advection offset (m), integrated on the CPU */
+  uWindOfs: THREE.IUniform<THREE.Vector2>;
+  uCarMat: THREE.IUniform<THREE.Matrix4>;
+  /** x halfX, y halfZ, z chassis bottom (local y), w active 0/1 */
+  uCarHull: THREE.IUniform<THREE.Vector4>;
+  /** xy horizontal velocity, z horizontal speed */
+  uCarVel: THREE.IUniform<THREE.Vector4>;
+  /** wheel centre xyz + radius */
+  uWheelPos: THREE.IUniform<THREE.Vector4[]>;
+  /** wheel heading xz (unit), z half tyre width */
+  uWheelDir: THREE.IUniform<THREE.Vector4[]>;
+  uGrassMask: THREE.IUniform<THREE.Texture>;
+  uMaskXform: THREE.IUniform<THREE.Vector4>;
+  uColLush: THREE.IUniform<THREE.Color>;
+  uColMid: THREE.IUniform<THREE.Color>;
+  uColYellow: THREE.IUniform<THREE.Color>;
+  uColDry: THREE.IUniform<THREE.Color>;
+  uColTip: THREE.IUniform<THREE.Color>;
+  uColWorn: THREE.IUniform<THREE.Color>;
+  uColClover: THREE.IUniform<THREE.Color>;
+  uColSoil: THREE.IUniform<THREE.Color>;
+  /** x translucency strength, y stripe sheen strength, z AO strength, w unused */
+  uLook: THREE.IUniform<THREE.Vector4>;
+}
+
+const lin = (hex: number) => new THREE.Color().setHex(hex, THREE.SRGBColorSpace);
+
+export function createGrassUniforms(mask: THREE.Texture, maskXform: THREE.Vector4): GrassUniforms {
+  return {
+    uTime: { value: 0 },
+    uCamPos: { value: new THREE.Vector3() },
+    uPixelAngle: { value: 0.001 },
+    uLod: { value: new THREE.Vector4(2.5, 1.4, 20, 0) },
+    uBlade: { value: new THREE.Vector4(0.03, 0.065, 0.004, 0.004) },
+    uWind: { value: new THREE.Vector4(0.8, 0.6, 0.08, 0) },
+    uWindOfs: { value: new THREE.Vector2() },
+    uCarMat: { value: new THREE.Matrix4() },
+    uCarHull: { value: new THREE.Vector4(0.14, 0.28, -0.04, 0) },
+    uCarVel: { value: new THREE.Vector4() },
+    uWheelPos: { value: [new THREE.Vector4(), new THREE.Vector4(), new THREE.Vector4(), new THREE.Vector4()] },
+    uWheelDir: { value: [new THREE.Vector4(), new THREE.Vector4(), new THREE.Vector4(), new THREE.Vector4()] },
+    uGrassMask: { value: mask },
+    uMaskXform: { value: maskXform },
+    // linear-space albedos (authored in sRGB)
+    uColLush: { value: lin(0x336c26) },
+    uColMid: { value: lin(0x4f8a30) },
+    uColYellow: { value: lin(0x88a644) },
+    uColDry: { value: lin(0x9d9550) },
+    uColTip: { value: lin(0xb8b06a) },
+    uColWorn: { value: lin(0x8a7d45) },
+    uColClover: { value: lin(0x356f36) },
+    uColSoil: { value: lin(0x5a4430) },
+    uLook: { value: new THREE.Vector4(1, 1, 1, 0) },
+  };
+}
+
+const VERT_PARS = /* glsl */ `
+${GROUND_GLSL}
+#define GRASS_TILE ${GRASS_TILE.toFixed(4)}
+#define GRAVEL_REF ${SURFACE_REF.gravel.toFixed(4)}
+#define LOOSE_REF ${SURFACE_REF.loose.toFixed(4)}
+attribute vec2 aTile;
+uniform float uTime;
+uniform vec3 uCamPos;
+uniform float uPixelAngle;
+uniform vec4 uLod;
+uniform vec4 uBlade;
+uniform vec4 uWind;
+uniform vec2 uWindOfs;
+uniform mat4 uCarMat;
+uniform vec4 uCarHull;
+uniform vec4 uCarVel;
+uniform vec4 uWheelPos[4];
+uniform vec4 uWheelDir[4];
+uniform sampler2D uGrassMask;
+uniform vec4 uMaskXform;
+uniform vec3 uColLush;
+uniform vec3 uColMid;
+uniform vec3 uColYellow;
+uniform vec3 uColDry;
+uniform vec3 uColTip;
+uniform vec3 uColWorn;
+uniform vec3 uColClover;
+uniform vec3 uColSoil;
+uniform vec4 uLook;
+varying vec4 vGrassA;   // t, side, ao, clover
+varying vec3 vGrassCol; // linear albedo
+varying vec4 vGrassB;   // roughness, translucency, far blend, unused
+varying vec3 vGrassRound; // view-space cross-section rounding (added after the double-side flip)
+
+uint gHash(uint x) {
+  x ^= x >> 16; x *= 0x7feb352du;
+  x ^= x >> 15; x *= 0x846ca68bu;
+  x ^= x >> 16;
+  return x;
+}
+float gB(uint h, int k) { return float((h >> uint(8 * k)) & 255u) * (1.0 / 255.0); }
+float gU(uint h) { return float(h >> 8) * (1.0 / 16777216.0); }
+// gusts: interfering travelling waves advected downwind (cheap: 3 sines per vertex)
+float gGust(vec2 p) {
+  vec2 q = p - uWindOfs;
+  float a = sin(dot(q, vec2(0.41, 0.23)) + 1.3) * sin(dot(q, vec2(-0.17, 0.47)) + 0.4);
+  float b = sin(dot(q, vec2(1.13, -0.71)) + 2.1);
+  return smoothstep(-0.25, 0.95, a + 0.3 * b);
+}
+`;
+
+// Replaces <beginnormal_vertex>. Produces objectNormal + gPos (consumed at <begin_vertex>).
+const VERT_MAIN = /* glsl */ `
+  float gT = position.x;
+  float gSide = position.y;
+  uint gIdx = uint(position.z + 0.5);
+  ivec2 gTile = ivec2(floor(aTile + 0.5));
+  uint gTh = gHash(uint(gTile.x + 4096) * 73856093u ^ uint(gTile.y + 4096) * 19349663u);
+  uint gH0 = gHash(gIdx * 0x9E3779B9u ^ gTh);
+  uint gH2 = gHash(gH0 + 0x85157AF5u);
+
+  // stable world position: R2 point (precomputed in 'normal'), rotated per tile, jittered per blade
+  vec2 gOff = fract(normal.xy + vec2(gU(gTh), gU(gHash(gTh ^ 0x5bd1e995u))));
+  gOff += (vec2(gB(gH2, 0), gB(gH2, 1)) - 0.5) * uBlade.w;
+  vec2 gRoot = (vec2(gTile) + gOff) * GRASS_TILE;
+  float gRank = normal.z;
+
+  vec2 gFromCam = gRoot - uCamPos.xz;
+  float gDh = length(gFromCam);
+  if (gDh > uLod.z) { gl_Position = vec4(0.0, 0.0, -2.0, 1.0); return; }
+  float gGround = groundHeight(gRoot);
+  float gD = length(vec3(gFromCam.x, gGround - uCamPos.y, gFromCam.y));
+  // LOD: blades of rank above the local density shrink away smoothly
+  float gDens = min(1.0, pow(uLod.x / max(gD, 0.01), uLod.y));
+  float gFade = (1.0 - smoothstep(gDens * 0.72, gDens, gRank)) * (1.0 - smoothstep(uLod.z * 0.62, uLod.z, gD));
+  if (gFade <= 0.002) { gl_Position = vec4(0.0, 0.0, -2.0, 1.0); return; }
+
+  uint gH1 = gHash(gH0 + 0x632BE5ABu);
+  uint gH3 = gHash(gH2 + 0x2C1B3C6Du);
+  uint gH4 = gHash(gH1 + 0x165667B1u);
+  vec4 gS1 = groundSurface(gRoot);
+  vec4 gS2 = groundSurface2(gRoot);
+  vec4 gM = texture2D(uGrassMask, (gRoot - uMaskXform.xy) * uMaskXform.zw);
+  float gCover = gS1.r * gM.r;
+  // worn lawn thins out first, then gets shorter
+  if (gB(gH0, 0) >= smoothstep(0.02, 0.6, gCover)) { gl_Position = vec4(0.0, 0.0, -2.0, 1.0); return; }
+
+  float gClover = step(gB(gH1, 3), gM.a * 0.5) * step(0.3, gCover);
+  // lawn daisies in the weed clumps (picked among low-rank blades so they stay visible further out)
+  float gFlower = (1.0 - gClover) * step(0.5, gCover) * step(gRank, 0.14)
+                * step(gB(gH4, 0) + gB(gH4, 3) * 0.004, (gM.a * 0.045 + 0.0006) * (1.0 - gS2.r));
+  float gLeafy = max(gClover, gFlower);
+  float gBladeH = mix(uBlade.x, uBlade.y, pow(gB(gH0, 1), 0.85)) * gM.g * 2.0;
+  gBladeH = mix(gBladeH * (1.0 - 0.3 * gM.a), mix(0.026, 0.042, gB(gH3, 1)) * min(gM.g * 2.0, 1.2), gClover);
+  gBladeH = mix(gBladeH, mix(0.075, 0.11, gB(gH4, 1)) * min(gM.g * 2.0, 1.3), gFlower);
+  gBladeH *= mix(0.3, 1.0, smoothstep(0.12, 0.9, gCover));
+  // material thrown onto the lawn buries the lower part of the blades
+  float gBury = max(0.0, gS1.b * LOOSE_REF - 0.0015) + max(0.0, gS1.g * GRAVEL_REF - 0.0015);
+  gBladeH = (gBladeH - gBury) * mix(0.5, 1.0, gFade);
+  if (gBladeH < 0.003) { gl_Position = vec4(0.0, 0.0, -2.0, 1.0); return; }
+
+  float gW = mix(0.55, 1.0, gB(gH0, 2)) * uBlade.z;
+  gW = mix(gW, mix(0.012, 0.017, gB(gH3, 1)), gClover);
+  gW = mix(gW, mix(0.02, 0.026, gB(gH4, 2)), gFlower);
+  gW = max(gW, gD * uPixelAngle * 1.15) * mix(0.25, 1.0, gFade);
+
+  // facing; distant blades turn toward the camera so they keep their coverage
+  float gPhi = gB(gH0, 3) * 6.2831853;
+  vec2 gFace = vec2(cos(gPhi), sin(gPhi));
+  vec2 gToCam = -gFromCam / max(gDh, 1e-3);
+  float gBill = max(smoothstep(1.0, 7.0, gD) * 0.75 * (1.0 - gClover), gFlower);
+  gFace = normalize(mix(gFace, gToCam * (dot(gFace, gToCam) >= 0.0 ? 1.0 : -1.0), gBill) + 1e-5);
+
+  // lean = natural + wind + flattening (+ car)
+  float gLean0 = mix(0.06, 0.8, pow(gB(gH1, 0), 1.5));
+  gLean0 = mix(gLean0, 0.1 + 0.25 * gB(gH1, 0), gClover);
+  gLean0 = mix(gLean0, 0.06 + 0.2 * gB(gH1, 0), gFlower);
+  // a single wheel pass already lays the blades down visibly; more passes add little
+  float gFlat = 1.0 - (1.0 - gS2.r) * (1.0 - gS2.r);
+  vec2 gFdir = gS2.gb * 2.0 - 1.0;
+  float gFl = length(gFdir);
+  gFdir = gFl > 0.08 ? gFdir / gFl : gFace;
+  float gFa = (gB(gH3, 0) - 0.5) * 0.7;
+  float gCa = cos(gFa);
+  float gSa = sin(gFa);
+  vec2 gFdirB = vec2(gFdir.x * gCa - gFdir.y * gSa, gFdir.x * gSa + gFdir.y * gCa);
+  float gGu = gGust(gRoot);
+  float gFlut = sin(uTime * (3.5 + 3.0 * gB(gH2, 3)) + gB(gH2, 2) * 6.2831853 + dot(gRoot, uWind.xy) * 3.0);
+  vec2 gWindV = uWind.xy * (uWind.z * (0.2 + 1.2 * gGu)) + gFace * (uWind.z * 0.35 * (0.3 + gGu) * gFlut);
+  vec2 gLean = gFace * gLean0 * (1.0 - 0.85 * gFlat) + gWindV * (1.0 - 0.8 * gFlat) * (1.0 - 0.6 * gClover)
+             + gFdirB * (gFlat * 1.45 * (1.0 - gClover));
+
+  // car: tyres and chassis push blades aside / press them down
+  float gMaxH = 1e3;
+  vec2 gPushDir = gFace;
+  if (uCarHull.w > 0.5) {
+    vec3 gCarP = uCarMat[3].xyz;
+    vec2 gRel = gRoot - gCarP.xz;
+    if (dot(gRel, gRel) < 0.45) {
+      mat3 gCr = mat3(uCarMat);
+      vec3 gLoc = transpose(gCr) * vec3(gRel.x, gGround - gCarP.y, gRel.y);
+      vec2 gIn = abs(gLoc.xz) - uCarHull.xy;
+      if (max(gIn.x, gIn.y) < 0.0) {
+        float gBottom = gCarP.y + dot(vec3(gCr[0].y, gCr[1].y, gCr[2].y), vec3(gLoc.x, uCarHull.z, gLoc.z));
+        gMaxH = gBottom - gGround - 0.004;
+        vec2 gSideOut = normalize(gCr[0].xz + 1e-5) * (gLoc.x >= 0.0 ? 1.0 : -1.0);
+        vec2 gBack = -uCarVel.xy / max(uCarVel.z, 1e-3);
+        gPushDir = normalize(mix(gSideOut, gBack, smoothstep(0.15, 0.8, uCarVel.z)) + 1e-5);
+      }
+      for (int i = 0; i < 4; i++) {
+        vec4 gWp = uWheelPos[i];
+        vec4 gWd = uWheelDir[i];
+        vec2 gDl = gRoot - gWp.xz;
+        vec2 gRt = vec2(-gWd.y, gWd.x);
+        float gU1 = dot(gDl, gWd.xy);
+        float gV1 = dot(gDl, gRt);
+        float gR1 = gWp.w;
+        if (abs(gU1) < gR1 && abs(gV1) < gWd.z + 0.07) {
+          float gHb = (gWp.y - gGround) - sqrt(max(gR1 * gR1 - gU1 * gU1, 0.0));
+          if (abs(gV1) < gWd.z) {
+            if (gHb < gMaxH) {
+              gMaxH = gHb;
+              gPushDir = normalize(gWd.xy * (gU1 >= 0.0 ? 1.0 : -1.0) + gRt * (gV1 / gWd.z) * 0.7 + 1e-5);
+            }
+          } else if (gHb < gBladeH) {
+            float gK = (1.0 - smoothstep(0.0, 0.07, abs(gV1) - gWd.z)) * (1.0 - smoothstep(gR1 * 0.45, gR1, abs(gU1)));
+            gLean += gRt * (gV1 >= 0.0 ? 1.0 : -1.0) * gK * 1.1;
+          }
+        }
+      }
+    }
+  }
+  float gLl = length(gLean);
+  float gTheta = min(gLl, 1.5);
+  vec2 gDir = gLl > 1e-4 ? gLean / gLl : gFace;
+  if (gMaxH < gBladeH) {
+    float gNeed = min(acos(clamp(gMaxH / gBladeH, 0.0, 1.0)) * 1.08, 1.53);
+    if (gNeed > gTheta) {
+      gTheta = gNeed;
+      gDir = normalize(mix(gDir, gPushDir, 0.85) + 1e-5);
+    }
+  }
+
+  // curved spine: quadratic Bezier with length preservation (Jahrmann & Wimmer)
+  vec3 gP0 = vec3(gRoot.x, gGround - 0.003, gRoot.y);
+  float gSt = sin(gTheta);
+  vec3 gP2 = gP0 + vec3(gDir.x * gSt, cos(gTheta), gDir.y * gSt) * gBladeH;
+  vec3 gP1 = gP0 + vec3(0.0, gBladeH * max(1.0 - gSt, 0.05), 0.0);
+  float gL0 = distance(gP0, gP2);
+  float gL1 = distance(gP0, gP1) + distance(gP1, gP2);
+  float gRat = gBladeH / max((2.0 * gL0 + gL1) / 3.0, 1e-5);
+  vec3 gQ1 = gP0 + (gP1 - gP0) * gRat;
+  vec3 gQ2 = gQ1 + (gP2 - gP1) * gRat;
+  // clover: upright petiole, then the leaflet held out nearly flat
+  vec2 gCd = normalize(gFace + gDir * gSt + 1e-5);
+  float gCs = clamp(min(gMaxH / gBladeH, 1.0 - 0.6 * gFlat), 0.08, 1.0); // squashed by tyres / flattening
+  gQ1 = mix(gQ1, gP0 + vec3(0.0, gBladeH * gCs, 0.0), gClover);
+  gQ2 = mix(gQ2, gP0 + vec3(gCd.x * 0.62 * gBladeH, 0.78 * gBladeH * gCs, gCd.y * 0.62 * gBladeH), gClover);
+  // strongly bent blades rest on a mat of other blades instead of sinking into the soil
+  float gMat = min(mix(0.003, 0.011, gB(gH3, 1)) * smoothstep(0.6, 1.35, gTheta), max(gMaxH, 0.0));
+  gQ1.y = max(gQ1.y, gP0.y + 0.003 + gMat * 0.9);
+  gQ2.y = max(gQ2.y, gP0.y + 0.003 + gMat);
+  // daisies: compress the head into the top ~20 % of the stalk whatever the LOD's row spacing
+  float gTs = mix(gT, gT < 0.55 ? gT * (0.8 / 0.55) : 0.8 + (gT - 0.55) * (0.2 / 0.45), gFlower);
+  vec3 gA = mix(gP0, gQ1, gTs);
+  vec3 gBz = mix(gQ1, gQ2, gTs);
+  vec3 gSpine = mix(gA, gBz, gTs);
+  vec3 gTan = gBz - gA;
+  gTan = dot(gTan, gTan) > 1e-12 ? normalize(gTan) : vec3(0.0, 1.0, 0.0);
+
+  // width axis: own facing, rotating to lie face-up when strongly bent
+  vec3 gS0 = vec3(-gFace.y, 0.0, gFace.x);
+  vec3 gSb = vec3(-gDir.y, 0.0, gDir.x);
+  gSb *= dot(gSb, gS0) >= 0.0 ? 1.0 : -1.0;
+  vec3 gSv = normalize(mix(gS0, gSb, smoothstep(0.35, 1.2, gTheta)) + 1e-5);
+  float gWp = pow(max(1.0 - gT, 0.0), 0.6);
+  float gLeafT = clamp((gT - 0.42) / 0.58, 0.0, 1.0);
+  gWp = mix(gWp, gT < 0.42 ? 0.1 : pow(sin(3.14159265 * gLeafT), 0.55), gClover);
+  // daisy: thin stalk, camera-facing head on the top segments
+  gWp = mix(gWp, gT < 0.55 ? 0.1 : 1.0, gFlower);
+  vec3 gPos = gSpine + gSv * (gSide * 0.5 * gW * gWp);
+  vec3 objectNormal = normalize(cross(gTan, gSv));
+
+  // ---- appearance ----
+  float gFar = 0.22 + 0.6 * smoothstep(2.0, 14.0, gD);
+  float gDry = gM.b;
+  // large-scale lushness follows the mask's height variation (taller = lusher, darker, bluer)
+  float gLushV = clamp((gM.g * 2.0 - 1.0) * 5.0, -1.0, 1.0);
+  vec3 gCol = mix(uColLush, uColMid, clamp(gB(gH1, 1) - 0.35 * gLushV, 0.0, 1.0));
+  gCol = mix(gCol, uColYellow, smoothstep(0.55, 1.0, gB(gH3, 2)) * 0.55);
+  gCol *= 1.0 - 0.12 * gLushV;
+  gCol = mix(gCol, uColDry, smoothstep(0.1, 0.8, gDry) * (0.3 + 0.7 * gB(gH3, 3)) * 0.9);
+  float gTipK = gB(gH1, 2) < 0.22 + 0.5 * gDry ? 0.8 : 0.15;
+  gCol = mix(gCol, uColTip, smoothstep(0.5, 1.0, gT) * gTipK);
+  float gWear = 1.0 - smoothstep(0.35, 0.95, gS1.r);
+  gCol = mix(gCol, uColWorn, gWear * 0.7);
+  gCol = mix(gCol, uColClover * (0.85 + 0.3 * gB(gH1, 1)), gClover);
+  gCol = mix(gCol, uColMid * 0.8, gFlower);
+  float gDust = smoothstep(0.0, 0.004, gS1.b * LOOSE_REF) * (1.0 - 0.5 * gT);
+  gCol = mix(gCol, uColSoil, gDust * 0.55);
+  float gWet = smoothstep(0.3, 1.0, gS2.a);
+  gCol *= 1.0 - 0.3 * gWet;
+  // flattened lawn: lighter, and a view-dependent sheen (blades lying away from the viewer look lighter)
+  float gAway = dot(gFdir, -gToCam);
+  float gSheen = gFlat * uLook.y;
+  gCol = gCol * (1.0 + gSheen * (0.14 + 0.3 * gAway)) + gSheen * (0.35 + 0.65 * max(gAway, 0.0)) * vec3(0.026, 0.034, 0.036);
+  float gAoMin = mix(0.3, 0.75, max(gFlat, 1.0 - smoothstep(0.2, 0.9, gCover)));
+  gAoMin = mix(gAoMin, 0.65, gLeafy);
+  float gAo = mix(mix(1.0, gAoMin, uLook.z), 1.0, pow(gT, 0.75));
+
+  vGrassA = vec4(gT, gSide, gAo, gClover + 2.0 * gFlower);
+  vGrassCol = gCol;
+  vGrassB = vec4(mix(mix(0.5, 0.28, gWet), 0.42, gLeafy), uLook.x * mix(0.45, 1.0, gT) * mix(1.0, 0.6, gLeafy) * (1.0 - gDust), mix(gFar, 0.8 * smoothstep(0.5, 0.65, gT), gFlower), 0.0);
+  vGrassRound = normalMatrix * (gSv * (gSide * 0.6 * (1.0 - gFar) * (1.0 - 0.7 * gLeafy)));
+`;
+
+const FRAG_PARS = /* glsl */ `
+varying vec4 vGrassA;
+varying vec3 vGrassCol;
+varying vec4 vGrassB;
+varying vec3 vGrassRound;
+`;
+
+// Thin-leaf translucency: light arriving at the back face, plus forward scattering when looking toward the
+// light. directLight.color already carries that light's shadow, so shadowed blades do not glow.
+const FRAG_LIGHT = /* glsl */ `
+void RE_Direct_Grass( const in IncidentLight directLight, const in vec3 geometryPosition, const in vec3 geometryNormal, const in vec3 geometryViewDir, const in vec3 geometryClearcoatNormal, const in PhysicalMaterial material, inout ReflectedLight reflectedLight ) {
+  RE_Direct_Physical( directLight, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight );
+  float nl = dot( geometryNormal, directLight.direction );
+  float back = saturate( - nl );
+  float vl = saturate( dot( - geometryViewDir, directLight.direction ) );
+  float fwd = vl * vl;
+  fwd *= fwd * vl;
+  vec3 tint = material.diffuseColor * vec3( 1.0, 1.4, 0.45 ) + vec3( 0.004, 0.01, 0.0 );
+  reflectedLight.directDiffuse += directLight.color * tint * ( back * 0.22 + fwd * 0.5 * ( 1.0 - 0.5 * abs( nl ) ) ) * vGrassB.y;
+}
+#undef RE_Direct
+#define RE_Direct RE_Direct_Grass
+`;
+
+const FRAG_COLOR = /* glsl */ `
+  vec3 gAlb = vGrassCol;
+  if ( vGrassA.w > 1.5 ) {
+    // daisy head: white rays (some pink-tipped), golden disc in the middle
+    if ( vGrassA.x > 0.55 ) {
+      float gR = length( vec2( ( vGrassA.x - 0.77 ) * 5.0, vGrassA.y ) );
+      vec3 gPetal = mix( vec3( 0.86, 0.86, 0.8 ), vec3( 0.85, 0.45, 0.55 ), smoothstep( 0.75, 1.0, gR ) * step( 0.5, fract( vGrassCol.r * 97.0 ) ) * 0.6 );
+      gAlb = mix( vec3( 0.95, 0.62, 0.04 ), gPetal, smoothstep( 0.28, 0.4, gR ) );
+    }
+  } else if ( vGrassA.w > 0.5 ) {
+    // white clover: pale chevron across the leaf
+    float gCh = 0.62 + 0.16 * abs( vGrassA.y );
+    float gBand = ( 1.0 - smoothstep( 0.02, 0.06, abs( vGrassA.x - gCh ) ) ) * step( 0.5, vGrassA.x );
+    gAlb = mix( gAlb, vec3( 0.16, 0.22, 0.14 ), gBand * 0.6 );
+  }
+  diffuseColor.rgb = gAlb * vGrassA.z;
+`;
+
+const FRAG_NORMAL = /* glsl */ `
+  normal = normalize( normal + vGrassRound );
+  normal = normalize( mix( normal, normalize( viewMatrix[ 1 ].xyz ), vGrassB.z ) );
+  nonPerturbedNormal = normal;
+`;
+
+export function createGrassMaterial(uniforms: GrassUniforms, ground: GroundUniforms): THREE.MeshStandardMaterial {
+  const mat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    roughness: 0.5,
+    metalness: 0,
+    side: THREE.DoubleSide,
+  });
+  mat.name = 'grass-blades';
+  mat.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, ground, uniforms);
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', `#include <common>\n${VERT_PARS}`)
+      .replace('#include <beginnormal_vertex>', VERT_MAIN)
+      .replace('#include <begin_vertex>', 'vec3 transformed = gPos;');
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', `#include <common>\n${FRAG_PARS}`)
+      .replace('#include <lights_physical_pars_fragment>', `#include <lights_physical_pars_fragment>\n${FRAG_LIGHT}`)
+      .replace('#include <color_fragment>', FRAG_COLOR)
+      .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\nroughnessFactor = vGrassB.x;')
+      .replace('#include <normal_fragment_begin>', `#include <normal_fragment_begin>\n${FRAG_NORMAL}`)
+      .replace(
+        '#include <lights_fragment_end>',
+        '#include <lights_fragment_end>\nreflectedLight.indirectSpecular *= vGrassA.z;',
+      );
+  };
+  mat.customProgramCacheKey = () => 'grass-blades-v1';
+  return mat;
+}
