@@ -21,6 +21,12 @@ export const renderEnv = {
   fogColor: new THREE.Color(0.6, 0.7, 0.8),
   /** exposure multiplier applied before tone mapping (also renderer.toneMappingExposure) */
   exposure: 1,
+  /**
+   * scene.environmentIntensity (the environment cube is brightness-normalised). Materials that assign their own
+   * `envMap = scene.environment` must set `envMapIntensity = renderEnv.envIntensity` each frame; materials that
+   * simply rely on scene.environment get it automatically.
+   */
+  envIntensity: 1,
   /** 0 = full day, 1 = full night */
   night: 0,
   /** hours 0..24 */

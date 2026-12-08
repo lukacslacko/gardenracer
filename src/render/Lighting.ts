@@ -75,7 +75,7 @@ export interface LightingTuning {
 export const DEFAULT_TUNING: LightingTuning = {
   sunScale: 3.4,
   skyGain: 2.6,
-  moonLight: 0.32,
+  moonLight: 0.28,
   moonSky: 0.06,
   moonTint: [0.62, 0.75, 1.0],
   lightPollution: [0.0045, 0.0029, 0.0016],
@@ -188,7 +188,7 @@ export class Lighting {
   private envAge = 1e9;
   private cloudEnvAge = 0;
   private exposureTarget = 1;
-  private exposure = 1;
+  private curExposure = 1;
   private lastNightEmitted = -1;
   private elapsed = 0;
   /** horizon (fog) radiance per azimuth sector, linear RGB */
@@ -201,6 +201,10 @@ export class Lighting {
   private readonly sunDir = new THREE.Vector3();
   private readonly moonDir = new THREE.Vector3();
   private readonly lastLightDir = new THREE.Vector3(0, -1, 0);
+  /** sun direction / light state at the last environment bake (re-bake only when the sky really changed) */
+  private readonly envSunDir = new THREE.Vector3(0, -2, 0);
+  private envMoonIsLight = false;
+  private envNight = -1;
   /** debug timings (ms) of the last sky / env bakes */
   readonly timings = { skyBake: 0, envBake: 0, cpuState: 0 };
 
@@ -249,7 +253,7 @@ export class Lighting {
     this.applyHours(this.timeOfDay);
     this.bakeSky();
     this.bakeEnv();
-    this.exposure = this.exposureTarget;
+    this.curExposure = this.exposureTarget;
     this.applyExposure();
   }
 
@@ -263,7 +267,7 @@ export class Lighting {
       this.applyHours(h);
       this.bakeSky();
       this.bakeEnv();
-      this.exposure = this.exposureTarget;
+      this.curExposure = this.exposureTarget;
       this.applyExposure();
       this.fog.density = this.fogDensityTarget;
       this.emitNight(true);
@@ -285,6 +289,21 @@ export class Lighting {
     return renderEnv.lightDir;
   }
 
+  /** current exposure multiplier (auto exposure * bias) */
+  get exposure(): number {
+    return renderEnv.exposure;
+  }
+
+  /** Exposure compensation in EV stops on top of the automatic exposure (e.g. a settings slider). */
+  setExposureBias(ev: number): void {
+    this.tuning.exposureBias = clamp(ev, -4, 4);
+  }
+
+  /** Automatic time progression in game-hours per real second (0 = frozen, 0.05 = a 24 h cycle in 8 min). */
+  setTimeScale(hoursPerSecond: number): void {
+    this.timeScale = hoursPerSecond;
+  }
+
   setCloudCover(v: number): void {
     this.tuning.cloudCover = clamp(v, 0, 1);
     this.skyUniforms.uCloudCover.value = this.tuning.cloudCover;
@@ -297,7 +316,7 @@ export class Lighting {
     this.applyHours(this.timeOfDay);
     this.bakeSky();
     this.bakeEnv();
-    this.exposure = this.exposureTarget;
+    this.curExposure = this.exposureTarget;
     this.applyExposure();
   }
 
@@ -335,10 +354,11 @@ export class Lighting {
     if (this.envDirty && this.envAge >= minInterval) this.bakeEnv();
 
     // exposure (smooth eye adaptation) + fog
-    this.exposure += (this.exposureTarget - this.exposure) * damp(this.anim ? 8 : 3, dt);
+    this.curExposure += (this.exposureTarget - this.curExposure) * damp(this.anim ? 8 : 3, dt);
     this.applyExposure();
     this.fog.density += (this.fogDensityTarget - this.fog.density) * damp(2, dt);
     this.scene.environmentIntensity = this.tuning.envGain * this.skyIrrLum;
+    renderEnv.envIntensity = this.scene.environmentIntensity;
 
     // fog colour follows the horizon radiance in the view direction (warm towards the low sun)
     camera.getWorldDirection(_fwd);
@@ -391,7 +411,7 @@ export class Lighting {
   }
 
   private applyExposure(): void {
-    const e = this.exposure * Math.pow(2, this.tuning.exposureBias);
+    const e = this.curExposure * Math.pow(2, this.tuning.exposureBias);
     this.renderer.toneMappingExposure = e;
     renderEnv.exposure = e;
   }
@@ -484,7 +504,8 @@ export class Lighting {
     // --- CPU sky quadrature: irradiance, horizon colours
     let ir = 0, ig = 0, ib = 0;
     this.horizon.fill(0);
-    for (const s of SKY_SAMPLES) {
+    for (let si = 0; si < SKY_SAMPLES.length; si++) {
+      const s = SKY_SAMPLES[si];
       this.skyAt(s.x, s.y, s.z, _e, moonE, _rgb);
       ir += _rgb[0] * s.w;
       ig += _rgb[1] * s.w;
@@ -552,12 +573,15 @@ export class Lighting {
     this.fogDensityTarget = tu.fogDay + (tu.fogNight - tu.fogDay) * Math.max(this.night, 0.6 * golden);
 
     // shadows: re-fit only when the light direction changed
-    if (L.distanceToSquared(this.lastLightDir) > 1e-8) {
+    // (quantised: a slowly progressing day cycle refits in ~0.02 deg steps instead of swimming every frame)
+    if (L.distanceToSquared(this.lastLightDir) > 1.2e-7) {
       this.lastLightDir.copy(L);
       this.fitShadow(L);
     }
     this.skyDirty = true;
-    this.envDirty = true;
+    if (this.sunDir.distanceToSquared(this.envSunDir) > 2e-5 || this.moonIsLight !== this.envMoonIsLight || Math.abs(this.night - this.envNight) > 0.01) {
+      this.envDirty = true;
+    }
     this.timings.cpuState = performance.now() - t0;
   }
 
@@ -624,7 +648,11 @@ export class Lighting {
       this.pmrem.fromCubemap(src, this.pmremTarget);
     }
     this.scene.environmentIntensity = this.tuning.envGain * this.skyIrrLum;
+    renderEnv.envIntensity = this.scene.environmentIntensity;
     this.envDirty = false;
+    this.envSunDir.copy(this.sunDir);
+    this.envMoonIsLight = this.moonIsLight;
+    this.envNight = this.night;
     this.envAge = 0;
     this.cloudEnvAge = 0;
     this.timings.envBake = performance.now() - t0;

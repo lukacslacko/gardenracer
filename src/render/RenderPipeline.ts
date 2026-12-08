@@ -1,13 +1,17 @@
 // WebGL renderer, scene, post-processing chain, quality handling. Owner: lighting-post.
 //
 // Chain (all HDR until the final pass):
-//   scene -> sceneRT (RGBA16F, 4x MSAA on 'msaa', resolved depth texture when AO is on)
-//         -> AOPass (half res, depth only)                          [quality.ao]
-//         -> BloomPass (mip chain from sceneRT, thresholded)         [quality.bloom]
-//         -> FinalPass: AO + exposure + bloom + AgX + grade + dither  -> screen, or ldrRT when post-AA is used
-//         -> FXAA / SMAA                                             [quality.antialias = 'fxaa' | 'smaa']
+//   scene -> sceneRT (RGBA16F, 4x MSAA on 'msaa', resolved float depth texture on medium+)
+//         -> AOPass (half res, depth only, bilateral blur)                     [quality.ao]
+//         -> BloomPass (13-tap Karis prefilter + mip chain, soft threshold)    [quality.bloom]
+//         -> ShaftsPass (quarter-res crepuscular rays when the sun is in view)  [quality.bloom]
+//         -> FinalPass: AO + exposure + bloom + shafts + night vision + AgX look + grade + vignette + dither
+//            -> screen, or ldrRT when post-AA is used
+//         -> FXAA / SMAA                                                       [quality.antialias = 'fxaa' | 'smaa']
 // This is a lean custom chain rather than EffectComposer's ping-pong buffers: no full-screen copies, one
 // full-resolution HDR buffer, and the composite/tone-map/grade run in a single pass.
+// Exposure comes from Lighting (renderer.toneMappingExposure, auto-exposure by time of day).
+// Also installs a smooth tent-filtered PCF shadow filter for all lights (ShadowFilter.ts).
 import * as THREE from 'three';
 import { SMAAPass } from 'three/examples/jsm/postprocessing/SMAAPass.js';
 import { FullScreenQuad } from 'three/examples/jsm/postprocessing/Pass.js';
@@ -183,7 +187,10 @@ export class RenderPipeline {
     return { width: this.sceneRT.width, height: this.sceneRT.height };
   }
 
-  /** The resolved scene depth of the current frame (only when AO is enabled), for effects that need it. */
+  /**
+   * Resolved (float) scene depth of the last rendered frame, medium quality and up. Valid for full-screen effects run
+   * after render(); do NOT sample it from materials drawn in the main scene pass (feedback loop without MSAA).
+   */
   get depthTexture(): THREE.DepthTexture | null {
     return this.sceneRT.depthTexture;
   }
@@ -238,7 +245,6 @@ export class RenderPipeline {
     const u = fin.material.uniforms;
     u.tScene.value = this.sceneRT.texture;
     u.uExposure.value = exposure;
-    u.uBloomStrength.value = useBloom ? g.bloomStrength : 0;
     u.tBloom.value = useBloom ? this.bloom!.texture : null;
     if (useAO && persp) {
       const e = persp.projectionMatrix.elements;
