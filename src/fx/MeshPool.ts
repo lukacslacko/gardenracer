@@ -532,8 +532,10 @@ export class MeshPool {
       }
       const dx = this.px[i] - camX, dy = this.py[i] - camY, dz = this.pz[i] - camZ;
       const d2 = dx * dx + dy * dy + dz * dz;
-      if (d2 < 0.09) {
-        const t = Math.max(0, (Math.sqrt(d2) - 0.07) / 0.23);
+      // shrink debris that flies right past the lens (a 1 cm lump 15 cm from the chase camera fills a tenth of
+      // the screen and reads as a rock)
+      if (d2 < 0.2025) {
+        const t = Math.max(0, (Math.sqrt(d2) - 0.08) / 0.37);
         const k = t * t * (3 - 2 * t);
         sx *= k; sy *= k; sz *= k;
       }

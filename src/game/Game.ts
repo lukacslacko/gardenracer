@@ -146,6 +146,7 @@ export class Game {
 
     this.particles = new Particles(scene, this.ground, q);
     this.ground.onEjecta = (e) => this.particles.spawn(e);
+    this.particles.vehicle = this.physics.state;
 
     this.cameraRig = new CameraRig(renderer.domElement, this.ground);
     this.input = new Input(window);

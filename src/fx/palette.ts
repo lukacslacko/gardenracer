@@ -35,8 +35,14 @@ export const WOOD = pal(['#9a7a56', '#b08c62', '#a3825c', '#8a6a48']);
 export const DUST_SOIL = pal(['#b8a588', '#c2ae90', '#ab9a7e', '#c9b89c']);
 export const DUST_GRAVEL = pal(['#c2bcae', '#cdc6b6', '#b8b2a5']);
 export const DUST_GRASS = pal(['#bab08a', '#b2b08c']);
-export const WATER = pal(['#d8e6ee', '#e6eef2', '#cbdbe6']);
-export const MIST = pal(['#eef3f6', '#e4ecf0']);
+/**
+ * Diffuse albedo of the garden puddle's water thrown up as drops / spray sheets: the suspended silt (and the many
+ * air-water interfaces of thin spray) scatter a light muddy tan; the drops are drawn half transparent, and the sky
+ * sheen is added in the shader.
+ */
+export const WATER_MUD = pal(['#9c8a72', '#a8957c', '#8f7e68', '#a3927e']);
+/** fine spray mist over the puddle: silty, brownish grey */
+export const MIST_MUD = pal(['#8a7c6a', '#7f7262']);
 
 /** Write a random palette entry, value-jittered and multiplied by `dark`, into out[o..o+2]. */
 export function pick(p: Palette, rnd: number, jitter: number, dark: number, out: Float32Array, o: number): void {
