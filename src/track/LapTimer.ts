@@ -5,6 +5,10 @@
 // changes the sign of cross2(a, b, p) and the crossing point lies on the gate segment (free endpoints are extended
 // by half a car width so a body overlapping the line still counts). Crossing times are interpolated within the tick
 // (sub-millisecond lap times). Gates must be passed in order; gate 0 starts and finishes the lap.
+// Skipping a gate: crossing a later gate while the next one is still open does NOT advance the lap — the timer keeps
+// waiting for the skipped gate and warns ('missed', "go back through it"). Going back through it continues the lap
+// normally (valid, just slower); crossing the finish with gates still open throws the lap away and starts a new one.
+// A track needs at least 2 gates to be timed (a single line would count every crossing as a lap).
 import type * as THREE from 'three';
 import { bus } from '../core/events';
 import type { LapEventType, LapState, TrackDef } from '../core/types';
@@ -25,6 +29,10 @@ const FREE_END_EXT = CAR_WIDTH * 0.5;
 /** Ticks moving further than this (m) are teleports (resets), not crossings. */
 const TELEPORT_DIST = 1.0;
 const WRONG_WAY_COOLDOWN = 2.0;
+/** a 'missed' warning for the same open gate is repeated at most this often (s) */
+const MISSED_COOLDOWN = 6.0;
+/** fewer gates than this: the track is shown but not timed */
+const MIN_TIMED_GATES = 2;
 
 interface Crossing {
   gate: number;
@@ -40,10 +48,15 @@ export class LapTimer {
     trackName: '', running: false, lap: 0, lapTime: 0, lastLap: null, bestLap: null, nextGate: 0, gateCount: 0,
     splits: [], bestSplits: [],
   };
-  /** false once a gate was skipped in the current lap (the lap will not count) */
+  /**
+   * false once the current lap cannot count any more. Skipping a gate no longer voids the lap by itself (the timer
+   * waits for the skipped gate), so this stays true during a lap; kept for API compatibility.
+   */
   lapValid = true;
-  /** the gate that was skipped in the current lap (-1 = none) */
+  /** the open gate the driver drove past (crossed a later gate instead) and has to go back through (-1 = none) */
   missedGate = -1;
+  /** false when the active track has fewer than 2 gates: markers show, but nothing is timed or recorded */
+  raceable = false;
   /** delta (s) vs the best lap at the last passed gate / finish (null = no reference) */
   lastDelta: number | null = null;
   /** total simulated time the timer has seen (s); for UI animation of recent events */
@@ -58,6 +71,7 @@ export class LapTimer {
   private readonly crossings: Crossing[] = [];
   private nCross = 0;
   private wrongWayCooldown = 0;
+  private missedCooldown = 0;
   /** dt of the last tick (for render-time ghost sampling) */
   private lastDt = 0;
 
@@ -91,6 +105,7 @@ export class LapTimer {
     const prev = this.track;
     const same = !!t && !!prev && t.id === prev.id && t.gates.length > 0 && trackSignature(t) === trackSignature(prev);
     this.track = t;
+    this.raceable = !!t && t.gates.length >= MIN_TIMED_GATES;
     const n = t?.gates.length ?? 0;
     this.gx = new Float64Array(n * 6);
     if (t) {
@@ -125,10 +140,13 @@ export class LapTimer {
     s.running = false;
     s.lapTime = 0;
     s.nextGate = 0;
-    s.gateCount = this.track?.gates.length ?? 0;
+    // an untimed (single-gate) track reports no gates: the lap panel shows its "no track yet" hint instead of a
+    // timer that would never start properly
+    s.gateCount = this.raceable ? this.track!.gates.length : 0;
     s.splits = [];
     this.lapValid = true;
     this.missedGate = -1;
+    this.missedCooldown = 0;
     this.recN = 0;
   }
 
@@ -150,9 +168,10 @@ export class LapTimer {
     this.clock += dt;
     this.lastDt = dt;
     if (this.wrongWayCooldown > 0) this.wrongWayCooldown -= dt;
+    if (this.missedCooldown > 0) this.missedCooldown -= dt;
     const s = this.state;
     const t = this.track;
-    if (!t || t.gates.length === 0) {
+    if (!t || !this.raceable) {
       this.storePrevQ(quat);
       return;
     }
@@ -291,9 +310,10 @@ export class LapTimer {
     const dirOK = g.dir === 0 || g.dir === cr.sign;
     if (!dirOK) {
       // only the gate the driver is heading for, or the one just passed, means "going the wrong way": crossing some
-      // other gate's line backwards on the way between two gates is normal on twisty or long-gated tracks
+      // other gate's line backwards on the way between two gates is normal on twisty or long-gated tracks. Driving
+      // back to a skipped gate usually means crossing it backwards first: no warning for that one.
       const last = (s.nextGate - 1 + n) % n;
-      const relevant = s.running ? cr.gate === s.nextGate || cr.gate === last : cr.gate === 0;
+      const relevant = s.running ? (cr.gate === s.nextGate || cr.gate === last) && cr.gate !== this.missedGate : cr.gate === 0;
       if (relevant) this.wrongWay(cr.gate, s.running ? lapBefore + cr.tau * dt : 0);
       return false;
     }
@@ -317,20 +337,21 @@ export class LapTimer {
       this.emit('start', 0, 0);
       return true;
     }
-    // skipped s.nextGate: the lap no longer counts
-    if (this.lapValid) {
-      this.lapValid = false;
-      this.missedGate = s.nextGate;
-      this.emit('missed', s.nextGate, tc);
-    }
     if (cr.gate === 0) {
-      // crossed the finish with gates missing: new lap from here
+      // crossed the finish with gates still open: this lap does not count, a new one starts here (warn about the
+      // open gate unless that was already done on the way)
+      if (this.missedGate !== s.nextGate) this.emit('missed', s.nextGate, tc);
       this.beginLap(cr.tau, dt);
       this.emit('start', 0, 0);
       return true;
     }
-    while (s.splits.length < cr.gate - 1) s.splits.push(tc);
-    this.passGate(cr.gate, tc);
+    // drove through a later gate while s.nextGate is still open: that crossing does not count. The lap waits for the
+    // open gate ("go back through it"); a reminder at most every MISSED_COOLDOWN seconds
+    if (this.missedGate !== s.nextGate || this.missedCooldown <= 0) {
+      this.missedGate = s.nextGate;
+      this.missedCooldown = MISSED_COOLDOWN;
+      this.emit('missed', s.nextGate, tc);
+    }
     return false;
   }
 
@@ -351,6 +372,8 @@ export class LapTimer {
     const delta = this.lapValid && ref !== undefined && Number.isFinite(ref) ? tc - ref : undefined;
     this.lastDelta = delta ?? null;
     s.nextGate = (i + 1) % s.gateCount;
+    // the skipped gate (if any) has been taken now
+    this.missedGate = -1;
     this.emit('gate', i, tc, delta);
   }
 

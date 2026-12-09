@@ -24,7 +24,7 @@ import {
 } from './mapDraw';
 import { clearRecord, decodeGhost, getRecord } from './records';
 import {
-  CAR_WIDTH, clampToGarden, cloneTrack, FENCE_ANCHOR, gateLabel, gateName, gateOpening, inferDir, obstacleSurfaceDist, projectToFence,
+  CAR_WIDTH, clampToGarden, cloneTrack, FENCE_ANCHOR, FENCE_INSET, gateLabel, gateName, gateOpening, inferDir, obstacleSurfaceDist, projectToFence,
   refreshAutoDirs, snapPoint, validateTrack, type GateOpening, type SnapResult, type TrackGate, type TrackIssue,
 } from './trackGeom';
 import type { TrackStore } from './TrackStore';
@@ -56,6 +56,20 @@ const fmtTime = (t: number | null | undefined) => {
 const fmtM = (m: number) => (m < 10 ? `${m.toFixed(2)} m` : `${m.toFixed(1)} m`);
 
 let cssInjected = false;
+
+/** Bit mask of the garden sides (W 1, E 2, N 4, S 8) whose inner fence face the point lies on. */
+function fenceSides(p: { x: number; z: number }): number {
+  const e = 0.02;
+  let m = 0;
+  if (Math.abs(p.x - (WORLD.minX + FENCE_INSET)) < e) m |= 1;
+  if (Math.abs(p.x - (WORLD.maxX - FENCE_INSET)) < e) m |= 2;
+  if (Math.abs(p.z - (WORLD.minZ + FENCE_INSET)) < e) m |= 4;
+  if (Math.abs(p.z - (WORLD.maxZ - FENCE_INSET)) < e) m |= 8;
+  return m;
+}
+
+/** Both gate ends on the same side of the fence: the gate lies along the boards and cannot be driven through. */
+const sameFenceSide = (a: { x: number; z: number }, b: { x: number; z: number }) => (fenceSides(a) & fenceSides(b)) !== 0;
 
 export class TrackEditor {
   isOpen = false;
@@ -112,6 +126,10 @@ export class TrackEditor {
   private hover: Hover = { kind: 'none' };
   private drag: Drag | null = null;
   private readonly snap: SnapResult = { x: 0, z: 0 };
+  /** the last snapAt() landed on the excluded object (the other end's anchor) and fell back to a free point */
+  private snapExcluded = false;
+  /** a track made with "New" that has no gates yet: dropped again if the player leaves it empty */
+  private draftId: string | null = null;
   private readonly cursor = { sx: 0, sy: 0, x: 0, z: 0, inside: false };
   private undoStack: string[] = [];
   private redoStack: string[] = [];
@@ -189,6 +207,8 @@ export class TrackEditor {
     this.pending = null;
     this.drag = null;
     this.closeModal();
+    // an empty "New" track is dropped (open() then falls back to the active track)
+    this.discardDraft();
     if (this.root) {
       this.root.classList.remove('tp-open');
       this.root.style.display = 'none';
@@ -281,6 +301,7 @@ export class TrackEditor {
   // ---- track loading / committing -----------------------------------------------------------------------
 
   private loadTrack(id: string | null): void {
+    if (this.draftId && this.draftId !== id) this.discardDraft();
     const src = id ? this.store.get(id) : null;
     this.track = src ? cloneTrack(src) : null;
     this.sel = -1;
@@ -290,6 +311,15 @@ export class TrackEditor {
     this.recompute();
     this.loadBestLine();
     if (this.root) this.renderPanels();
+  }
+
+  /** A track made with "New" and left without gates (and unnamed) is not kept: no pile of empty "My track N". */
+  private discardDraft(): void {
+    const id = this.draftId;
+    this.draftId = null;
+    if (!id) return;
+    const t = this.store.get(id);
+    if (t && t.gates.length === 0 && this.store.activeId !== id) this.store.remove(id);
   }
 
   /** Racing line of the stored best lap (decoded from the ghost), shown faintly on the map. */
@@ -386,6 +416,7 @@ export class TrackEditor {
     }
     this.recompute();
     this.store.save(cloneTrack(t));
+    if (t.id === this.draftId && t.gates.length > 0) this.draftId = null;
     if (t.id === this.store.activeId) this.pushActive();
     this.renderPanels();
   }
@@ -424,8 +455,13 @@ export class TrackEditor {
     const t = this.track;
     const a = this.pending;
     if (!t || !a) return -1;
-    if (a.anchor && a.anchor !== FENCE_ANCHOR && a.anchor === end.anchor) {
+    // clicked the first end's object again (snapping skipped it and fell back to a free point right there)
+    if ((a.anchor && a.anchor !== FENCE_ANCHOR && a.anchor === end.anchor) || (this.snapExcluded && !!a.anchor)) {
       this.toast('Pick a different object for the other end', true);
+      return -1;
+    }
+    if (sameFenceSide(a, end)) {
+      this.toast('Both ends are on the same fence — pick a point across the gap', true);
       return -1;
     }
     if (t.gates.length >= MAX_GATES) {
@@ -613,18 +649,15 @@ export class TrackEditor {
       if (e.target === this.modalBg) this.closeModal();
     });
 
-    // track list
+    // track list: click selects, double-click races. The first click re-renders the list, so the second one lands on
+    // a new row element and the browser never fires `dblclick` — use the click count instead.
     this.trackListEl.addEventListener('click', (e) => {
       const row = (e.target as HTMLElement).closest<HTMLElement>('[data-track]');
       if (!row) return;
       if ((e.target as HTMLElement).closest('[data-act]')) return;
-      this.loadTrack(row.dataset.track!);
-    });
-    this.trackListEl.addEventListener('dblclick', (e) => {
-      const row = (e.target as HTMLElement).closest<HTMLElement>('[data-track]');
-      if (!row) return;
-      this.loadTrack(row.dataset.track!);
-      this.activate();
+      const id = row.dataset.track!;
+      if (this.track?.id !== id) this.loadTrack(id);
+      if ((e as MouseEvent).detail >= 2) this.activate();
     });
 
     // gate list: select, actions, drag to reorder
@@ -739,6 +772,7 @@ export class TrackEditor {
       case 'new': {
         const n = this.store.create('My track');
         this.loadTrack(n.id);
+        this.draftId = n.id;
         this.setTool('add');
         this.toast('New track — draw the start/finish line between two objects');
         break;
@@ -813,6 +847,8 @@ export class TrackEditor {
     if (n === t.name) return;
     this.store.rename(t.id, n);
     t.name = this.store.get(t.id)?.name ?? n;
+    // named it: the player means to keep it, even before the first gate
+    if (t.id === this.draftId) this.draftId = null;
     if (t.id === this.store.activeId) this.pushActive();
     this.renderPanels();
   }
@@ -844,6 +880,8 @@ export class TrackEditor {
     if (t) {
       const active = this.store.activeId === t.id;
       if (active) chips.push('<span class="tp-chip active"><span class="tp-dot"></span>Active</span>');
+      // the raced track was edited down to fewer than 2 gates: the lap timer is off until a gate is added
+      if (active && t.gates.length < 2) chips.push('<span class="tp-chip bad">Not raceable — add a gate</span>');
       const errs = this.issues.filter((i) => i.level === 'error').length;
       const warns = this.issues.filter((i) => i.level === 'warn').length;
       if (errs) chips.push(`<span class="tp-chip bad">${errs} problem${errs > 1 ? 's' : ''}</span>`);
@@ -1103,13 +1141,15 @@ export class TrackEditor {
 
   private snapAt(x: number, z: number, free: boolean, exclude: string | null, out: SnapResult): SnapResult {
     if (free) {
+      this.snapExcluded = false;
       delete out.anchor;
       delete out.obstacle;
       clampToGarden(x, z, out);
       return out;
     }
     snapPoint(x, z, Math.max(0.22, 16 / this.view.scale), out);
-    if (exclude && out.anchor === exclude && exclude !== FENCE_ANCHOR) {
+    this.snapExcluded = !!exclude && out.anchor === exclude && exclude !== FENCE_ANCHOR;
+    if (this.snapExcluded) {
       delete out.anchor;
       delete out.obstacle;
       clampToGarden(x, z, out);
@@ -1272,7 +1312,16 @@ export class TrackEditor {
         this.renderPanels();
       }
     } else if (d.kind === 'end') {
-      if (d.moved) {
+      if (d.moved && this.track) {
+        const g = this.track.gates[d.gate];
+        if (g && sameFenceSide(g.a, g.b)) {
+          // dropped onto the fence side the other end is tied to: put the gate back
+          this.track.gates = JSON.parse(d.before) as TrackGate[];
+          this.recompute();
+          this.renderPanels();
+          this.toast('Both ends are on the same fence — pick a point across the gap', true);
+          return;
+        }
         this.commit(d.before);
         const op = this.openings[d.gate];
         if (op && op.width < CAR_WIDTH + 0.04) this.toast('Too narrow for the car here', true);

@@ -5,12 +5,18 @@
 //     the same pennant, planted just outside the obstacle's body on the gate line;
 //   * a light line hugging the terrain (sampled from GroundSim, raised over unflattened grass) spans the passage:
 //     dashed for normal gates, chequered for start/finish, with animated chevrons on the NEXT gate;
-//   * states: next gate bright + pulsing, upcoming normal, passed (this lap) dimmed; emissive at night for bloom.
-//   * the NEXT gate also gets a soft vertical light beacon at both ends so it can be found from across the garden.
+//   * states: next gate bright + pulsing, upcoming normal, passed (this lap) dark, smaller and lowered on the cane.
+//     Night: only a faint self-glow on top of the scene exposure (which already rises ~3x), so the markers read like
+//     reflective tape in the lamp light, never like neon (nothing reaches the night bloom threshold).
+//   * the NEXT gate also gets a soft vertical light beacon at both ends so it can be found from across the garden
+//     (tinted with the gate colour, RC scale, fading out near the camera).
+//   * pennants and canes dither away right in front of the camera (chase cam through a gate end), and canes bend
+//     away from the car body and spring back when the car brushes them.
 // Everything is 5 draw calls (strip, canes, pennants, ribbons, beacons) regardless of gate count. Owner: track agent.
 import * as THREE from 'three';
 import type { Gate, LapState, TrackDef } from '../core/types';
 import type { GroundSim } from '../ground/GroundSim';
+import { DEFAULT_SPEC } from '../vehicle/VehicleSpec';
 import { OBSTACLE_BY_ID } from '../world/layout';
 import { FENCE_ANCHOR, obstacleHit } from './trackGeom';
 
@@ -21,10 +27,23 @@ const CANE_H = 0.6;
 const CANE_H_SF = 0.72;
 const FLAG_L = 0.21;
 const FLAG_H = 0.135;
-const BEACON_W = 0.17;
-const BEACON_H = 1.6;
+const BEACON_W = 0.12;
+/** RC scale: well below the lamp lanterns (1.45 m) */
+const BEACON_H = 0.95;
 const STRIP_HALF = 0.36;
-const STRIP_STEP = 0.08;
+const STRIP_STEP = 0.04;
+/** vertices across the strip (sampled heights): enough to follow a jump crest or a rut berm under the line */
+const STRIP_ACROSS = [-1, -0.5, 0, 0.5, 1];
+/** passed pennants: smaller and lowered down the cane ("half mast") */
+const PASSED_FLAG_SCALE = 0.72;
+const PASSED_FLAG_DROP = 0.1;
+/** car body half extents (m) for bending canes, plus a little margin for tyres / bumpers */
+const CAR_HALF_W = DEFAULT_SPEC.body.width / 2 + 0.03;
+const CAR_HALF_L = DEFAULT_SPEC.body.length / 2 + 0.03;
+/** cane spring: stiffness (1/s^2) and damping (1/s) of the top deflection */
+const CANE_K = 130;
+const CANE_C = 5;
+const CANE_MAX_BEND = 0.36;
 
 /** Per-gate visual state. */
 const enum GS {
@@ -36,8 +55,12 @@ const enum GS {
 // colours are linear (THREE.Color converts from sRGB hex); blue / yellow: the safest pair for colour-blind players, and both pop against lawn and soil
 const COL_UPCOMING = new THREE.Color('#2f9be0');
 const COL_NEXT = new THREE.Color('#ffd21a');
-const COL_PASSED = new THREE.Color('#a3a8ab');
-const COL_SF = new THREE.Color('#f4f4f0');
+// dark and desaturated: passed flags must not out-shine the upcoming / next ones under the sun
+const COL_PASSED = new THREE.Color('#4c5154');
+const COL_SF = new THREE.Color('#ecebe4');
+/** beacon tints: the gate colour; warm white-gold for the start / finish (pure white read as smoke by day) */
+const BEACON_NEXT = new THREE.Color('#ffc21a');
+const BEACON_SF = new THREE.Color('#ffe2a0');
 
 interface EndInfo {
   gate: number;
@@ -54,6 +77,24 @@ interface EndInfo {
   /** where the ground line starts at this end */
   lx: number;
   lz: number;
+  /** cane top deflection (m, world x/z) and its rate: springs back after the car brushed the cane */
+  bx: number;
+  bz: number;
+  vx: number;
+  vz: number;
+  /** cane height (m) and instance indices of its cane / pennant (-1 = none); fs = pennant scale */
+  h: number;
+  cane: number;
+  flag: number;
+  fs: number;
+  /** share of the cane-top deflection at the pennant's hoist (lower on the cane = less) */
+  hf: number;
+}
+
+/** Minimal pose of the car the canes react to (VehicleState / render state fit). */
+export interface MarkerCar {
+  position: THREE.Vector3;
+  quaternion: THREE.Quaternion;
 }
 
 export class GateMarkers {
@@ -84,8 +125,14 @@ export class GateMarkers {
 
   // canes
   private readonly canes: THREE.InstancedMesh;
+  /** per cane: top deflection x/z (m, ~world) and top drop (local units) */
+  private readonly caneBend: THREE.InstancedBufferAttribute;
+  /** true while any cane is deflected (bend attributes need uploads) */
+  private bending = false;
   // pennants
   private readonly flags: THREE.InstancedMesh;
+  /** per pennant: offset of its hoist in the pennant's local frame (follows the bent cane top) */
+  private readonly flagBend: THREE.InstancedBufferAttribute;
   private readonly flagInfo: THREE.InstancedBufferAttribute;
   private readonly flagGlow: THREE.InstancedBufferAttribute;
   private readonly flagColor: THREE.InstancedBufferAttribute;
@@ -133,9 +180,19 @@ export class GateMarkers {
     this.root.add(this.strip);
 
     // ---- canes (thin fibreglass rods with a dark tip)
-    const caneGeo = new THREE.CylinderGeometry(0.0055, 0.007, 1, 6, 1, false);
+    const caneGeo = new THREE.CylinderGeometry(0.0055, 0.007, 1, 6, 8, false);
     caneGeo.translate(0, 0.5, 0);
+    this.caneBend = new THREE.InstancedBufferAttribute(new Float32Array(MAX_ENDS * 3), 3);
+    this.caneBend.setUsage(THREE.DynamicDrawUsage);
+    caneGeo.setAttribute('aBend', this.caneBend);
     const caneMat = new THREE.MeshStandardMaterial({ color: 0xeeeae0, roughness: 0.45, metalness: 0 });
+    caneMat.onBeforeCompile = (sh) => {
+      sh.vertexShader = sh.vertexShader
+        .replace('#include <common>', `#include <common>\nattribute vec3 aBend;`)
+        .replace('#include <begin_vertex>', `#include <begin_vertex>\n${CANE_VS_BEND}`);
+      sh.fragmentShader = sh.fragmentShader.replace('#include <clipping_planes_fragment>', `#include <clipping_planes_fragment>\n${NEAR_CAM_FADE_FS}`);
+    };
+    caneMat.customProgramCacheKey = () => 'gate-cane-v2';
     this.canes = new THREE.InstancedMesh(caneGeo, caneMat, MAX_ENDS);
     this.canes.count = 0;
     this.canes.castShadow = true;
@@ -149,9 +206,12 @@ export class GateMarkers {
     this.flagInfo = new THREE.InstancedBufferAttribute(new Float32Array(MAX_ENDS * 4), 4);
     this.flagGlow = new THREE.InstancedBufferAttribute(new Float32Array(MAX_ENDS), 1);
     this.flagColor = new THREE.InstancedBufferAttribute(new Float32Array(MAX_ENDS * 3), 3);
+    this.flagBend = new THREE.InstancedBufferAttribute(new Float32Array(MAX_ENDS * 3), 3);
+    this.flagBend.setUsage(THREE.DynamicDrawUsage);
     flagGeo.setAttribute('aFlagInfo', this.flagInfo);
     flagGeo.setAttribute('aGlow', this.flagGlow);
     flagGeo.setAttribute('aTint', this.flagColor);
+    flagGeo.setAttribute('aBend', this.flagBend);
     const flagMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.75, metalness: 0, side: THREE.DoubleSide });
     flagMat.onBeforeCompile = (sh) => {
       sh.uniforms.uTime = this.uniforms.uTime;
@@ -163,10 +223,11 @@ export class GateMarkers {
         .replace('#include <begin_vertex>', FLAG_VS_POS);
       sh.fragmentShader = sh.fragmentShader
         .replace('#include <common>', `#include <common>\n${FLAG_FS_DECL}`)
+        .replace('#include <clipping_planes_fragment>', `#include <clipping_planes_fragment>\n${NEAR_CAM_FADE_FS}`)
         .replace('#include <color_fragment>', `#include <color_fragment>\n${FLAG_FS_COLOR}`)
         .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>\n${GLOW_FS}`);
     };
-    flagMat.customProgramCacheKey = () => 'gate-flag-v1';
+    flagMat.customProgramCacheKey = () => 'gate-flag-v2';
     this.flags = new THREE.InstancedMesh(flagGeo, flagMat, MAX_ENDS);
     this.flags.count = 0;
     this.flags.castShadow = true;
@@ -198,7 +259,7 @@ export class GateMarkers {
         .replace('#include <color_fragment>', `#include <color_fragment>\ndiffuseColor.rgb *= vTint;`)
         .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>\n${GLOW_FS}`);
     };
-    ringMat.customProgramCacheKey = () => 'gate-ring-v1';
+    ringMat.customProgramCacheKey = () => 'gate-ring-v2';
     this.rings = new THREE.InstancedMesh(ringGeo, ringMat, MAX_ENDS);
     this.rings.count = 0;
     this.rings.frustumCulled = false;
@@ -238,7 +299,11 @@ export class GateMarkers {
     this.states.fill(-1);
   }
 
-  update(dt: number, lap: LapState, night: number, time: number): void {
+  /**
+   * Per frame. `car` (optional: the render-interpolated car pose) lets the marker canes bend away from the car body
+   * when it brushes them.
+   */
+  update(dt: number, lap: LapState, night: number, time: number, car?: MarkerCar | null): void {
     this.uniforms.uTime.value = time;
     this.uniforms.uNight.value = night;
     const t = this.track;
@@ -249,6 +314,7 @@ export class GateMarkers {
       this.lastKey = key;
       this.applyStates(lap);
     }
+    this.updateCanes(dt, car ?? null);
     // keep the line on the (deforming) ground
     this.heightT -= dt;
     if (this.heightT <= 0) {
@@ -257,6 +323,115 @@ export class GateMarkers {
         this.lastVersion = this.ground.version;
         this.refreshHeights();
       }
+    }
+  }
+
+  /**
+   * Canes the car body overlaps are pushed out of its footprint (the top swings further than the contact point, the
+   * base stays planted); released canes spring back upright with a few damped wobbles. No allocation; skipped
+   * entirely while nothing is bent and the car is not near a cane.
+   */
+  private updateCanes(dt: number, car: MarkerCar | null): void {
+    const ends = this.ends;
+    if (!ends.length || dt <= 0) return;
+    let cx = 0;
+    let cz = 0;
+    let fx = 0;
+    let fz = 0;
+    let haveCar = false;
+    if (car) {
+      this.v1.set(0, 0, -1).applyQuaternion(car.quaternion);
+      const l = Math.hypot(this.v1.x, this.v1.z);
+      if (l > 1e-3) {
+        cx = car.position.x;
+        cz = car.position.z;
+        fx = this.v1.x / l;
+        fz = this.v1.z / l;
+        haveCar = true;
+      }
+    }
+    const reach = CAR_HALF_L * CAR_HALF_L + CAR_HALF_W * CAR_HALF_W;
+    let active = false;
+    let changed = false;
+    const steps = Math.min(8, Math.ceil(dt * 240));
+    const h = Math.min(dt, 0.1) / steps;
+    for (let i = 0; i < ends.length; i++) {
+      const e = ends[i];
+      if (e.cane < 0) continue;
+      let tx = 0;
+      let tz = 0;
+      let contact = false;
+      if (haveCar) {
+        const dx = e.x - cx;
+        const dz = e.z - cz;
+        if (dx * dx + dz * dz < reach) {
+          const lon = dx * fx + dz * fz;
+          const lat = -dx * fz + dz * fx; // + = right of the car
+          const pl = CAR_HALF_L - Math.abs(lon);
+          const pw = CAR_HALF_W - Math.abs(lat);
+          if (pl > 0 && pw > 0) {
+            // out through the nearest side of the footprint; the top swings ~2.5x the contact depth
+            const maxB = Math.min(CANE_MAX_BEND, e.h * 0.85);
+            if (pw < pl) {
+              const s = (lat >= 0 ? 1 : -1) * Math.min(maxB, pw * 2.5 + 0.04);
+              tx = -fz * s;
+              tz = fx * s;
+            } else {
+              const s = (lon >= 0 ? 1 : -1) * Math.min(maxB, pl * 2.5 + 0.04);
+              tx = fx * s;
+              tz = fz * s;
+            }
+            contact = true;
+          }
+        }
+      }
+      if (!contact && e.bx === 0 && e.bz === 0 && e.vx === 0 && e.vz === 0) continue;
+      for (let k = 0; k < steps; k++) {
+        if (contact) {
+          // held by the body: follow the push quickly (the cane cannot be inside the car)
+          const a = Math.min(1, h * 45);
+          const nx = e.bx + (tx - e.bx) * a;
+          const nz = e.bz + (tz - e.bz) * a;
+          e.vx = (nx - e.bx) / h;
+          e.vz = (nz - e.bz) / h;
+          e.bx = nx;
+          e.bz = nz;
+        } else {
+          e.vx += (-CANE_K * e.bx - CANE_C * e.vx) * h;
+          e.vz += (-CANE_K * e.bz - CANE_C * e.vz) * h;
+          e.bx += e.vx * h;
+          e.bz += e.vz * h;
+        }
+      }
+      if (!contact && Math.abs(e.bx) + Math.abs(e.bz) < 2e-4 && Math.abs(e.vx) + Math.abs(e.vz) < 2e-3) {
+        e.bx = 0;
+        e.bz = 0;
+        e.vx = 0;
+        e.vz = 0;
+      } else active = true;
+      this.writeBend(e);
+      changed = true;
+    }
+    this.bending = active;
+    if (changed) {
+      this.caneBend.needsUpdate = true;
+      this.flagBend.needsUpdate = true;
+    }
+  }
+
+  /** Upload one cane's deflection to its cane and pennant instances. */
+  private writeBend(e: EndInfo): void {
+    const b2 = e.bx * e.bx + e.bz * e.bz;
+    // the top comes down as the rod bends over (arc length kept roughly constant)
+    const hh = e.h * e.h;
+    const drop = b2 > 0 ? e.h - Math.sqrt(Math.max(hh - 0.75 * b2, 0.2 * hh)) : 0;
+    if (e.cane >= 0) this.caneBend.setXYZ(e.cane, e.bx, e.bz, drop / (e.h + 0.04));
+    if (e.flag >= 0) {
+      // world offset (bx, -drop, bz) into the pennant's frame: x along (dx, dz) * fs, y up * fs, z = (-dz, dx)
+      const fs = e.fs;
+      const bx = e.bx * e.hf;
+      const bz = e.bz * e.hf;
+      this.flagBend.setXYZ(e.flag, (bx * e.dx + bz * e.dz) / fs, (-drop * e.hf) / fs, -bx * e.dz + bz * e.dx);
     }
   }
 
@@ -313,19 +488,25 @@ export class GateMarkers {
           gate: gi, ring: true, x: o.x, z: o.z, ringR: r,
           hx: o.x + dx * r, hz: o.z + dz * r, dx, dz,
           lx: o.x + dx * (r + 0.05), lz: o.z + dz * (r + 0.05),
+          bx: 0, bz: 0, vx: 0, vz: 0, h: 0, cane: -1, flag: -1, fs: 1, hf: 0,
         };
       }
       const off = anchorKind === 'bush' ? 0.16 : anchorKind === 'rock' ? 0.07 : anchorKind === 'shed' ? 0.1 : isFence ? 0.12 : 0;
       const px = sx + dx * off;
       const pz = sz + dz * off;
-      return { gate: gi, ring: false, x: px, z: pz, ringR: 0, hx: px, hz: pz, dx, dz, lx: px, lz: pz };
+      return {
+        gate: gi, ring: false, x: px, z: pz, ringR: 0, hx: px, hz: pz, dx, dz, lx: px, lz: pz,
+        bx: 0, bz: 0, vx: 0, vz: 0, h: 0, cane: -1, flag: -1, fs: 1, hf: 0,
+      };
     };
     this.ends.push(mk(oa?.kind, true, g.a.anchor === FENCE_ANCHOR));
     this.ends.push(mk(ob?.kind, false, g.b.anchor === FENCE_ANCHOR));
   }
 
   private buildStrip(gates: Gate[]): void {
-    // count vertices
+    // count vertices: rows every STRIP_STEP along the gate (ruts crossing the line), STRIP_ACROSS columns across it
+    // (a convex crest under the line, e.g. the jump, must not swallow the centre of the strip)
+    const NA = STRIP_ACROSS.length;
     let nv = 0;
     const segs: number[] = [];
     for (let i = 0; i < gates.length; i++) {
@@ -334,7 +515,7 @@ export class GateMarkers {
       const len = Math.hypot(e1.lx - e0.lx, e1.lz - e0.lz);
       const n = Math.max(2, Math.ceil(len / STRIP_STEP));
       segs.push(n);
-      nv += (n + 1) * 2;
+      nv += (n + 1) * NA;
     }
     this.stripPos = new Float32Array(nv * 3);
     this.stripXZ = new Float32Array(nv * 2);
@@ -364,7 +545,8 @@ export class GateMarkers {
         const f = k / n;
         const cx = e0.lx + lx * f;
         const cz = e0.lz + lz * f;
-        for (let side = -1; side <= 1; side += 2) {
+        for (let j = 0; j < NA; j++) {
+          const side = STRIP_ACROSS[j];
           const px = cx + nx * STRIP_HALF * side;
           const pz = cz + nz * STRIP_HALF * side;
           this.stripXZ[v * 2] = px;
@@ -383,9 +565,12 @@ export class GateMarkers {
         if (k < n) {
           // keep every triangle counter-clockwise seen from above: the across axis flips with the gate direction,
           // and a reversed winding would be back-face culled (dir = -1 gates used to be invisible)
-          const a = base + k * 2;
-          if (s > 0) idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
-          else idx.push(a, a + 2, a + 1, a + 1, a + 2, a + 3);
+          for (let j = 0; j + 1 < NA; j++) {
+            const a = base + k * NA + j; // row k, column j
+            const b = a + NA; // row k + 1
+            if (s > 0) idx.push(a, a + 1, b, a + 1, b + 1, b);
+            else idx.push(a, b, a + 1, a + 1, b, b + 1);
+          }
         }
       }
     }
@@ -408,6 +593,7 @@ export class GateMarkers {
     for (let e = 0; e < this.ends.length; e++) {
       const end = this.ends[e];
       const sf = end.gate === 0;
+      const passed = this.states[end.gate] === GS.Passed;
       const gy = this.ground.heightAt(end.x, end.z);
       let hoistY: number;
       if (end.ring) {
@@ -416,6 +602,7 @@ export class GateMarkers {
         m.setPosition(end.x, y, end.z);
         this.rings.setMatrixAt(nr++, m);
         hoistY = y + 0.025;
+        end.cane = -1;
       } else {
         const h = sf ? CANE_H_SF : CANE_H;
         // tiny lean for a hand-planted look
@@ -424,8 +611,13 @@ export class GateMarkers {
         this.v1.set(Math.cos(la) * lean, 1, Math.sin(la) * lean).normalize();
         this.q.setFromUnitVectors(this.v2.set(0, 1, 0), this.v1);
         m.compose(this.v3.set(end.x, gy - 0.04, end.z), this.q, this.v2.set(1, h + 0.04, 1));
+        end.cane = nc;
+        end.h = h;
         this.canes.setMatrixAt(nc++, m);
-        hoistY = gy + h - 0.01;
+        // passed gates: the pennant slides down the cane ("half mast")
+        hoistY = gy + h - 0.01 - (passed ? PASSED_FLAG_DROP : 0);
+        const yf = (hoistY - (gy - 0.04)) / (h + 0.04); // same quadratic bend profile as the cane shader
+        end.hf = yf * yf;
         end.hx = end.x + this.v1.x * h;
         end.hz = end.z + this.v1.z * h;
       }
@@ -433,14 +625,15 @@ export class GateMarkers {
       const dx = end.dx;
       const dz = end.dz;
       m.set(dx, 0, -dz, end.hx, 0, 1, 0, hoistY, dz, 0, dx, end.hz, 0, 0, 0, 1);
-      if (sf) {
-        // chequered flags are a bit larger
-        this.v1.set(1.25, 1.25, 1);
-        m.scale(this.v1);
-      }
+      // chequered flags are a bit larger, passed ones smaller
+      const fs = (sf ? 1.25 : 1) * (passed ? PASSED_FLAG_SCALE : 1);
+      if (fs !== 1) m.scale(this.v1.set(fs, fs, 1));
+      end.flag = nf;
+      end.fs = fs;
       this.flags.setMatrixAt(nf, m);
       this.flagInfo.setXYZW(nf, end.gate, sf ? 1 : 0, end.ring ? 1 : 0, (e * 0.618) % 1);
       nf++;
+      this.writeBend(end);
     }
     this.canes.count = nc;
     this.flags.count = nf;
@@ -449,6 +642,8 @@ export class GateMarkers {
     this.flags.instanceMatrix.needsUpdate = true;
     this.rings.instanceMatrix.needsUpdate = true;
     this.flagInfo.needsUpdate = true;
+    this.caneBend.needsUpdate = true;
+    this.flagBend.needsUpdate = true;
   }
 
   // ---- state -----------------------------------------------------------------------------------------
@@ -491,6 +686,8 @@ export class GateMarkers {
     this.flagGlow.needsUpdate = true;
     this.ringColor.needsUpdate = true;
     this.ringGlow.needsUpdate = true;
+    // pennant size / height depend on the state (passed = smaller, lower)
+    this.buildInstances();
     let next = -1;
     for (let i = 0; i < n; i++) if (this.states[i] === GS.Next) next = i;
     this.placeBeacons(next);
@@ -505,12 +702,14 @@ export class GateMarkers {
       this.beaconGeo.setDrawRange(0, 0);
       return;
     }
-    const col = gate === 0 ? COL_SF : COL_NEXT;
+    const col = gate === 0 ? BEACON_SF : BEACON_NEXT;
     for (let k = 0; k < 2; k++) {
       const e = k === 0 ? e0 : e1;
-      // just inside the gap so it is not swallowed by the trunk / post
-      const bx = e.ring ? e.hx + e.dx * 0.03 : e.x;
-      const bz = e.ring ? e.hz + e.dz * 0.03 : e.z;
+      // inside the gap, clear of the trunk / post (a column of light wrapped round a lamp post read as smoke); on a
+      // cane a few centimetres into the gap so the cane stays visible in front of it
+      const off = e.ring ? BEACON_W * 0.55 + 0.03 : 0.04;
+      const bx = (e.ring ? e.hx : e.x) + e.dx * off;
+      const bz = (e.ring ? e.hz : e.z) + e.dz * off;
       const by = this.ground.heightAt(bx, bz);
       for (let v = 0; v < 4; v++) {
         const o = (k * 4 + v) * 3;
@@ -586,12 +785,38 @@ function makeNumberAtlas(): THREE.Texture {
 
 // ---- shaders -----------------------------------------------------------------------------------------
 
+// Self-glow of pennants and ribbons. By day a touch keeps the colours saturated in shade. At night the scene exposure
+// already rises ~3.3x, so the glow only goes up a little: the next gate's pennant ends up ~1 in exposed units (bright,
+// but under the night bloom threshold of 1.5), upcoming ones dim, passed ones unlit fabric.
 const GLOW_FS = /* glsl */ `
 {
   float isNext = step(0.9, vGlow);
   float pulse = 0.5 + 0.5 * sin(uTime * 5.0);
-  float k = mix(0.16, 1.5, uNight) * vGlow * (1.0 + isNext * (0.55 * pulse));
+  float k = mix(0.16, 0.24, uNight) * vGlow * (1.0 + isNext * mix(0.55, 0.4, uNight) * pulse);
   totalEmissiveRadiance += diffuseColor.rgb * k;
+}
+`;
+
+// Pennants and canes right in front of the camera (the chase cam swinging through a gate end) dither away instead of
+// filling the screen. Uses the view-space position every lit material has; shadows (depth materials) are unaffected.
+const NEAR_CAM_FADE_FS = /* glsl */ `
+{
+  float keepNear = smoothstep(0.32, 0.7, length(vViewPosition));
+  if (keepNear < 1.0) {
+    float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    if (ign >= keepNear) discard;
+  }
+}
+`;
+
+// Cane bending: aBend.xy = top deflection (m, the cane's frame is world-aligned up to its slight lean), aBend.z = top
+// drop (local units); quadratic profile from the planted base.
+const CANE_VS_BEND = /* glsl */ `
+{
+  float yb = position.y * position.y;
+  transformed.x += aBend.x * yb;
+  transformed.z += aBend.y * yb;
+  transformed.y -= aBend.z * yb;
 }
 `;
 
@@ -600,6 +825,7 @@ uniform float uTime;
 attribute vec4 aFlagInfo; // number, chequered, hanging-from-ribbon, seed
 attribute float aGlow;
 attribute vec3 aTint;
+attribute vec3 aBend; // hoist offset in the pennant frame (follows the bent cane top)
 varying vec2 vFlagUv;
 varying vec4 vFlagInfo;
 varying float vGlow;
@@ -627,6 +853,7 @@ vec3 transformed = vec3(position);
 transformed.z += fw0;
 // a little droop towards the fly end
 transformed.y -= 0.012 * pow(position.x / ${FLAG_L.toFixed(3)}, 2.0);
+transformed += aBend;
 vFlagUv = uv;
 vFlagInfo = aFlagInfo;
 vGlow = aGlow;
@@ -653,7 +880,8 @@ const FLAG_FS_COLOR = /* glsl */ `
   if (vFlagInfo.y > 0.5) {
     vec2 q = floor(vec2(fuv.x * 6.0, fuv.y * 4.0));
     float chk = mod(q.x + q.y, 2.0);
-    col = mix(vec3(0.02), vec3(0.95), chk);
+    // white squares at ~0.78: cotton, not a light source (0.95 clipped under the sun and bloomed at night)
+    col = mix(vec3(0.02), vec3(0.78), chk);
   } else {
     // number, readable from both sides
     float u = gl_FrontFacing ? fuv.x : 1.0 - fuv.x;
@@ -736,7 +964,7 @@ void main() {
     float inBand = 1.0 - smoothstep(hb - fw, hb + fw, abs(n));
     vec2 q = floor(vec2(s / 0.07, (n + hb) / 0.07));
     float chk = mod(q.x + q.y, 2.0);
-    col = mix(vec3(0.015), vec3(1.0), chk);
+    col = mix(vec3(0.015), vec3(0.85), chk);
     a = inBand * 0.92;
   } else {
     // dashed centre line, flowing along the gate
@@ -765,9 +993,10 @@ void main() {
   a *= endFade;
   a *= mix(1.0, 0.18, passed);
   if (a < 0.003) discard;
-  // emissive-ish: brighter at night (bloom), pulsing when next
-  float glow = mix(0.9, 2.4, uNight) * (1.0 + isNext * 0.6 * pulse);
-  if (sf > 0.5) glow = mix(0.85, 1.4, uNight);
+  // emissive (unlit) line, pulsing when next. At night the scene exposure is ~3.3x the noon one: scale the glow down
+  // so the line reads as bright tape (~1 exposed) instead of a neon tube blooming like the lamp bulbs
+  float glow = mix(0.9, 0.3, uNight) * (1.0 + isNext * mix(0.6, 0.35, uNight) * pulse);
+  if (sf > 0.5) glow = mix(0.85, 0.26, uNight);
   col *= glow * mix(1.0, 0.5, passed);
   gl_FragColor = vec4(col, a);
   #include <tonemapping_fragment>
@@ -786,12 +1015,15 @@ varying float vDist;
 void main() {
   vec3 toCam = cameraPosition - aBase;
   vec3 right = normalize(vec3(toCam.z, 0.0, -toCam.x) + vec3(1e-5, 0.0, 0.0));
-  vec3 p = aBase + right * (aCorner.x * ${BEACON_W.toFixed(3)}) + vec3(0.0, aCorner.y * ${BEACON_H.toFixed(3)} - 0.02, 0.0);
+  // a little wider far away so a gate across the garden still gets a few pixels of glow
+  float d = length(toCam.xz);
+  float w = ${BEACON_W.toFixed(3)} * (1.0 + 0.05 * clamp(d - 4.0, 0.0, 14.0));
+  vec3 p = aBase + right * (aCorner.x * w) + vec3(0.0, aCorner.y * ${BEACON_H.toFixed(3)} - 0.02, 0.0);
   vec4 mvPosition = viewMatrix * vec4(p, 1.0);
   gl_Position = projectionMatrix * mvPosition;
   vC = aCorner;
   vTint = aTint;
-  vDist = length(toCam.xz);
+  vDist = d;
 }
 `;
 
@@ -803,15 +1035,19 @@ varying vec3 vTint;
 varying float vDist;
 void main() {
   float across = exp(-vC.x * vC.x * 5.0);
-  float core = exp(-vC.x * vC.x * 60.0);
-  float up = 1.0 - vC.y;
-  float fade = up * up * smoothstep(0.0, 0.03, vC.y);
-  float shimmer = 0.8 + 0.2 * sin(vC.y * 22.0 - uTime * 3.2);
+  float core = exp(-vC.x * vC.x * 40.0);
+  // clamped: the interpolated corner can overshoot 1 by an ulp and sqrt(<0) = NaN would poison the bloom chain
+  float up = clamp(1.0 - vC.y, 0.0, 1.0);
+  float fade = up * sqrt(up) * smoothstep(0.0, 0.06, vC.y);
+  // slow rising shimmer, a little uneven across so it reads as a glow, not a flat card
+  float shimmer = 0.72 + 0.28 * sin(vC.y * 13.0 - uTime * 3.2 + vC.x * 1.7);
   float pulse = 0.85 + 0.15 * sin(uTime * 5.0);
-  // fade out when the camera is right next to it (no wall of light in the face)
-  float near = smoothstep(0.6, 2.2, vDist);
-  float a = (across * 0.55 + core * 0.45) * fade * shimmer * pulse * near * mix(0.32, 0.7, uNight);
-  vec3 col = vTint * mix(1.1, 2.6, uNight);
+  // fade out as the camera gets close: up close the pennants mark the gate, the beacon is for finding it from afar
+  float near = smoothstep(1.8, 4.5, vDist) * (1.0 + 0.5 * smoothstep(6.0, 14.0, vDist));
+  // additive: what reaches the screen is col * a. Day: a faint tinted shimmer. Night: about the day value divided by
+  // the night exposure rise (~3.3x), so the column glows softly instead of blooming like a lamp
+  float a = (across * 0.5 + core * 0.5) * fade * shimmer * pulse * near * 0.3;
+  vec3 col = vTint * mix(1.0, 0.45, uNight);
   gl_FragColor = vec4(col, a);
   #include <tonemapping_fragment>
   #include <colorspace_fragment>
