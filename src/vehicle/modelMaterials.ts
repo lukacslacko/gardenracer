@@ -165,6 +165,9 @@ export interface CarMaterials {
   ledLevels: { value: THREE.Vector4 };
   /** more LED channels: x dash backlight */
   ledLevels2: { value: THREE.Vector4 };
+  /** per-wheel tread blur 0..1 (knobs melt into the carcass at speed) + the 4 spinner bone indices */
+  tyreBlur: { value: THREE.Vector4 };
+  spinBones: { value: THREE.Vector4 };
 }
 
 export function makeCarMaterials(
@@ -176,6 +179,33 @@ export function makeCarMaterials(
 
   const tyre = new THREE.MeshStandardMaterial({ color: 0x1b1b1c, roughness: 0.86, metalness: 0, map: tex.sidewall });
   inject(tyre, dirt, { mode: 'tyre', key: 'tyre' });
+  const tyreBlur = { value: new THREE.Vector4() };
+  const spinBones = { value: new THREE.Vector4(-1, -1, -1, -1) };
+  {
+    const base = tyre.onBeforeCompile;
+    tyre.onBeforeCompile = (shader, renderer) => {
+      base.call(tyre, shader, renderer);
+      shader.uniforms.uTyreBlur = tyreBlur;
+      shader.uniforms.uSpinBones = spinBones;
+      shader.vertexShader = shader.vertexShader
+        .replace('#include <common>', '#include <common>\nuniform vec4 uTyreBlur;\nuniform vec4 uSpinBones;')
+        .replace(
+          '#include <begin_vertex>',
+          `#include <begin_vertex>
+  #ifdef USE_SKINNING
+  {
+    // motion "blur": at high wheel speed the knobs sink into the carcass so the tread reads as a smooth band
+    float tb = dot( vec4( equal( vec4( skinIndex.x ), uSpinBones ) ), uTyreBlur );
+    float rr = length( transformed.yz );
+    if ( tb > 0.0 && rr > 0.0664 ) {
+      float nr = mix( rr, 0.0664 + ( rr - 0.0664 ) * 0.18, tb );
+      transformed.yz *= nr / rr;
+    }
+  }
+  #endif`,
+        );
+    };
+  }
 
   const spring = new THREE.MeshStandardMaterial({ color: 0xff6a1a, roughness: 0.28, metalness: 0.35 });
   inject(spring, dirt, { mode: 'chassis', key: 'spring' });
@@ -233,7 +263,7 @@ export function makeCarMaterials(
   };
   led.customProgramCacheKey = () => 'car-led';
 
-  return { uber, tyre, spring, shell, glass, led, ledLevels, ledLevels2 };
+  return { uber, tyre, spring, shell, glass, led, ledLevels, ledLevels2, tyreBlur, spinBones };
 }
 
 /** Translucent bluish holographic replay ghost: fresnel rim, scanlines, additive, no depth write. */

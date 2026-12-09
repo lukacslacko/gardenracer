@@ -158,6 +158,8 @@ export class CarModel {
       const tex = getTextures(opts.quality);
       this.dirtU = makeDirtUniforms(tex.noise);
       this.mats = makeCarMaterials(this.dirtU, tex);
+      const sb = this.mats.spinBones.value;
+      sb.set(this.rig.corners[0].bSpin, this.rig.corners[1].bSpin, this.rig.corners[2].bSpin, this.rig.corners[3].bSpin);
       add(shared.uber, this.mats.uber, true, true, 'car-parts');
       add(shared.tyre, this.mats.tyre, true, true, 'car-tyres');
       add(this.springs.geometry, this.mats.spring, true, true, 'car-springs');
@@ -279,6 +281,9 @@ export class CarModel {
     lv.z = this.reverseLevel * 9;
     lv.w = 1.2 + 0.8 * Math.max(0, Math.sin(this.time * 3.2));
     this.mats!.ledLevels2.value.x = 0.25 + head * 0.9;
+    const tb = this.mats!.tyreBlur.value;
+    const w = state.wheels;
+    tb.set(tyreBlur(w[0].omega), tyreBlur(w[1].omega), tyreBlur(w[2].omega), tyreBlur(w[3].omega));
 
     // --- dirt build-up from what the tyres are doing
     if (dt > 0) this.accumulateDirt(dt, state);
@@ -372,6 +377,14 @@ export class CarModel {
     this.dirtU.uDirt.value.set(d.chassis, d.body, d.tyre, Math.max(d.wet, d.mud * 0.8));
     this.dirtU.uMud.value.set(d.mud, 0);
   }
+}
+
+/** tread blur amount for a wheel angular velocity (rad/s): none below ~2.5 m/s, most above ~9 m/s */
+function tyreBlur(omega: number): number {
+  const a = Math.abs(omega);
+  if (!(a > 35)) return 0;
+  const t = Math.min(1, (a - 35) / 95);
+  return 0.85 * t * t * (3 - 2 * t);
 }
 
 const _qi = new THREE.Quaternion();
