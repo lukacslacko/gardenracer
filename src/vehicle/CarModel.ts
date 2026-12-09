@@ -121,6 +121,16 @@ export class CarModel {
   private fan = 0;
   private spur = 0;
   private simAcc = 0;
+  /** wall-clock of the last light update (light fades keep running while the game is paused: dt = 0) */
+  private lightClock = -1;
+  /** wall-clock of the last update() call (ghost: self-animate only while nobody drives it) */
+  private updateClock = -1e9;
+  // ghost self-animation (wheels roll / steer from the replayed root motion when update() is never called)
+  private ghostClock = -1;
+  private readonly ghostPos = new THREE.Vector3();
+  private readonly ghostFwd = new THREE.Vector3();
+  private ghostSpin = 0;
+  private ghostSteer = 0;
 
   constructor(private readonly spec: VehicleSpec, opts: CarModelOptions = {}) {
     this.ghost = !!opts.ghost;
@@ -169,9 +179,12 @@ export class CarModel {
       add(this.springs.geometry, gp, false, false, 'ghost-springs', 2);
       const sh = add(shared.shell, gm, false, false, 'ghost-shell', 2);
       sh.onBeforeRender = (renderer) => {
-        time.value = performance.now() / 1000;
+        const now = performance.now();
+        time.value = now / 1000;
         // additive light: keep the hologram equally readable under the bright-day and the night exposure
         gain.value = Math.pow(Math.max(renderer.toneMappingExposure, 0.25), -0.75);
+        // Game only places the ghost's root: roll and steer its wheels from that motion (shows up next frame)
+        if (now - this.updateClock > 250) this.animateGhost(now);
       };
     } else {
       const tex = getTextures(opts.quality);
@@ -266,6 +279,8 @@ export class CarModel {
     this.root.position.copy(state.position);
     this.root.quaternion.copy(state.quaternion);
     this.time += dt;
+    const now = performance.now();
+    this.updateClock = now;
     const rig = this.rig;
     const sus = this.spec.suspension;
 
@@ -275,9 +290,10 @@ export class CarModel {
       const ws = state.wheels[i];
       const c = rig.corners[i];
       const comp = ws.compression >= 0 ? Math.min(ws.compression, sus.travel) : 0; // NaN-safe
-      rig.poseCorner(c, comp, Number.isFinite(ws.steer) ? ws.steer : 0, Number.isFinite(ws.spin) ? ws.spin % 6283.185307179586 : 0);
+      const steer = Number.isFinite(ws.steer) ? ws.steer : 0;
+      rig.poseCorner(c, comp, steer, Number.isFinite(ws.spin) ? ws.spin % 6283.185307179586 : 0);
       if (c.front) {
-        steerSum += ws.steer;
+        steerSum += steer;
         steerN++;
       }
     }
@@ -297,13 +313,17 @@ export class CarModel {
 
     if (this.ghost) return;
 
-    // --- lights
-    const k = damp(this.headlightsOn ? 7 : 10, dt);
+    // --- lights (faded on the wall clock as well: Game passes dt = 0 while paused, and the headlight toggle or a
+    // day/night switch must still show)
+    const wall = this.lightClock < 0 ? 0 : Math.min(Math.max((now - this.lightClock) / 1000, 0), 0.1);
+    this.lightClock = now;
+    const ldt = Math.max(dt, wall);
+    const k = damp(this.headlightsOn ? 7 : 10, ldt);
     this.headLevel += ((this.headlightsOn ? 1 : 0) - this.headLevel) * k;
-    this.brakeLevel += ((state.braking ? 1 : 0) - this.brakeLevel) * damp(state.braking ? 30 : 9, dt);
-    this.reverseLevel += ((state.reversing ? 1 : 0) - this.reverseLevel) * damp(18, dt);
+    this.brakeLevel += ((state.braking ? 1 : 0) - this.brakeLevel) * damp(state.braking ? 30 : 9, ldt);
+    this.reverseLevel += ((state.reversing ? 1 : 0) - this.reverseLevel) * damp(18, ldt);
     const tailOn = this.headlightsOn || night > 0.35 ? 1 : 0;
-    this.tailLevel += (tailOn - this.tailLevel) * damp(6, dt);
+    this.tailLevel += (tailOn - this.tailLevel) * damp(6, ldt);
     const head = this.headLevel * this.headLevel * (3 - 2 * this.headLevel);
     const hs = this.headSpots;
     if (hs.length === 2) {
@@ -380,6 +400,55 @@ export class CarModel {
     this.heave = clamp(this.heave, -0.007, 0.005);
     this.antX = clamp(this.antX, -1.0, 1.0);
     this.antZ = clamp(this.antZ, -1.0, 1.0);
+    // a single non-finite state sample (physics blow-up, bad teleport) must not latch the body/antenna at NaN
+    if (!Number.isFinite(this.roll + this.rollV + this.pitch + this.pitchV + this.heave + this.heaveV + this.antX + this.antXV + this.antZ + this.antZV)) {
+      this.resetMotion();
+    }
+  }
+
+  private resetMotion(): void {
+    this.roll = this.rollV = this.pitch = this.pitchV = this.heave = this.heaveV = 0;
+    this.antX = this.antXV = this.antZ = this.antZV = 0;
+    this.simAcc = 0;
+    this.hasPrev = false;
+  }
+
+  /**
+   * Ghost replay: Game only sets the ghost root's pose, so derive wheel roll and steering from that motion (forward
+   * speed -> spin, yaw rate / speed -> steer angle) and pose the rig at static ride height. Runs from the ghost's
+   * onBeforeRender, i.e. only while the ghost is actually drawn; the bones pick it up on the next frame.
+   */
+  private animateGhost(now: number): void {
+    const root = this.root;
+    _fw.set(0, 0, -1).applyQuaternion(root.quaternion);
+    const dt = this.ghostClock < 0 ? 0 : (now - this.ghostClock) / 1000;
+    if (this.ghostClock >= 0 && dt < 0.004) return; // several render passes in one frame
+    this.ghostClock = now;
+    const moved = this.ghostPos.distanceToSquared(root.position);
+    if (!(dt > 0) || dt > 0.25 || !(moved < 1)) {
+      // first frame, a long pause or a jump (new lap / reset): just remember where we are
+      this.ghostPos.copy(root.position);
+      this.ghostFwd.copy(_fw);
+      return;
+    }
+    // forward speed along the chassis heading, yaw rate from the heading change
+    _a.subVectors(root.position, this.ghostPos);
+    const v = (_a.x * _fw.x + _a.y * _fw.y + _a.z * _fw.z) / dt;
+    // heading change about +y (+ = turning left): forward = (-sin yaw, 0, -cos yaw)
+    const cross = this.ghostFwd.z * _fw.x - this.ghostFwd.x * _fw.z;
+    const dotF = this.ghostFwd.x * _fw.x + this.ghostFwd.z * _fw.z;
+    const yawRate = Math.atan2(cross, dotF) / dt;
+    this.ghostPos.copy(root.position);
+    this.ghostFwd.copy(_fw);
+    if (!Number.isFinite(v) || !Number.isFinite(yawRate)) return;
+    const spec = this.spec;
+    this.ghostSpin = (this.ghostSpin + (v / spec.wheelRadius) * dt) % 6283.185307179586;
+    // kinematic bicycle model, right-positive steer: tan(steer) = -yawRate * L / v (only meaningful while rolling)
+    const target = Math.abs(v) > 0.3 ? clamp(Math.atan((-yawRate * spec.wheelbase) / v), -spec.steering.maxAngle, spec.steering.maxAngle) : this.ghostSteer;
+    this.ghostSteer += (target - this.ghostSteer) * damp(12, dt);
+    const rig = this.rig;
+    for (const c of rig.corners) rig.poseCorner(c, rig.staticCompression, c.front ? this.ghostSteer : 0, this.ghostSpin);
+    rig.poseRack(this.ghostSteer);
   }
 
   private accumulateDirt(dt: number, s: VehicleState): void {
@@ -435,3 +504,4 @@ function tyreBlur(omega: number): number {
 const _qi = new THREE.Quaternion();
 const _a = new THREE.Vector3();
 const _w = new THREE.Vector3();
+const _fw = new THREE.Vector3();
