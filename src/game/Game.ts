@@ -108,6 +108,7 @@ export class Game {
     this.terrain = new TerrainRenderer(scene, this.ground, this.groundTex, q);
     this.grass = new Grass(scene, this.ground, this.groundTex, q);
     this.garden = new Garden(scene, this.ground, q, renderer);
+    this.garden.setGroundUniforms(this.groundTex.uniforms);
 
     this.physics = new VehiclePhysics(this.ground, DEFAULT_SPEC);
     this.car = new CarModel(DEFAULT_SPEC);

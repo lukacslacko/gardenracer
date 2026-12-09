@@ -1,0 +1,400 @@
+// Puddle water: a flat surface at puddle.level that only exists where the live ground is below the water level
+// (dig a rut out of the puddle and the water follows), with a soft muddy shoreline, depth-based turbidity,
+// procedural wind wavelets, ring ripples from the car's wheels and drips from the oak, and a cropped planar
+// reflection (rendered only for the puddle's screen rectangle) when quality.reflections is on.
+// Owner: garden agent.
+import * as THREE from 'three';
+import { GRID, WORLD, type QualitySettings } from '../core/config';
+import { clamp, rng } from '../core/math';
+import type { VehicleState } from '../core/types';
+import type { GroundSim } from '../ground/GroundSim';
+import { GROUND_GLSL, type GroundUniforms } from '../ground/GroundTextures';
+import type { Puddle } from './layout';
+
+const NRIP = 32;
+
+const WATER_PARS = /* glsl */ `
+${GROUND_GLSL}
+uniform float uLevel;
+uniform float uWTime;
+uniform vec4 uRip[${NRIP}];
+uniform vec4 uWWind;
+uniform float uMud;
+uniform sampler2D uReflTex;
+uniform float uReflMix;
+uniform vec3 uSkyRad;
+uniform vec4 uEll;
+varying vec3 vWPos;
+varying vec4 vReflUv;
+
+float wavelets(vec2 p, float t) {
+  float h = 0.0;
+  h += sin(dot(p, vec2(0.83, 0.55)) * 31.0 + t * 2.9) * 0.6;
+  h += sin(dot(p, vec2(-0.45, 0.89)) * 43.0 + t * 3.7) * 0.4;
+  h += sin(dot(p, vec2(0.98, -0.2)) * 57.0 - t * 4.3) * 0.3;
+  h += sin(dot(p, vec2(-0.7, -0.71)) * 73.0 + t * 5.1) * 0.2;
+  // gust patches
+  float g = 0.5 + 0.5 * sin(p.x * 2.3 + t * 0.9) * sin(p.y * 1.9 - t * 0.7);
+  return h * 0.00022 * uWWind.z * (0.3 + g);
+}
+
+float ripH(vec2 p) {
+  float h = 0.0;
+  for (int i = 0; i < ${NRIP}; i++) {
+    vec4 r = uRip[i];
+    float age = uWTime - r.z;
+    if (r.w <= 0.0 || age < 0.0 || age > 2.4) continue;
+    float d = distance(p, r.xy);
+    float x = d - age * 0.34;
+    float env = exp(-x * x * 260.0) * exp(-age * 1.6) * r.w / (1.0 + d * 9.0);
+    h += sin(x * 95.0) * env;
+  }
+  return h * 0.0016;
+}
+
+float waterH(vec2 p) { return wavelets(p, uWTime) + ripH(p); }
+`;
+
+export class PuddleWater {
+  readonly mesh: THREE.Mesh;
+  private readonly mat: THREE.MeshPhysicalMaterial;
+  private readonly u: Record<string, THREE.IUniform>;
+  private readonly rt: THREE.WebGLRenderTarget | null;
+  private readonly reflCam = new THREE.PerspectiveCamera();
+  private readonly texMatrix = new THREE.Matrix4();
+  private readonly rip: THREE.Vector4[] = [];
+  private ripNext = 0;
+  private readonly wheelT = [0, 0, 0, 0];
+  private dripT = 2;
+  private mud = 0;
+  private readonly r = rng(31337);
+  private readonly sphere: THREE.Sphere;
+  // fallback ground height texture (when the shared GroundTextures uniforms are not provided)
+  private local: { tex: THREE.DataTexture; data: Float32Array; i0: number; j0: number; w: number; h: number; version: number; t: number } | null = null;
+  private shared = false;
+  private skyFound = false;
+
+  // scratch
+  private readonly frustum = new THREE.Frustum();
+  private readonly pm = new THREE.Matrix4();
+  private readonly v = new THREE.Vector3();
+  private readonly v2 = new THREE.Vector3();
+  private readonly plane = new THREE.Plane();
+  private readonly clip = new THREE.Vector4();
+  private readonly q = new THREE.Vector4();
+  private readonly crop = new THREE.Matrix4();
+  private readonly corners: THREE.Vector3[] = [];
+
+  constructor(
+    private readonly p: Puddle,
+    private readonly ground: GroundSim,
+    private readonly renderer: THREE.WebGLRenderer,
+    private readonly scene: THREE.Scene,
+    quality: QualitySettings,
+  ) {
+    const R = Math.max(p.rx, p.rz) + 1.0;
+    this.sphere = new THREE.Sphere(new THREE.Vector3(p.x, p.level, p.z), R);
+    for (let i = 0; i < NRIP; i++) this.rip.push(new THREE.Vector4(0, 0, -100, 0));
+    for (let i = 0; i < 12; i++) {
+      const a = (i / 12) * Math.PI * 2;
+      this.corners.push(new THREE.Vector3(p.x + Math.cos(a) * R, p.level, p.z + Math.sin(a) * R));
+    }
+    if (quality.reflections) {
+      const hi = quality.level === 'high' || quality.level === 'ultra';
+      this.rt = new THREE.WebGLRenderTarget(hi ? 640 : 384, hi ? 320 : 192, { type: THREE.HalfFloatType, samples: 0 });
+      this.rt.texture.generateMipmaps = false;
+      this.rt.texture.minFilter = THREE.LinearFilter;
+    } else this.rt = null;
+
+    // fallback local height texture around the puddle (replaced by setGroundUniforms)
+    this.makeLocal();
+    const L = this.local!;
+    const dummy = new THREE.DataTexture(new Uint8Array([255, 0, 0, 255]), 1, 1);
+    dummy.needsUpdate = true;
+    this.u = {
+      uHeightTex: { value: L.tex },
+      uSurfaceTex: { value: dummy },
+      uSurfaceTex2: { value: dummy },
+      uGroundMin: { value: new THREE.Vector2(WORLD.minX + L.i0 * GRID.cell, WORLD.minZ + L.j0 * GRID.cell) },
+      uGroundSize: { value: new THREE.Vector2(L.w * GRID.cell, L.h * GRID.cell) },
+      uGroundTexel: { value: new THREE.Vector2(1 / L.w, 1 / L.h) },
+      uLevel: { value: p.level },
+      uWTime: { value: 0 },
+      uRip: { value: this.rip },
+      uWWind: { value: new THREE.Vector4(1, 0, 0.6, 0) },
+      uMud: { value: 0 },
+      uReflTex: { value: this.rt ? this.rt.texture : dummy },
+      uReflMix: { value: 0 },
+      uSkyRad: { value: new THREE.Color(0.5, 0.6, 0.75) },
+      uTexMatrix: { value: this.texMatrix },
+      uEll: { value: new THREE.Vector4(p.x, p.z, Math.cos(p.rot), Math.sin(p.rot)) },
+    };
+
+    const geo = new THREE.CircleGeometry(R, 64);
+    geo.rotateX(-Math.PI / 2);
+    geo.translate(p.x, p.level, p.z);
+    const mat = new THREE.MeshPhysicalMaterial({
+      color: new THREE.Color(0.075, 0.058, 0.04), roughness: 0.05, metalness: 0, ior: 1.33, transparent: true,
+      depthWrite: false, blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,
+      blendSrcAlpha: THREE.OneFactor, blendDstAlpha: THREE.OneMinusSrcAlphaFactor,
+    });
+    mat.onBeforeCompile = (shader) => {
+      Object.assign(shader.uniforms, this.u);
+      shader.vertexShader = shader.vertexShader
+        .replace('#include <common>', '#include <common>\nuniform mat4 uTexMatrix;\nvarying vec3 vWPos;\nvarying vec4 vReflUv;')
+        .replace('#include <project_vertex>', '#include <project_vertex>\nvWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;\nvReflUv = uTexMatrix * vec4(vWPos, 1.0);');
+      shader.fragmentShader = shader.fragmentShader
+        .replace('#include <common>', `#include <common>\n${WATER_PARS}`)
+        .replace('#include <clipping_planes_fragment>', `#include <clipping_planes_fragment>
+          float wGround = groundHeight(vWPos.xz);
+          // keep the water to the puddle basin (+ ruts dug out of it), not every low spot of the dirt patch
+          vec2 wRel = vWPos.xz - uEll.xy;
+          vec2 wLoc = vec2(dot(wRel, vec2(uEll.z, uEll.w)), dot(wRel, vec2(-uEll.w, uEll.z)));
+          float wE2 = length(wLoc / vec2(${this.p.rx.toFixed(3)}, ${this.p.rz.toFixed(3)}));
+          float wDepth = uLevel - wGround - smoothstep(1.0, 1.35, wE2) * 0.05;
+          if (wDepth <= 0.0) discard;
+          float wE = 0.006;
+          float wh0 = waterH(vWPos.xz);
+          vec3 wN = normalize(vec3(-(waterH(vWPos.xz + vec2(wE, 0.0)) - wh0) / wE, 1.0, -(waterH(vWPos.xz + vec2(0.0, wE)) - wh0) / wE));
+          // shallow edges: the surface hugs the mud, so calm it down
+          wN = normalize(mix(vec3(0.0, 1.0, 0.0), wN, smoothstep(0.0, 0.012, wDepth)));
+          float wTurb = 30.0 + uMud * 90.0;
+          float wA = 1.0 - exp(-wDepth * wTurb);
+          wA = clamp(wA * smoothstep(0.0, 0.004, wDepth), 0.0, 0.97);`)
+        .replace('#include <color_fragment>', `#include <color_fragment>
+          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.16, 0.12, 0.075), uMud * 0.6);`)
+        .replace('#include <normal_fragment_maps>', `normal = normalize(mat3(viewMatrix) * wN);`)
+        .replace('#include <lights_fragment_maps>', `#include <lights_fragment_maps>
+          #if defined( RE_IndirectSpecular )
+          {
+            #ifndef USE_ENVMAP
+              radiance = uSkyRad;
+            #endif
+            vec2 ruv = vReflUv.xy / vReflUv.w + wN.xz * 0.35;
+            vec3 refl = texture2D(uReflTex, ruv).rgb;
+            radiance = mix(radiance, refl, uReflMix);
+          }
+          #endif`)
+        .replace('#include <opaque_fragment>', `gl_FragColor = vec4(totalDiffuse * wA + totalSpecular * smoothstep(0.0, 0.002, wDepth) + totalEmissiveRadiance, wA);`);
+    };
+    mat.customProgramCacheKey = () => 'garden-puddle';
+    this.mat = mat;
+    this.mesh = new THREE.Mesh(geo, mat);
+    this.mesh.name = 'puddle';
+    this.mesh.renderOrder = 1;
+    this.mesh.receiveShadow = true;
+  }
+
+  /** Use the shared live ground textures instead of the local fallback copy. */
+  setGroundUniforms(g: GroundUniforms): void {
+    // copy values (uniform objects may already be bound to a compiled program)
+    this.u.uHeightTex.value = g.uHeightTex.value;
+    this.u.uSurfaceTex.value = g.uSurfaceTex.value;
+    this.u.uSurfaceTex2.value = g.uSurfaceTex2.value;
+    (this.u.uGroundMin.value as THREE.Vector2).copy(g.uGroundMin.value);
+    (this.u.uGroundSize.value as THREE.Vector2).copy(g.uGroundSize.value);
+    (this.u.uGroundTexel.value as THREE.Vector2).copy(g.uGroundTexel.value);
+    this.shared = true;
+    if (this.local) {
+      this.local.tex.dispose();
+      this.local = null;
+    }
+  }
+
+  private makeLocal(): void {
+    const R = this.sphere.radius + 0.1;
+    const i0 = Math.max(0, Math.floor((this.p.x - R - WORLD.minX) / GRID.cell));
+    const j0 = Math.max(0, Math.floor((this.p.z - R - WORLD.minZ) / GRID.cell));
+    const i1 = Math.min(GRID.nx, Math.ceil((this.p.x + R - WORLD.minX) / GRID.cell));
+    const j1 = Math.min(GRID.nz, Math.ceil((this.p.z + R - WORLD.minZ) / GRID.cell));
+    const w = i1 - i0, h = j1 - j0;
+    const data = new Float32Array(w * h);
+    const tex = new THREE.DataTexture(data, w, h, THREE.RedFormat, THREE.FloatType);
+    tex.internalFormat = 'R32F';
+    tex.magFilter = tex.minFilter = THREE.LinearFilter;
+    tex.generateMipmaps = false;
+    tex.colorSpace = THREE.NoColorSpace;
+    this.local = { tex, data, i0, j0, w, h, version: -1, t: 1 };
+    this.refreshLocal();
+  }
+
+  private refreshLocal(): void {
+    const L = this.local!;
+    const src = this.ground.height;
+    for (let j = 0; j < L.h; j++) {
+      const so = (L.j0 + j) * GRID.nx + L.i0;
+      L.data.set(src.subarray(so, so + L.w), j * L.w);
+    }
+    L.tex.needsUpdate = true;
+    L.version = this.ground.version;
+  }
+
+  private spawn(x: number, z: number, amp: number, t: number): void {
+    const r = this.rip[this.ripNext];
+    this.ripNext = (this.ripNext + 1) % NRIP;
+    r.set(x, z, t, amp);
+  }
+
+  update(dt: number, time: number, camera: THREE.Camera, car: VehicleState, wind: THREE.Vector4): void {
+    const u = this.u;
+    u.uWTime.value = time;
+    (u.uWWind.value as THREE.Vector4).copy(wind);
+    if (!this.skyFound) this.findSky();
+    // fallback height copy
+    if (!this.shared && this.local) {
+      this.local.t += dt;
+      if (this.local.version !== this.ground.version && this.local.t > 0.08) {
+        this.local.t = 0;
+        this.refreshLocal();
+      }
+    }
+    // wheel ripples + mud
+    const sp = Math.hypot(car.velocity.x, car.velocity.z);
+    let inWater = 0;
+    for (let i = 0; i < 4; i++) {
+      const w = car.wheels[i];
+      if (!w) continue;
+      const c = w.contact ? w.contactPoint : w.center;
+      const dx = c.x - this.p.x, dz = c.z - this.p.z;
+      if (dx * dx + dz * dz > this.sphere.radius * this.sphere.radius) continue;
+      const depth = this.p.level - this.ground.heightAt(c.x, c.z);
+      if (depth <= 0.001) continue;
+      inWater++;
+      this.wheelT[i] -= dt;
+      const ws = Math.max(sp, Math.abs(w.omega) * 0.05);
+      if (this.wheelT[i] <= 0 && ws > 0.05) {
+        this.spawn(c.x, c.z, clamp(0.35 + ws * 0.25, 0, 1.6), time);
+        this.wheelT[i] = clamp(0.32 / (ws + 0.5), 0.07, 0.3);
+      }
+    }
+    if (inWater > 0) this.mud = Math.min(1, this.mud + dt * sp * 0.08 * inWater);
+    this.mud = Math.max(0, this.mud - dt * 0.03);
+    u.uMud.value = this.mud;
+    // occasional drips from the oak canopy
+    this.dripT -= dt;
+    if (this.dripT <= 0) {
+      this.dripT = 1.5 + this.r() * 4;
+      const a = this.r() * Math.PI * 2, rr = Math.sqrt(this.r()) * 0.8;
+      this.spawn(this.p.x + Math.cos(a) * rr * this.p.rx, this.p.z + Math.sin(a) * rr * this.p.rz, 0.25 + this.r() * 0.25, time);
+    }
+    this.renderReflection(camera);
+  }
+
+  private findSky(): void {
+    this.skyFound = true;
+    let hemi: THREE.HemisphereLight | null = null;
+    this.scene.traverse((o) => {
+      if ((o as THREE.HemisphereLight).isHemisphereLight) hemi = o as THREE.HemisphereLight;
+    });
+    if (hemi) {
+      const h = hemi as THREE.HemisphereLight;
+      (this.u.uSkyRad.value as THREE.Color).copy(h.color).multiplyScalar(h.intensity * 0.6);
+      this.skyHemi = h;
+    }
+  }
+
+  private skyHemi: THREE.HemisphereLight | null = null;
+  private shadowsOk = false;
+
+  /**
+   * Shadow maps are created by the first main render. Rendering the reflection before that would bind empty
+   * shadow samplers (GL sampler-type mismatch warnings), so wait until every shadow-casting light has its map.
+   */
+  private shadowsReady(): boolean {
+    if (this.shadowsOk) return true;
+    if (!this.renderer.shadowMap.enabled) return (this.shadowsOk = true);
+    let ok = true;
+    this.scene.traverseVisible((o) => {
+      const l = o as THREE.Light & { shadow?: THREE.LightShadow };
+      if (l.isLight && l.castShadow && l.shadow && !l.shadow.map) ok = false;
+    });
+    this.shadowsOk = ok;
+    return ok;
+  }
+
+  private renderReflection(camera: THREE.Camera): void {
+    if (this.skyHemi) (this.u.uSkyRad.value as THREE.Color).copy(this.skyHemi.color).multiplyScalar(this.skyHemi.intensity * 0.6);
+    const rt = this.rt;
+    this.u.uReflMix.value = 0;
+    if (!rt || !this.shadowsReady()) return;
+    const cam = camera as THREE.PerspectiveCamera;
+    if (!cam.isPerspectiveCamera) return;
+    cam.updateMatrixWorld();
+    this.pm.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
+    this.frustum.setFromProjectionMatrix(this.pm);
+    if (!this.frustum.intersectsSphere(this.sphere)) return;
+    const cp = this.v.setFromMatrixPosition(cam.matrixWorld);
+    const level = this.p.level;
+    if (cp.y <= level + 0.003) return;
+    if (cp.distanceTo(this.sphere.center) > 45) return;
+
+    // mirrored camera
+    const rc = this.reflCam;
+    rc.position.set(cp.x, 2 * level - cp.y, cp.z);
+    const fwd = this.v2.set(0, 0, -1).applyQuaternion(cam.quaternion);
+    fwd.y = -fwd.y;
+    const up = new THREE.Vector3(0, 1, 0).applyQuaternion(cam.quaternion);
+    up.y = -up.y;
+    rc.up.copy(up);
+    rc.lookAt(rc.position.x + fwd.x, rc.position.y + fwd.y, rc.position.z + fwd.z);
+    rc.near = cam.near;
+    rc.far = cam.far;
+    rc.updateMatrixWorld();
+    rc.projectionMatrix.copy(cam.projectionMatrix);
+    rc.projectionMatrix.elements[8] *= -1;
+    rc.projectionMatrix.elements[12] *= -1;
+
+    // crop the projection to the puddle's rectangle in the reflection view
+    this.pm.multiplyMatrices(rc.projectionMatrix, rc.matrixWorldInverse);
+    let x0 = 1, x1 = -1, y0 = 1, y1 = -1;
+    let behind = false;
+    for (const c of this.corners) {
+      const q = this.q.set(c.x, c.y, c.z, 1).applyMatrix4(this.pm);
+      if (q.w <= 0.05) { behind = true; break; }
+      const nx = q.x / q.w, ny = q.y / q.w;
+      x0 = Math.min(x0, nx); x1 = Math.max(x1, nx); y0 = Math.min(y0, ny); y1 = Math.max(y1, ny);
+    }
+    if (behind) { x0 = -1; x1 = 1; y0 = -1; y1 = 1; }
+    const mx = 0.04;
+    x0 = Math.max(-1, x0 - mx); x1 = Math.min(1, x1 + mx); y0 = Math.max(-1, y0 - mx); y1 = Math.min(1, y1 + mx);
+    if (x1 - x0 < 0.01 || y1 - y0 < 0.01) return;
+    const sx = 2 / (x1 - x0), sy = 2 / (y1 - y0);
+    this.crop.set(sx, 0, 0, -(x1 + x0) / (x1 - x0), 0, sy, 0, -(y1 + y0) / (y1 - y0), 0, 0, 1, 0, 0, 0, 0, 1);
+    rc.projectionMatrix.premultiply(this.crop);
+    rc.projectionMatrixInverse.copy(rc.projectionMatrix).invert();
+
+    // texture matrix (world -> reflection uv)
+    this.texMatrix.set(0.5, 0, 0, 0.5, 0, 0.5, 0, 0.5, 0, 0, 0.5, 0.5, 0, 0, 0, 1);
+    this.texMatrix.multiply(rc.projectionMatrix).multiply(rc.matrixWorldInverse);
+
+    // oblique near plane = water plane (Lengyel)
+    this.plane.setFromNormalAndCoplanarPoint(new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, level, 0));
+    this.plane.applyMatrix4(rc.matrixWorldInverse);
+    const clip = this.clip.set(this.plane.normal.x, this.plane.normal.y, this.plane.normal.z, this.plane.constant);
+    const e = rc.projectionMatrix.elements;
+    const q = this.q.set((Math.sign(clip.x) + e[8]) / e[0], (Math.sign(clip.y) + e[9]) / e[5], -1, (1 + e[10]) / e[14]);
+    clip.multiplyScalar(2 / clip.dot(q));
+    e[2] = clip.x;
+    e[6] = clip.y;
+    e[10] = clip.z + 1;
+    e[14] = clip.w;
+    rc.projectionMatrixInverse.copy(rc.projectionMatrix).invert();
+
+    const r = this.renderer;
+    const prevTarget = r.getRenderTarget();
+    const prevShadow = r.shadowMap.autoUpdate;
+    const prevXr = r.xr.enabled;
+    r.xr.enabled = false;
+    r.shadowMap.autoUpdate = false;
+    this.mesh.visible = false;
+    r.setRenderTarget(rt);
+    r.state.buffers.depth.setMask(true);
+    r.clear();
+    r.render(this.scene, rc);
+    r.setRenderTarget(prevTarget);
+    this.mesh.visible = true;
+    r.shadowMap.autoUpdate = prevShadow;
+    r.xr.enabled = prevXr;
+    this.u.uReflMix.value = 1;
+  }
+}
