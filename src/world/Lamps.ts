@@ -14,6 +14,16 @@ const BULB_Y = 1.45;
 /** height of the light shaft below the bulb */
 const CONE_H = 1.38;
 const WARM = srgb(0xffb46b);
+/**
+ * The car only throws a visible shadow inside a lamp's pool of light (~3.5 m radius at the ground, and the spot
+ * falls off to a few % beyond ~2.3 m): refresh a lamp's shadow map every frame only while the car is this close.
+ */
+const SHADOW_RANGE = 4.2;
+/**
+ * Shadow frustum = this fraction of the light cone (115° instead of 135°). Outside it the light is < 3 % of the pool
+ * centre, so nothing visible is lost, and the map's texels are ~1.5x denser across the pool (crisper shadows).
+ */
+const SHADOW_FOCUS = 0.85;
 
 interface LampState {
   o: Obstacle;
@@ -177,6 +187,7 @@ export class Lamps {
         light.shadow.mapSize.set(quality.spotShadowMapSize, quality.spotShadowMapSize);
         light.shadow.camera.near = 0.08;
         light.shadow.camera.far = 9;
+        light.shadow.focus = SHADOW_FOCUS;
         light.shadow.bias = -0.0004;
         light.shadow.normalBias = 0.02;
         light.shadow.autoUpdate = false;
@@ -325,13 +336,14 @@ export class Lamps {
       if (light.castShadow) {
         l.shadowAge += dt;
         const dx = carX - l.o.x, dz = carZ - l.o.z;
-        const inRange = dx * dx + dz * dz < 7 * 7;
+        const inRange = dx * dx + dz * dz < SHADOW_RANGE * SHADOW_RANGE;
         const moved = Math.abs(carX - l.lastCarX) + Math.abs(carZ - l.lastCarZ) > 0.01;
         let need = false;
         if (night > 0.1 && b > 0.02) {
           if (l.stale || (inRange && (moved || wob))) need = true;
           if (!inRange && l.carIn) need = true;
-          if (l.shadowAge > 5) need = true; // slow refresh for swaying foliage etc.
+          // slow refresh for swaying foliage while the car is parked nearby (never for lamps the car is far from)
+          if (inRange && l.shadowAge > 5) need = true;
         }
         if (need && updates < 3) {
           light.shadow.needsUpdate = true;

@@ -13,6 +13,8 @@ import { FENCE, FLOWER_BED, OBSTACLES, VEG_PATCH } from './layout';
 import { LEAF, type LeafAtlas } from './leafAtlas';
 
 type V3 = THREE.Vector3;
+/** radius of a fallen apple (m) */
+const APPLE_R = 0.032;
 const V = (x: number, y: number, z: number) => new THREE.Vector3(x, y, z);
 
 // ---- small procedural plant parts (all in plant-local space, base at origin) --------------------------------
@@ -248,6 +250,10 @@ interface Inst {
   idx: number;
   flat: number;
   dirX: number; dirZ: number;
+  /** fallen fruit: squashed flat by a wheel instead of bent over; y is the ground height */
+  squash?: boolean;
+  /** random tumble of a fruit (x/z rotation) */
+  tx?: number; tz?: number;
 }
 
 export class Planting {
@@ -264,6 +270,8 @@ export class Planting {
   private readonly pv = new THREE.Vector3();
   private readonly ax = new THREE.Vector3();
   private readonly q2 = new THREE.Quaternion();
+  private readonly fruitInst: Inst[] = [];
+  private reseatT = 0;
   count = 0;
 
   constructor(mat: THREE.Material, depth: THREE.Material, private readonly ground: HeightSource, cards: GeoBuilder, fruit: GeoBuilder, atlas: LeafAtlas) {
@@ -318,7 +326,6 @@ export class Planting {
       mesh.castShadow = kind !== 'tulip' && kind !== 'lettuce';
       mesh.receiveShadow = true;
       mesh.customDepthMaterial = depth;
-      mesh.frustumCulled = false;
       const col = new THREE.Color();
       list.forEach(([x, z, rot, s], i) => {
         const y = ground.heightAt(x, z) - 0.01;
@@ -335,17 +342,29 @@ export class Planting {
       });
       mesh.instanceMatrix.needsUpdate = true;
       if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+      cullBounds(mesh);
       this.meshes.push(mesh);
       this.root.add(mesh);
       this.count += list.length;
     }
     this.weeds(cards, atlas, r);
-    this.fallenApples(fruit, r);
+    this.fallenApples(r);
+    void fruit;
     bus.on('groundReset', () => this.restore());
   }
 
   private setMatrix(it: Inst): void {
     const f = it.flat;
+    if (it.squash) {
+      // a wheel ran over it: squashed into the dirt
+      this.q.setFromEuler(this.e.set(it.tx ?? 0, it.rot, it.tz ?? 0));
+      const k = 1 - 0.72 * f;
+      this.sv.set(it.s * (1 + 0.45 * f), it.s * k, it.s * (1 + 0.45 * f));
+      this.pv.set(it.x, it.y + APPLE_R * it.s * k - 0.004 * f, it.z);
+      this.m.compose(this.pv, this.q, this.sv);
+      it.mesh.setMatrixAt(it.idx, this.m);
+      return;
+    }
     this.q.setFromEuler(this.e.set(0, it.rot, 0));
     if (f > 0) {
       // lie over in the direction the wheel pushed
@@ -363,7 +382,7 @@ export class Planting {
     for (const it of this.inst) {
       if (it.flat > 0) {
         it.flat = 0;
-        it.y = this.ground.heightAt(it.x, it.z) - 0.01;
+        it.y = this.ground.heightAt(it.x, it.z) - (it.squash ? 0 : 0.01);
         this.setMatrix(it);
         this.dirty.add(it.mesh);
       }
@@ -377,7 +396,21 @@ export class Planting {
   }
 
   /** wheels flatten the plants they roll over (permanently, until the garden is reset) */
-  update(car: VehicleState): void {
+  update(car: VehicleState, dt = 1 / 60): void {
+    // fallen fruit rests on the live ground (ruts dug or dirt thrown under it)
+    this.reseatT += dt;
+    if (this.reseatT > 0.5) {
+      this.reseatT = 0;
+      for (const it of this.fruitInst) {
+        const gy = this.ground.heightAt(it.x, it.z);
+        if (Math.abs(gy - it.y) > 0.002) {
+          it.y = gy;
+          this.setMatrix(it);
+          this.dirty.add(it.mesh);
+        }
+      }
+      this.flush();
+    }
     const p = car.position;
     const vx = car.velocity.x, vz = car.velocity.z;
     const sp = Math.hypot(vx, vz);
@@ -398,7 +431,7 @@ export class Planting {
               it.flat = Math.min(1, it.flat + 0.6);
               it.dirX = vx / sp;
               it.dirZ = vz / sp;
-              it.y = this.ground.heightAt(it.x, it.z) - 0.01;
+              it.y = this.ground.heightAt(it.x, it.z) - (it.squash ? 0 : 0.01);
               this.setMatrix(it);
               this.dirty.add(it.mesh);
               break;
@@ -462,18 +495,52 @@ export class Planting {
     }
   }
 
-  private fallenApples(g: GeoBuilder, r: () => number): void {
+  /** windfall apples under the apple tree: tiny (no collision), squashed by wheels, resting on the live ground */
+  private fallenApples(r: () => number): void {
     const apple = OBSTACLES.find((o) => o.id === 'apple');
     if (!apple) return;
-    for (let i = 0; i < 9; i++) {
+    const N = 9;
+    const geo = new THREE.SphereGeometry(APPLE_R, 12, 9);
+    geo.scale(1, 0.92, 1);
+    const mat = new THREE.MeshStandardMaterial({ roughness: 0.38, metalness: 0 });
+    const mesh = new THREE.InstancedMesh(geo, mat, N);
+    mesh.name = 'fallenApples';
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    const col = new THREE.Color();
+    for (let i = 0; i < N; i++) {
       const a = r() * Math.PI * 2, d = 0.4 + r() * (apple.canopyRadius ?? 2) * 0.9;
       const x = apple.x + Math.cos(a) * d, z = apple.z + Math.sin(a) * d;
-      const y = this.ground.heightAt(x, z) + 0.026;
-      g.setColor(r() < 0.6 ? srgb(0xa02818) : srgb(0x8a9a30), 0.8);
-      g.setSway(0, 0, -1, 0);
-      const s = new THREE.SphereGeometry(0.032, 10, 8);
-      g.addGeometry(s, new THREE.Matrix4().makeRotationFromEuler(new THREE.Euler(r() * 3, r() * 3, 0)).setPosition(x, y, z));
-      s.dispose();
+      col.copy(r() < 0.6 ? srgb(0xa02818) : srgb(0x8a9a30)).multiplyScalar(0.8);
+      const it: Inst = {
+        mesh, x, z, y: this.ground.heightAt(x, z), rot: r() * Math.PI * 2, s: 0.9 + r() * 0.2, idx: i, flat: 0, dirX: 0, dirZ: 1,
+        squash: true, tx: (r() - 0.5) * 0.8, tz: (r() - 0.5) * 0.8,
+      };
+      this.setMatrix(it);
+      mesh.setColorAt(i, col);
+      this.inst.push(it);
+      this.fruitInst.push(it);
+      const key = Math.floor(x) * 1000 + Math.floor(z);
+      let cell = this.grid.get(key);
+      if (!cell) this.grid.set(key, (cell = []));
+      cell.push(it);
     }
+    mesh.instanceMatrix.needsUpdate = true;
+    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+    cullBounds(mesh);
+    this.meshes.push(mesh);
+    this.root.add(mesh);
   }
+}
+
+/**
+ * Frustum-cull instanced plants by the bounds of all their instances (padded for sway / push / being run over), so
+ * the lamp shadow maps and the puddle reflection skip beds that are nowhere near them.
+ */
+function cullBounds(mesh: THREE.InstancedMesh): void {
+  mesh.computeBoundingSphere();
+  mesh.computeBoundingBox();
+  if (mesh.boundingSphere) mesh.boundingSphere.radius += 0.4;
+  if (mesh.boundingBox) mesh.boundingBox.expandByScalar(0.4);
+  mesh.frustumCulled = true;
 }

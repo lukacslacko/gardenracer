@@ -240,13 +240,25 @@ export function buildShed(o: Obstacle, out: ShedOut, ground: HeightSource): Shed
     const gyy = yR - rise - 0.08;
     P.setColor(srgb(0x2a2c2c));
     P.box(_m.makeTranslation(o.x, gyy, gzz), len - 0.1, 0.07, 0.09, 1, 1);
-    const butZ = z1 + 0.33, butX = x1 - 0.32;
+    // the butt stands in the gap between the shed's east wall and the fence (not on the drivable lawn: it has no
+    // collision), fed by a downpipe from the east end of the south gutter
+    const butZ = z1 - 0.34, butX = x1 + 0.34;
     const gb = ground.heightAt(butX, butZ);
-    const dpx = butX;
+    const dpx = x1 + 0.06;
     P.box(_m.makeTranslation(dpx, gyy - 0.02, gzz - 0.04), 0.07, 0.06, 0.12, 1, 1);
-    const pipeTop = gyy - 0.03, pipeBot = gb + 0.9;
-    // pipe comes off the gutter and drops into the butt lid
-    P.box(_m.makeTranslation(dpx, (pipeTop + pipeBot) / 2, butZ + (gzz - 0.06 - butZ) * 0.5), 0.065, pipeTop - pipeBot, 0.065, 1, 1);
+    const pipeTop = gyy - 0.03, pipeKnee = gb + 1.18;
+    const pz = gzz - 0.09;
+    P.box(_m.makeTranslation(dpx, (pipeTop + pipeKnee) / 2, pz), 0.065, pipeTop - pipeKnee, 0.065, 1, 1);
+    {
+      // offset bend down into the lid
+      const a = new THREE.Vector3(dpx, pipeKnee + 0.03, pz);
+      const b = new THREE.Vector3(butX - 0.1, gb + 0.93, butZ + 0.12);
+      const d = b.clone().sub(a);
+      const L = d.length();
+      const q = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), d.normalize());
+      _m.compose(a.clone().add(b).multiplyScalar(0.5), q, new THREE.Vector3(1, 1, 1));
+      P.box(_m, 0.065, L + 0.05, 0.065, 1, 1);
+    }
     P.setColor(srgb(0x2f4a2c));
     const cyl = new THREE.CylinderGeometry(0.29, 0.25, 0.92, 22, 1);
     P.addGeometry(cyl, _m.makeTranslation(butX, gb + 0.46, butZ));

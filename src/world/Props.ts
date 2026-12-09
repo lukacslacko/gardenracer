@@ -146,9 +146,9 @@ export function buildProps(out: PropsOut, ground: HeightSource, atlas: LeafAtlas
       Mt.addGeometry(handle, M(x, gy + 0.24, z, 0, ry, 0));
       handle.dispose();
     }
-    // wheelbarrow in the gap behind the shed's east wall
+    // wheelbarrow in the gap behind the shed's east wall (north of the water butt)
     {
-      const x = (x1 + 14) / 2 + 0.02, z = shed.z + 0.4;
+      const x = (x1 + 14) / 2 + 0.02, z = shed.z - 0.25;
       const gy = ground.heightAt(x, z);
       const P = out.paint;
       P.setColor(srgb(0x2e6a3a));

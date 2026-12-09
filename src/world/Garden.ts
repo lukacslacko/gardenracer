@@ -313,6 +313,16 @@ export class Garden {
     return -Infinity;
   }
 
+  /**
+   * Depth (m) of the water drawn at (x, z): follows the volume-conserving puddle level and its connectivity (a dug
+   * rut fills, separate low spots stay dry). Ground-sim / physics can use this so the car feels the water it sees.
+   */
+  waterDepthAt(x: number, z: number): number {
+    let d = 0;
+    for (const w of this.water) d = Math.max(d, w.depthAt(x, z));
+    return d;
+  }
+
   /** Optional: live ground textures (puddle shoreline follows dug ruts). Call once after construction. */
   setGroundUniforms(u: GroundUniforms): void {
     this.groundU = u;
@@ -326,7 +336,7 @@ export class Garden {
     const bg = sc.background as THREE.Color | null;
     if (bg && (bg as THREE.Color).isColor) {
       hz.copy(bg);
-      this.hazeU.uHazeAmt.value = 0.5;
+      this.hazeU.uHazeAmt.value = 0.58;
       return;
     }
     if (sc.fog) {
@@ -390,7 +400,7 @@ export class Garden {
     this.lamps.update(dt, night, p.x, p.z);
     this.shedGlass.emissiveIntensity = 0.05 + 1.8 * clamp((night - 0.3) / 0.4, 0, 1);
     for (const w of this.water) w.update(dt, time, camera, car, U.uWind.value);
-    this.planting.update(car);
+    this.planting.update(car, dt);
     // neighbours' windows light up at dusk, the TV flickers
     const win = clamp((night - 0.25) / 0.45, 0, 1);
     this.winMat.emissiveIntensity = 0.03 + 2.2 * win;

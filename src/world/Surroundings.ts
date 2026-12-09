@@ -392,58 +392,137 @@ export function silhouetteRing(): THREE.Mesh {
   ge.fillStyle = '#000';
   ge.fillRect(0, 0, Wd, Ht);
   const r = rng(808);
-  g.fillStyle = '#ffffff';
-  // canvas y=0 is the TOP of the band (texture flipY = true)
+  // canvas y=0 is the TOP of the band (texture flipY = true). 0.1 m per px vertically, ~0.14 m per px around;
+  // the band starts 2 m below the ground, so ground level is ~20 px above the bottom edge.
+  const GY = Ht - 20;
+  // the map multiplies the material colour: slightly different greys separate overlapping shapes (aerial depth)
+  const shade = (v: number) => {
+    const c = Math.round(255 * v);
+    g.fillStyle = `rgb(${c},${c},${c})`;
+  };
+  const lit = (x: number, y: number, w: number, h: number) => {
+    ge.fillStyle = r() < 0.8 ? '#ffc070' : r() < 0.5 ? '#a0c0ff' : '#ffe0b0';
+    ge.fillRect(Math.round(x), Math.round(y), w, h);
+  };
+  const tree = (cx: number, rad: number, top: number, v: number) => {
+    shade(v);
+    if (r() < 0.18) {
+      // conifer: a jagged, tiered spire on a short bare trunk
+      const tip = top - rad * 0.2, foot = GY - rad * 0.25, steps = 8;
+      const ws: number[] = [];
+      for (let k = 1; k <= steps; k++) ws.push(rad * 0.6 * Math.pow(k / steps, 0.85) * (0.8 + r() * 0.4));
+      g.beginPath();
+      g.moveTo(cx, tip);
+      for (let k = 1; k <= steps; k++) {
+        const y = tip + ((foot - tip) * k) / steps;
+        g.lineTo(cx + ws[k - 1], y);
+        if (k < steps) g.lineTo(cx + ws[k - 1] * 0.55, y + 1.5);
+      }
+      g.lineTo(cx + rad * 0.07, foot);
+      g.lineTo(cx + rad * 0.07, GY);
+      g.lineTo(cx - rad * 0.07, GY);
+      g.lineTo(cx - rad * 0.07, foot);
+      for (let k = steps; k >= 1; k--) {
+        const y = tip + ((foot - tip) * k) / steps;
+        if (k < steps) g.lineTo(cx - ws[k - 1] * 0.55, y + 1.5);
+        g.lineTo(cx - ws[k - 1], y);
+      }
+      g.closePath();
+      g.fill();
+      return;
+    }
+    // deciduous: a ragged cauliflower crown of many small lobes, short trunk showing underneath
+    const rw = rad * (0.8 + r() * 0.4), rh = rad * (0.75 + r() * 0.4);
+    const cy = top + rh;
+    g.fillRect(cx - rad * 0.07, cy, rad * 0.14, GY - cy);
+    const lobes = 16 + Math.floor(r() * 12);
+    for (let b = 0; b < lobes; b++) {
+      const a = r() * Math.PI * 2, d = Math.sqrt(r()) * 0.78;
+      const lr = rad * (0.16 + r() * 0.24) * (1.15 - 0.5 * d);
+      g.beginPath();
+      g.arc(cx + Math.cos(a) * d * rw, cy + Math.sin(a) * d * rh, lr, 0, Math.PI * 2);
+      g.fill();
+    }
+    // a few small twiggy lobes on the outline
+    for (let b = 0; b < 8; b++) {
+      const a = r() * Math.PI * 2;
+      g.beginPath();
+      g.arc(cx + Math.cos(a) * rw * 0.92, cy + Math.sin(a) * rh * 0.88, rad * (0.06 + r() * 0.08), 0, Math.PI * 2);
+      g.fill();
+    }
+  };
   let x = 0;
   while (x < Wd) {
-    if (r() < 0.35) {
-      // a row of roofs
-      const n = 2 + Math.floor(r() * 4);
-      for (let k = 0; k < n && x < Wd; k++) {
-        const w = 40 + r() * 40;
-        const eave = Ht - 60 - r() * 20;
-        const ridge = eave - 25 - r() * 20;
-        g.beginPath();
-        g.moveTo(x, Ht);
-        g.lineTo(x, eave);
-        g.lineTo(x + w / 2, ridge);
-        g.lineTo(x + w, eave);
-        g.lineTo(x + w, Ht);
-        g.closePath();
-        g.fill();
-        if (r() < 0.6) g.fillRect(x + w * (0.2 + r() * 0.6), ridge - 12 + (eave - ridge) * 0.3, 7, 22);
-        // lit windows
-        for (let wi = 0; wi < 3; wi++) {
-          if (r() < 0.45) {
-            ge.fillStyle = r() < 0.8 ? '#ffc070' : '#a0c0ff';
-            ge.fillRect(x + 6 + r() * (w - 14), eave + 8 + r() * 25, 4, 5);
-          }
-        }
-        x += w + r() * 6;
+    const t = r();
+    if (t < 0.42) {
+      // the backs of a terrace / pair of semis: long roof seen side-on, chimney stacks on the party walls
+      const units = 2 + Math.floor(r() * 4);
+      const uw = 36 + r() * 22;
+      const w = units * uw;
+      const eave = GY - 44 - r() * 18;
+      const pitch = 20 + r() * 14;
+      const hip = r() < 0.35 ? pitch * 0.9 : 0;
+      const v = 0.86 + r() * 0.14;
+      shade(v);
+      g.fillRect(x, eave, w, Ht - eave);
+      g.beginPath();
+      g.moveTo(x - 3, eave + 1);
+      g.lineTo(x + hip, eave - pitch);
+      g.lineTo(x + w - hip, eave - pitch);
+      g.lineTo(x + w + 3, eave + 1);
+      g.closePath();
+      g.fill();
+      for (let k = 0; k <= units; k++) {
+        if ((k === 0 || k === units) && hip > 0) continue;
+        if (r() < 0.7) g.fillRect(x + k * uw - 4 + (k === 0 ? 6 : k === units ? -6 : 0), eave - pitch - 9 - r() * 5, 8, 14);
       }
+      if (r() < 0.4) {
+        // a TV aerial
+        const ax = x + r() * w;
+        g.fillRect(ax, eave - pitch - 22, 1.5, 22);
+        g.fillRect(ax - 7, eave - pitch - 18, 14, 1.5);
+      }
+      if (r() < 0.3) {
+        // rear extension / garage roof
+        const ew = uw * (0.6 + r() * 0.5), ex = x + r() * (w - ew);
+        g.fillRect(ex, eave + 18, ew, Ht - eave - 18);
+      }
+      for (let k = 0; k < units; k++) {
+        for (const wy of [eave + 7, eave + 28]) {
+          for (const wx of [0.22, 0.62]) if (r() < 0.22) lit(x + k * uw + uw * wx, wy, 5, 7);
+        }
+      }
+      // garden trees in front of the houses
+      const nt = Math.floor(r() * 3);
+      for (let k = 0; k < nt; k++) tree(x + r() * w, 14 + r() * 16, eave - r() * 30, Math.max(0.7, v - 0.1 - r() * 0.1));
+      x += w + 2 + r() * 26;
+    } else if (t < 0.5) {
+      // a detached house with its gable end towards the garden
+      const w = 48 + r() * 30;
+      const eave = GY - 46 - r() * 14;
+      const ridge = eave - w * (0.42 + r() * 0.12);
+      shade(0.88 + r() * 0.12);
+      g.beginPath();
+      g.moveTo(x, Ht);
+      g.lineTo(x, eave);
+      g.lineTo(x + w / 2, ridge);
+      g.lineTo(x + w, eave);
+      g.lineTo(x + w, Ht);
+      g.closePath();
+      g.fill();
+      if (r() < 0.7) g.fillRect(x + w * (0.15 + r() * 0.15), ridge + (eave - ridge) * 0.2 - 12, 8, 20);
+      for (const wy of [eave + 8, eave + 30]) for (const wx of [0.25, 0.65]) if (r() < 0.3) lit(x + w * wx, wy, 5, 7);
+      x += w + 4 + r() * 20;
     } else {
-      // trees
-      const n = 3 + Math.floor(r() * 6);
+      // a belt of trees (street trees, the big ash at the end of the road ...), overlapping whatever is behind
+      x -= r() * 18;
+      const n = 2 + Math.floor(r() * 5);
       for (let k = 0; k < n; k++) {
-        const rad = 14 + r() * 34;
-        const cy = Ht - 50 - r() * 60 - rad * 0.5;
-        const conifer = r() < 0.2;
-        if (conifer) {
-          g.beginPath();
-          g.moveTo(x - rad * 0.5, Ht);
-          g.lineTo(x, cy - rad * 1.4);
-          g.lineTo(x + rad * 0.5, Ht);
-          g.fill();
-        } else {
-          for (let b = 0; b < 7; b++) {
-            g.beginPath();
-            g.arc(x + (r() - 0.5) * rad * 1.2, cy + (r() - 0.5) * rad * 0.8, rad * (0.5 + r() * 0.4), 0, Math.PI * 2);
-            g.fill();
-          }
-          g.fillRect(x - rad * 0.5, cy, rad, Ht - cy);
-        }
-        x += rad * (0.6 + r() * 0.6);
+        const rad = 16 + r() * 30;
+        tree(x + rad * 0.5, rad, GY - 40 - r() * 70 - rad, 0.78 + r() * 0.2);
+        x += rad * (0.7 + r() * 0.7);
       }
+      x += r() * 16;
     }
   }
   // bottom band fully opaque
@@ -462,7 +541,7 @@ export function silhouetteRing(): THREE.Mesh {
   for (let i = 0; i < nA.count; i++) nA.setXYZ(i, nA.getX(i), -0.3, nA.getZ(i)); // flipped by BackSide
   geo.translate(0, 26 / 2 - 2, 0);
   const mat = new THREE.MeshStandardMaterial({
-    map, alphaTest: 0.5, color: srgb(0x485a52), roughness: 1, side: THREE.BackSide,
+    map, alphaTest: 0.5, color: srgb(0x4a5a54), roughness: 1, side: THREE.BackSide,
     emissive: srgb(0xffffff), emissiveMap: em, emissiveIntensity: 0, fog: true,
   });
   const mesh = new THREE.Mesh(geo, mat);

@@ -159,17 +159,26 @@ export function addCard(
   const u0 = flip ? rect[2] : rect[0], u1 = flip ? rect[0] : rect[2];
   const back = flower ? 0.45 : 0.35;
   const bx = px - up.x * size * back, by = py - up.y * size * back, bz = pz - up.z * size * back;
-  const i0 = g.vertexCount;
-  for (let k = 0; k < 4; k++) {
-    const a = k === 0 || k === 3 ? -0.5 : 0.5;
-    const b = k < 2 ? 0 : 1;
-    g.v(
-      bx + side.x * a * size + up.x * b * size,
-      by + side.y * a * size + up.y * b * size,
-      bz + side.z * a * size + up.z * b * size,
-      sn.x, sn.y, sn.z,
-      u0 + (u1 - u0) * (a + 0.5), rect[1] + (rect[3] - rect[1]) * b,
-    );
+  const quad = (sx: number, sy: number, sz: number, nx: number, ny: number, nz: number) => {
+    const i0 = g.vertexCount;
+    for (let k = 0; k < 4; k++) {
+      const a = k === 0 || k === 3 ? -0.5 : 0.5;
+      const b = k < 2 ? 0 : 1;
+      g.v(
+        bx + sx * a * size + up.x * b * size,
+        by + sy * a * size + up.y * b * size,
+        bz + sz * a * size + up.z * b * size,
+        nx, ny, nz,
+        u0 + (u1 - u0) * (a + 0.5), rect[1] + (rect[3] - rect[1]) * b,
+      );
+    }
+    g.quad(i0, i0 + 1, i0 + 2, i0 + 3);
+  };
+  quad(side.x, side.y, side.z, sn.x, sn.y, sn.z);
+  if (flower) {
+    // flower heads are round: a second card crossing the first (about the card's up axis) so a mophead never
+    // collapses into a thin blade when seen edge-on
+    const sn2 = outN.clone().multiplyScalar(0.75).addScaledVector(side, side.dot(outN) >= 0 ? 0.25 : -0.25).normalize();
+    quad(fn.x * 0.85, fn.y * 0.85, fn.z * 0.85, sn2.x, sn2.y, sn2.z);
   }
-  g.quad(i0, i0 + 1, i0 + 2, i0 + 3);
 }
