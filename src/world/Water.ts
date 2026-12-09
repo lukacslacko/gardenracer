@@ -12,6 +12,8 @@ import { GROUND_GLSL, type GroundUniforms } from '../ground/GroundTextures';
 import type { Puddle } from './layout';
 
 const NRIP = 32;
+/** resolution of the stirred-mud grid over the puddle */
+const STIR = 64;
 
 const WATER_PARS = /* glsl */ `
 ${GROUND_GLSL}
@@ -22,12 +24,15 @@ uniform vec4 uWWind;
 uniform float uMud;
 uniform sampler2D uReflTex;
 uniform float uReflMix;
+uniform vec4 uReflScale;
 uniform vec3 uSkyRad;
 uniform vec4 uEll;
 uniform vec3 uDisc;
 uniform sampler2D uMaskTex;
 uniform vec2 uMaskMin;
 uniform vec2 uMaskSize;
+uniform sampler2D uStirTex;
+uniform vec4 uStirBox;
 varying vec3 vWPos;
 varying vec4 vReflUv;
 
@@ -39,7 +44,7 @@ float wavelets(vec2 p, float t) {
   h += sin(dot(p, vec2(-0.7, -0.71)) * 73.0 + t * 5.1) * 0.2;
   // gust patches
   float g = 0.5 + 0.5 * sin(p.x * 2.3 + t * 0.9) * sin(p.y * 1.9 - t * 0.7);
-  return h * 0.00022 * uWWind.z * (0.3 + g);
+  return h * 0.00045 * uWWind.z * (0.3 + g);
 }
 
 float ripH(vec2 p) {
@@ -53,7 +58,7 @@ float ripH(vec2 p) {
     float env = exp(-x * x * 260.0) * exp(-age * 1.6) * r.w / (1.0 + d * 9.0);
     h += sin(x * 95.0) * env;
   }
-  return h * 0.0016;
+  return h * 0.0022;
 }
 
 float waterH(vec2 p) { return wavelets(p, uWTime) + ripH(p); }
@@ -101,6 +106,13 @@ export class PuddleWater {
   }
   private shared = false;
   private skyFound = false;
+  // stirred-up mud: STIR x STIR grid over the puddle's square (CPU float + uploaded bytes)
+  private readonly stir = new Float32Array(STIR * STIR);
+  private readonly stirTmp = new Float32Array(STIR * STIR);
+  private readonly stirBytes = new Uint8Array(STIR * STIR);
+  private readonly stirTex: THREE.DataTexture;
+  private stirMax = 0;
+  private stirT = 0;
 
   // scratch
   private readonly frustum = new THREE.Frustum();
@@ -113,6 +125,13 @@ export class PuddleWater {
   private readonly q = new THREE.Vector4();
   private readonly crop = new THREE.Matrix4();
   private readonly corners: THREE.Vector3[] = [];
+  private readonly bufSize = new THREE.Vector2();
+  /** used part of the reflection target: uv scale x, y and half-texel clamp margins */
+  private readonly reflScale = new THREE.Vector4(1, 1, 0, 0);
+  /** objects left out of the reflection pass (lawn blades and gate markers: barely visible in a muddy puddle) */
+  private skip: THREE.Object3D[] | null = null;
+  private readonly skipVis: boolean[] = [];
+  private night = 0;
 
   constructor(
     private readonly p: Puddle,
@@ -123,6 +142,11 @@ export class PuddleWater {
   ) {
     const R = Math.max(p.rx, p.rz) + 1.0;
     this.level = p.level;
+    this.stirTex = new THREE.DataTexture(this.stirBytes, STIR, STIR, THREE.RedFormat, THREE.UnsignedByteType);
+    this.stirTex.magFilter = this.stirTex.minFilter = THREE.LinearFilter;
+    this.stirTex.generateMipmaps = false;
+    this.stirTex.colorSpace = THREE.NoColorSpace;
+    this.stirTex.needsUpdate = true;
     this.sphere = new THREE.Sphere(new THREE.Vector3(p.x, p.level, p.z), R);
     for (let i = 0; i < NRIP; i++) this.rip.push(new THREE.Vector4(0, 0, -100, 0));
     for (let i = 0; i < 12; i++) {
@@ -183,6 +207,7 @@ export class PuddleWater {
       uMud: { value: 0 },
       uReflTex: { value: this.rt ? this.rt.texture : dummy },
       uReflMix: { value: 0 },
+      uReflScale: { value: this.reflScale },
       uSkyRad: { value: new THREE.Color(0.5, 0.6, 0.75) },
       uTexMatrix: { value: this.texMatrix },
       uEll: { value: new THREE.Vector4(p.x, p.z, Math.cos(p.rot), Math.sin(p.rot)) },
@@ -190,13 +215,15 @@ export class PuddleWater {
       uMaskTex: { value: this.maskTex },
       uMaskMin: { value: new THREE.Vector2(WORLD.minX + this.reg.i0 * GRID.cell, WORLD.minZ + this.reg.j0 * GRID.cell) },
       uMaskSize: { value: new THREE.Vector2(this.reg.w * GRID.cell, this.reg.h * GRID.cell) },
+      uStirTex: { value: this.stirTex },
+      uStirBox: { value: new THREE.Vector4(p.x - R, p.z - R, 2 * R, 2 * R) },
     };
 
     const geo = new THREE.CircleGeometry(R, 64);
     geo.rotateX(-Math.PI / 2);
     geo.translate(p.x, p.level, p.z);
     const mat = new THREE.MeshPhysicalMaterial({
-      color: new THREE.Color(0.11, 0.085, 0.055), roughness: 0.05, metalness: 0, ior: 1.33, transparent: true,
+      color: new THREE.Color(0.055, 0.048, 0.033), roughness: 0.05, metalness: 0, ior: 1.33, transparent: true,
       depthWrite: false, blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,
       blendSrcAlpha: THREE.OneFactor, blendDstAlpha: THREE.OneMinusSrcAlphaFactor,
     });
@@ -223,14 +250,17 @@ export class PuddleWater {
           vec3 wN = normalize(vec3(-(waterH(vWPos.xz + vec2(wE, 0.0)) - wh0) / wE, 1.0, -(waterH(vWPos.xz + vec2(0.0, wE)) - wh0) / wE));
           // shallow edges: the surface hugs the mud, so calm it down
           wN = normalize(mix(vec3(0.0, 1.0, 0.0), wN, smoothstep(0.0, 0.012, wDepth)));
-          float wTurb = 26.0 + uMud * 90.0;
+          // mud stirred up by the wheels (CPU grid: deposited where tyres churn the water, drifts and settles)
+          float wStir = texture2D(uStirTex, (vWPos.xz - uStirBox.xy) / uStirBox.zw).r;
+          float wTurb = 12.0 + uMud * 60.0 + wStir * 160.0;
           float wIn = smoothstep(0.0, 0.004, wDepth);
-          // murk opacity grows with depth; the bed under / around the water is darkened (wet mud absorbs light)
+          // murk opacity grows with depth (the muddy bed shows through the shallows); the bed under / around the water
+          // is darkened a little (wet mud absorbs light), fading out over the shoreline instead of drawing a rim
           float wBody = (1.0 - exp(-max(wDepth, 0.0) * wTurb)) * wIn;
-          float wWet = mix(0.32 * (1.0 - smoothstep(0.0, 0.014, -wDepth)), 0.42, wIn);
-          float wA = min(1.0 - (1.0 - wWet) * (1.0 - wBody), 0.97);`)
+          float wWet = mix(0.16 * (1.0 - smoothstep(0.0, 0.014, -wDepth)), 0.2, wIn);
+          float wA = min(1.0 - (1.0 - wWet) * (1.0 - wBody), 0.95);`)
         .replace('#include <color_fragment>', `#include <color_fragment>
-          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.2, 0.15, 0.095), uMud * 0.7);`)
+          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.13, 0.095, 0.06), clamp(uMud * 0.7 + wStir * 0.9, 0.0, 0.85));`)
         .replace('#include <normal_fragment_maps>', `normal = normalize(mat3(viewMatrix) * wN);`)
         .replace('#include <lights_fragment_maps>', `#include <lights_fragment_maps>
           #if defined( RE_IndirectSpecular )
@@ -239,6 +269,8 @@ export class PuddleWater {
               radiance = uSkyRad;
             #endif
             vec2 ruv = vReflUv.xy / vReflUv.w + wN.xz * 0.35;
+            // the reflection is rendered into the corner of the target that matches the puddle's size on screen
+            ruv = clamp(ruv, uReflScale.zw, 1.0 - uReflScale.zw) * uReflScale.xy;
             vec3 refl = texture2D(uReflTex, ruv).rgb;
             radiance = mix(radiance, refl, uReflMix);
           }
@@ -315,6 +347,8 @@ export class PuddleWater {
     // the garden was restored: the basin holds its original water again
     this.volume = -1;
     this.maskForce = true;
+    this.stir.fill(0);
+    this.stirMax = 1e-3;
     if (this.local) this.local.t = 10;
   }
 
@@ -510,14 +544,62 @@ export class PuddleWater {
     if (changed) this.maskTex.needsUpdate = true;
   }
 
+  /** add stirred mud around (x, z) (Gaussian blob, ~12 cm) */
+  private stirAt(x: number, z: number, amount: number): void {
+    if (amount <= 0) return;
+    const R = this.sphere.radius;
+    const cs = (2 * R) / STIR;
+    const fi = (x - (this.p.x - R)) / cs - 0.5, fj = (z - (this.p.z - R)) / cs - 0.5;
+    const i0 = Math.floor(fi), j0 = Math.floor(fj);
+    for (let dj = -2; dj <= 3; dj++) {
+      const j = j0 + dj;
+      if (j < 0 || j >= STIR) continue;
+      for (let di = -2; di <= 3; di++) {
+        const i = i0 + di;
+        if (i < 0 || i >= STIR) continue;
+        const ddx = i - fi, ddz = j - fj;
+        const k = j * STIR + i;
+        this.stir[k] = Math.min(1, this.stir[k] + amount * Math.exp(-(ddx * ddx + ddz * ddz) * 0.35));
+      }
+    }
+    this.stirMax = 1;
+  }
+
+  /** the cloud spreads a little and settles over ~10 s; uploaded only while there is any */
+  private updateStir(dt: number): void {
+    if (this.stirMax <= 0) return;
+    this.stirT += dt;
+    if (this.stirT < 1 / 20) return;
+    const step = this.stirT;
+    this.stirT = 0;
+    const S = this.stir, T = this.stirTmp;
+    const decay = Math.exp(-step / 9);
+    const blur = Math.min(0.5, step * 1.5);
+    let mx = 0;
+    for (let j = 0; j < STIR; j++) {
+      for (let i = 0; i < STIR; i++) {
+        const k = j * STIR + i;
+        const n = (i > 0 ? S[k - 1] : S[k]) + (i < STIR - 1 ? S[k + 1] : S[k]) + (j > 0 ? S[k - STIR] : S[k]) + (j < STIR - 1 ? S[k + STIR] : S[k]);
+        const v = (S[k] + (n * 0.25 - S[k]) * blur) * decay;
+        T[k] = v < 0.004 ? 0 : v;
+        if (T[k] > mx) mx = T[k];
+      }
+    }
+    S.set(T);
+    for (let k = 0; k < S.length; k++) this.stirBytes[k] = Math.round(Math.min(1, S[k]) * 255);
+    this.stirTex.needsUpdate = true;
+    this.stirMax = mx;
+  }
+
   private spawn(x: number, z: number, amp: number, t: number): void {
     const r = this.rip[this.ripNext];
     this.ripNext = (this.ripNext + 1) % NRIP;
     r.set(x, z, t, amp);
   }
 
-  update(dt: number, time: number, camera: THREE.Camera, car: VehicleState, wind: THREE.Vector4): void {
+  update(dt: number, time: number, camera: THREE.Camera, car: VehicleState, wind: THREE.Vector4, night = 0): void {
     const u = this.u;
+    this.night = night;
     u.uWTime.value = time;
     (u.uWWind.value as THREE.Vector4).copy(wind);
     if (!this.skyFound) this.findSky();
@@ -553,7 +635,10 @@ export class PuddleWater {
         this.spawn(c.x, c.z, clamp(0.35 + ws * 0.25, 0, 1.6), time);
         this.wheelT[i] = clamp(0.32 / (ws + 0.5), 0.07, 0.3);
       }
+      // churned tyres cloud the water around them (more when spinning / fast)
+      this.stirAt(c.x, c.z, dt * clamp(ws, 0, 6) * 0.9);
     }
+    this.updateStir(dt);
     if (inWater > 0) this.mud = Math.min(1, this.mud + dt * sp * 0.08 * inWater);
     this.mud = Math.max(0, this.mud - dt * 0.03);
     u.uMud.value = this.mud;
@@ -651,6 +736,17 @@ export class PuddleWater {
     if (x1 - x0 < 0.01 || y1 - y0 < 0.01) return;
     const sx = 2 / (x1 - x0), sy = 2 / (y1 - y0);
     this.crop.set(sx, 0, 0, -(x1 + x0) / (x1 - x0), 0, sy, 0, -(y1 + y0) / (y1 - y0), 0, 0, 1, 0, 0, 0, 0, 1);
+    // Resolution follows the puddle's size on screen (about half the screen's pixel density by day, less at night when
+    // every pixel pays for all the lamp / headlight shading; the ripples blur the image anyway), so a puddle in the
+    // corner of the view costs a few thousand pixels, not the whole target.
+    this.renderer.getDrawingBufferSize(this.bufSize);
+    const dens = 0.55 - 0.2 * this.night;
+    const vw = Math.max(16, Math.min(rt.width, Math.round(((x1 - x0) / 2) * this.bufSize.x * dens)));
+    const vh = Math.max(16, Math.min(rt.height, Math.round(((y1 - y0) / 2) * this.bufSize.y * dens)));
+    rt.viewport.set(0, 0, vw, vh);
+    rt.scissor.set(0, 0, vw, vh);
+    rt.scissorTest = true;
+    this.reflScale.set(vw / rt.width, vh / rt.height, 0.5 / vw, 0.5 / vh);
     rc.projectionMatrix.premultiply(this.crop);
     rc.projectionMatrixInverse.copy(rc.projectionMatrix).invert();
 
@@ -678,11 +774,23 @@ export class PuddleWater {
     r.xr.enabled = false;
     r.shadowMap.autoUpdate = false;
     this.mesh.visible = false;
+    if (!this.skip) {
+      this.skip = [];
+      for (const name of ['grass', 'gate-markers']) {
+        const o = this.scene.getObjectByName(name);
+        if (o) this.skip.push(o);
+      }
+    }
+    for (let i = 0; i < this.skip.length; i++) {
+      this.skipVis[i] = this.skip[i].visible;
+      this.skip[i].visible = false;
+    }
     r.setRenderTarget(rt);
     r.state.buffers.depth.setMask(true);
     r.clear();
     r.render(this.scene, rc);
     r.setRenderTarget(prevTarget);
+    for (let i = 0; i < this.skip.length; i++) this.skip[i].visible = this.skipVis[i];
     this.mesh.visible = true;
     r.shadowMap.autoUpdate = prevShadow;
     r.xr.enabled = prevXr;

@@ -109,9 +109,10 @@ export function buildProps(out: PropsOut, ground: HeightSource, atlas: LeafAtlas
         const w = rad * 2.6, hh = plant === 'flowers' ? 0.38 : 0.5;
         const base = g.vertexCount;
         g.setColor(plant === 'flowers' ? new THREE.Color(1, 1, 1) : srgb(0xc8d8a8));
+        const ph = r(); // one phase per card: per-vertex phases shear the card
         for (let i = 0; i < 4; i++) {
           const uu = i === 0 || i === 3 ? -0.5 : 0.5, vv = i < 2 ? 0 : 1;
-          g.setSway(vv * 0.8, r(), -1, vv * 0.6);
+          g.setSway(vv * 0.8, ph, -1, vv * 0.6);
           g.v(x + Math.cos(a) * uu * w, top + vv * hh, z + Math.sin(a) * uu * w, 0, 1, 0, rect[0] + (rect[2] - rect[0]) * (uu + 0.5), rect[1] + (rect[3] - rect[1]) * vv);
         }
         g.quad(base, base + 1, base + 2, base + 3);

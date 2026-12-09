@@ -13,7 +13,7 @@ import { buildFence } from './Fence';
 import { GardenTextures } from './gardenTextures';
 import { makeDepthMaterial, makeGardenUniforms, NSHAKE, patchMaterial, srgb, type GardenUniforms, type HeightSource } from './gardenShared';
 import { GeoBuilder } from './geoBuilder';
-import { Lamps } from './Lamps';
+import { LAMP_CASTER_H, LAMP_CASTER_R, LAMP_SHADOW_LAYER, Lamps } from './Lamps';
 import { OBSTACLES, PUDDLES, type Obstacle } from './layout';
 import { buildRock, ROCK_TRIPLANAR } from './Rocks';
 import { buildShed, shedInteriorTexture } from './Shed';
@@ -54,7 +54,11 @@ export class Garden {
   private groundU: GroundUniforms | null = null;
   private readonly hazeU = { uHaze: { value: new THREE.Color(0.3, 0.4, 0.55) }, uHazeAmt: { value: 0.5 } };
   private hemi: THREE.HemisphereLight | null = null;
-  private hemiSearched = false;
+  private moon: THREE.DirectionalLight | null = null;
+  private lightsSearched = false;
+  private readonly fwd = new THREE.Vector3();
+  private readonly glassDay = srgb(0xd6d2ca);
+  private readonly glassNight = srgb(0xffc890);
 
   constructor(private readonly scene: THREE.Scene, private readonly ground: GroundSim, private readonly quality: QualitySettings, renderer: THREE.WebGLRenderer) {
     const t0 = performance.now();
@@ -66,6 +70,17 @@ export class Garden {
     const tTex = performance.now();
     const hs: HeightSource = {
       heightAt: (x, z) => (x >= WORLD.minX && x <= WORLD.maxX && z >= WORLD.minZ && z <= WORLD.maxZ ? ground.heightAt(x, z) : 0),
+    };
+
+    // Lamp shadow maps only see LAMP_SHADOW_LAYER: each merged mesh gets a small proxy holding just its triangles near
+    // a lamp and below the lantern (nothing above the light can shadow its pool), drawn in the lamp shadow passes only.
+    const lampSpots = OBSTACLES.filter((o) => o.kind === 'lamp').map((o) => [o.x, o.z, hs.heightAt(o.x, o.z)] as const);
+    const nearLamp = (x: number, y: number, z: number): boolean => {
+      for (const [lx, lz, ly] of lampSpots) {
+        const dx = x - lx, dz = z - lz;
+        if (dx * dx + dz * dz < LAMP_CASTER_R * LAMP_CASTER_R && y < ly + LAMP_CASTER_H) return true;
+      }
+      return false;
     };
 
     // ---- materials ------------------------------------------------------------------------------------------
@@ -125,7 +140,7 @@ export class Garden {
     const trimMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.75, roughnessMap: T.grunge.ormMap ?? null });
     const plasticMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.45 });
     this.shedGlass = new THREE.MeshPhysicalMaterial({
-      color: srgb(0x101214), roughness: 0.04, metalness: 0, ior: 1.5, emissive: srgb(0xffc890), emissiveMap: shedInteriorTexture(), emissiveIntensity: 0.06,
+      color: srgb(0x101214), roughness: 0.04, metalness: 0, ior: 1.5, emissive: srgb(0xffc890), emissiveMap: shedInteriorTexture(), emissiveIntensity: 0.008, envMapIntensity: 1,
     });
 
     // ---- builders ---------------------------------------------------------------------------------------------
@@ -185,7 +200,7 @@ export class Garden {
     const plantMat = new THREE.MeshStandardMaterial({ vertexColors: true, side: THREE.DoubleSide, roughness: 0.6 });
     patchMaterial(plantMat, U, { sway: true, push: true, instancePhase: true, foliage: true, wrap: 0.5, translucency: 0.4, ambientBoost: 1.4, key: 'plants' });
     const plantDepth = makeDepthMaterial(U, { sway: true, push: true, instancePhase: true });
-    this.planting = new Planting(plantMat, plantDepth, hs, foliageB, fruitB, atlas);
+    this.planting = new Planting(plantMat, plantDepth, hs, foliageB, fruitB, atlas, (x, z) => nearLamp(x, -1e3, z), LAMP_SHADOW_LAYER);
     this.root.add(this.planting.root);
     this.info.plants = this.planting.count;
 
@@ -199,6 +214,20 @@ export class Garden {
       if (depth) m.customDepthMaterial = depth;
       this.root.add(m);
       this.info[name + 'Tris'] = (m.geometry.index ? m.geometry.index.count : 0) / 3;
+      if (cast) {
+        const sub = b.subset(nearLamp);
+        if (sub.vertexCount > 0) {
+          const pm = new THREE.Mesh(sub.build(sway), mat);
+          pm.name = name + '-lampCaster';
+          pm.castShadow = true;
+          pm.receiveShadow = false;
+          pm.layers.set(LAMP_SHADOW_LAYER);
+          if (depth) pm.customDepthMaterial = depth;
+          if (sway && pm.geometry.boundingSphere) pm.geometry.boundingSphere.radius += 0.5;
+          this.root.add(pm);
+          this.info[name + 'LampCasterTris'] = (pm.geometry.index ? pm.geometry.index.count : 0) / 3;
+        }
+      }
       return m;
     };
     add(fenceB, fenceMat, 'fence');
@@ -327,6 +356,26 @@ export class Garden {
   setGroundUniforms(u: GroundUniforms): void {
     this.groundU = u;
     for (const w of this.water) w.setGroundUniforms(u);
+    this.lamps.setGroundUniforms(u);
+  }
+
+  /** the lighting module's sky light and sun/moon (found once; they are never removed) */
+  private findLights(): void {
+    if (this.lightsSearched) return;
+    this.lightsSearched = true;
+    const spots: THREE.SpotLight[] = [];
+    this.scene.traverse((o) => {
+      if ((o as THREE.HemisphereLight).isHemisphereLight) this.hemi = o as THREE.HemisphereLight;
+      if ((o as THREE.DirectionalLight).isDirectionalLight && !this.moon) this.moon = o as THREE.DirectionalLight;
+      if ((o as THREE.SpotLight).isSpotLight) spots.push(o as THREE.SpotLight);
+    });
+    // the player's car throws shadows in the lamp pools: put its casters on the lamp shadow layer too (an extra layer
+    // bit changes nothing for the main camera, which keeps rendering layer 0)
+    this.scene.getObjectByName('car')?.traverse((o) => {
+      if ((o as THREE.Mesh).isMesh && o.castShadow) o.layers.enable(LAMP_SHADOW_LAYER);
+    });
+    // the car's headlights (the pool decals take the light already on the ground into account)
+    this.lamps.setOtherLights(spots);
   }
 
   /** haze colour for the distant silhouettes: plain-colour sky if there is one, else fog, else the sky light */
@@ -344,12 +393,7 @@ export class Garden {
       this.hazeU.uHazeAmt.value = 0.25;
       return;
     }
-    if (!this.hemiSearched) {
-      this.hemiSearched = true;
-      sc.traverse((o) => {
-        if ((o as THREE.HemisphereLight).isHemisphereLight) this.hemi = o as THREE.HemisphereLight;
-      });
-    }
+    this.findLights();
     if (this.hemi) hz.copy(this.hemi.color).multiplyScalar(this.hemi.intensity * 0.5);
     this.hazeU.uHazeAmt.value = 0.45;
   }
@@ -397,9 +441,14 @@ export class Garden {
       if (s.amp < 0.0005) s.amp = 0;
       U.uShake.value[i].set(s.amp, s.dirX, s.dirZ, s.t0);
     }
-    this.lamps.update(dt, night, p.x, p.z);
-    this.shedGlass.emissiveIntensity = 0.05 + 1.8 * clamp((night - 0.3) / 0.4, 0, 1);
-    for (const w of this.water) w.update(dt, time, camera, car, U.uWind.value);
+    this.findLights();
+    const fwd = this.fwd.set(0, 0, -1).applyQuaternion(car.quaternion);
+    this.lamps.update(dt, night, p.x, p.z, fwd.x, fwd.z, camera, this.hemi, this.moon);
+    // the shed interior: a dim, neutral room by day (glass reflections dominate), a warm lit room at night
+    const lit = clamp((night - 0.3) / 0.4, 0, 1);
+    this.shedGlass.emissiveIntensity = 0.008 + 1.8 * lit;
+    this.shedGlass.emissive.copy(this.glassDay).lerp(this.glassNight, Math.min(1, lit * 3));
+    for (const w of this.water) w.update(dt, time, camera, car, U.uWind.value, night);
     this.planting.update(car, dt);
     // neighbours' windows light up at dusk, the TV flickers
     const win = clamp((night - 0.25) / 0.45, 0, 1);

@@ -9,10 +9,17 @@ import { fbm2, rng } from '../core/math';
 import type { VehicleState } from '../core/types';
 import { GeoBuilder } from './geoBuilder';
 import { srgb, type HeightSource } from './gardenShared';
-import { FENCE, FLOWER_BED, OBSTACLES, VEG_PATCH } from './layout';
+import { FENCE, FLOWER_BED, OBSTACLES, VEG_PATCH, VIEWPOINTS } from './layout';
 import { LEAF, type LeafAtlas } from './leafAtlas';
 
 type V3 = THREE.Vector3;
+/**
+ * Spectator spots (layout VIEWPOINTS) stay clear of planting within this radius (m): the 'Flower beds' spot stands in
+ * the bed, and foxgloves / cosmos right at the eye filled the zoomed spectator view (a bare patch where the gardener
+ * stands reads naturally).
+ */
+const VIEW_CLEAR = 1.7;
+const nearViewpoint = (x: number, z: number, r: number): boolean => VIEWPOINTS.some((v) => Math.hypot(x - v.x, z - v.z) < r);
 /** radius of a fallen apple (m) */
 const APPLE_R = 0.032;
 const V = (x: number, y: number, z: number) => new THREE.Vector3(x, y, z);
@@ -282,6 +289,9 @@ interface Inst {
   squash?: boolean;
   /** random tumble of a fruit (x/z rotation) */
   tx?: number; tz?: number;
+  /** copy in the lamp-shadow caster proxy (plants near a lamp) */
+  pmesh?: THREE.InstancedMesh;
+  pidx?: number;
 }
 
 export class Planting {
@@ -291,6 +301,7 @@ export class Planting {
   private readonly grid = new Map<number, Inst[]>();
   private readonly meshes: THREE.InstancedMesh[] = [];
   private readonly dirty = new Set<THREE.InstancedMesh>();
+  private readonly proxies = new Map<THREE.InstancedMesh, THREE.InstancedMesh>();
   private readonly m = new THREE.Matrix4();
   private readonly q = new THREE.Quaternion();
   private readonly e = new THREE.Euler();
@@ -302,7 +313,14 @@ export class Planting {
   private reseatT = 0;
   count = 0;
 
-  constructor(mat: THREE.Material, depth: THREE.Material, private readonly ground: HeightSource, cards: GeoBuilder, fruit: GeoBuilder, atlas: LeafAtlas) {
+  /**
+   * @param nearLamp / lampLayer plants near a lamp also go into small instanced proxies on the lamp shadow layer (the
+   *   lamp shadow maps render only that layer, so they never draw the whole bed)
+   */
+  constructor(
+    mat: THREE.Material, depth: THREE.Material, private readonly ground: HeightSource, cards: GeoBuilder, fruit: GeoBuilder, atlas: LeafAtlas,
+    nearLamp?: (x: number, z: number) => boolean, lampLayer = 3,
+  ) {
     const r = rng(9001);
     // ---- placements ---------------------------------------------------------------------------------------
     const place: Record<PlantKind, Array<[number, number, number, number]>> = {
@@ -316,6 +334,7 @@ export class Planting {
       for (let z = fb.z0 + 0.2; z < fb.z1 - 0.1; z += 0.3) {
         const px = x + (r() - 0.5) * 0.22, pz = z + (r() - 0.5) * 0.22;
         if (!clear(px, pz, 0.05)) continue;
+        if (nearViewpoint(px, pz, VIEW_CLEAR)) continue;
         const back = (pz - fb.z0) / (fb.z1 - fb.z0); // 0 at the fence
         const n = fbm2(px * 0.45, pz * 0.45 + 3, 2, 77) * 0.5 + 0.5;
         let kind: PlantKind;
@@ -377,8 +396,33 @@ export class Planting {
     }
     this.weeds(cards, atlas, r);
     this.fallenApples(r);
+    if (nearLamp) this.lampProxies(nearLamp, lampLayer);
     void fruit;
     bus.on('groundReset', () => this.restore());
+  }
+
+  /** instanced copies of the plants near lamps, on the lamp shadow layer only */
+  private lampProxies(nearLamp: (x: number, z: number) => boolean, layer: number): void {
+    for (const mesh of this.meshes) {
+      if (!mesh.castShadow) continue;
+      const near = this.inst.filter((it) => it.mesh === mesh && nearLamp(it.x, it.z));
+      if (near.length === 0) continue;
+      const pm = new THREE.InstancedMesh(mesh.geometry, mesh.material, near.length);
+      pm.name = mesh.name + '-lampCaster';
+      pm.castShadow = true;
+      pm.receiveShadow = false;
+      pm.customDepthMaterial = mesh.customDepthMaterial;
+      pm.layers.set(layer);
+      near.forEach((it, i) => {
+        it.pmesh = pm;
+        it.pidx = i;
+        this.setMatrix(it);
+      });
+      pm.instanceMatrix.needsUpdate = true;
+      cullBounds(pm);
+      this.proxies.set(mesh, pm);
+      this.root.add(pm);
+    }
   }
 
   private setMatrix(it: Inst): void {
@@ -391,6 +435,7 @@ export class Planting {
       this.pv.set(it.x, it.y + APPLE_R * it.s * k - 0.004 * f, it.z);
       this.m.compose(this.pv, this.q, this.sv);
       it.mesh.setMatrixAt(it.idx, this.m);
+      if (it.pmesh) it.pmesh.setMatrixAt(it.pidx!, this.m);
       return;
     }
     this.q.setFromEuler(this.e.set(0, it.rot, 0));
@@ -404,6 +449,7 @@ export class Planting {
     this.pv.set(it.x, it.y, it.z);
     this.m.compose(this.pv, this.q, this.sv);
     it.mesh.setMatrixAt(it.idx, this.m);
+    if (it.pmesh) it.pmesh.setMatrixAt(it.pidx!, this.m);
   }
 
   private restore(): void {
@@ -419,7 +465,11 @@ export class Planting {
   }
 
   private flush(): void {
-    for (const m of this.dirty) m.instanceMatrix.needsUpdate = true;
+    for (const m of this.dirty) {
+      m.instanceMatrix.needsUpdate = true;
+      const p = this.proxies.get(m);
+      if (p) p.instanceMatrix.needsUpdate = true;
+    }
     this.dirty.clear();
   }
 
@@ -506,6 +556,7 @@ export class Planting {
         const off = 0.05 + r() * 0.12;
         const x = f.ax + tx * s + nx * off, z = f.az + tz * s + nz * off;
         const k = r();
+        if (nearViewpoint(x, z, 1.0)) continue;
         const cell = k < 0.6 ? LEAF.tuft : k < 0.85 ? LEAF.meadow : LEAF.fern;
         this.cardTuft(g, atlas, x, z, cell, cell === LEAF.tuft ? 0.2 + r() * 0.12 : 0.28 + r() * 0.12, cell === LEAF.meadow ? new THREE.Color(1, 1, 1) : srgb(0xc8d8b0), r);
       }

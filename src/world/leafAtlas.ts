@@ -492,7 +492,7 @@ function drawCell(p: Painter, id: number): void {
         c.rotate((k - 0.5) * 0.7);
         c.translate(-S / 2, 0);
         twig(p, { bend: (r() - 0.5) * 120, length: 420, leaves: 9, leafLen: [80, 120], shape: ivyShape,
-          style: { h: 100, s: 0.4, l: 0.2, dh: 8, dl: 0.05, vein: 0.6, gloss: 0.3 }, spread: 1.2, t0: 0.1, petiole: 0.4, width: 3 });
+          style: { h: 100, s: 0.4, l: 0.27, dh: 8, dl: 0.05, vein: 0.6, gloss: 0.3 }, spread: 1.2, t0: 0.1, petiole: 0.4, width: 3 });
         c.restore();
       }
       break;
@@ -544,7 +544,7 @@ const CELL_BG: Record<number, string> = {
   [LEAF.oak]: '#34481c', [LEAF.birch]: '#55702a', [LEAF.apple]: '#46602a', [LEAF.spruce]: '#1f3020',
   [LEAF.maple]: '#5a1d1c', [LEAF.box]: '#2a4219', [LEAF.laurel]: '#25401a', [LEAF.hydLeaf]: '#3d6424',
   [LEAF.hydBlue]: '#7080b8', [LEAF.rhodo]: '#2a4219', [LEAF.privet]: '#33501e', [LEAF.hydPink]: '#c88aa6',
-  [LEAF.fern]: '#3d5a22', [LEAF.ivy]: '#23381a', [LEAF.tuft]: '#4a6428', [LEAF.meadow]: '#4a6030',
+  [LEAF.fern]: '#3d5a22', [LEAF.ivy]: '#2f4a22', [LEAF.tuft]: '#4a6428', [LEAF.meadow]: '#4a6030',
   [LEAF.sycamore]: '#4a6a28', [LEAF.beech]: '#4a6a26', [LEAF.weeds]: '#4a6828', [LEAF.rose]: '#3a5022',
 };
 
