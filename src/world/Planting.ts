@@ -43,10 +43,13 @@ function stem(g: GeoBuilder, p0: V3, p1: V3, p2: V3, r0: number, r1: number, h: 
   return pts;
 }
 
+const _bT = new THREE.Vector3(), _bL = new THREE.Vector3(), _bR = new THREE.Vector3();
+
 /** a pointed leaf blade: base at p, direction d (unit), side s (unit), length, width, droop */
 function blade(g: GeoBuilder, p: V3, d: V3, s: V3, len: number, wid: number, droop: number, h: number, phase: number, col: THREE.Color, colTip?: THREE.Color, round = 0.5, segs = 2): void {
   const nrm = new THREE.Vector3().crossVectors(s, d).normalize();
-  if (nrm.y < 0) nrm.negate();
+  const flip = nrm.y < 0 ? -1 : 1;
+  const tan = _bT, nl = _bL, nr = _bR;
   const base = g.vertexCount;
   for (let i = 0; i <= segs; i++) {
     const t = i / segs;
@@ -56,9 +59,14 @@ function blade(g: GeoBuilder, p: V3, d: V3, s: V3, len: number, wid: number, dro
     g.setColor(c);
     g.setSway(bendW(cy, h), phase, -1, 0.5 * t);
     const fold = w * 0.25;
-    g.v(cx - s.x * w * 0.5, cy - s.y * w * 0.5 + fold, cz - s.z * w * 0.5, nrm.x, nrm.y, nrm.z, 0, t);
+    // normals follow the droop along the blade and the V-fold across it (rounded shading instead of flat paper)
+    tan.set(d.x, d.y - 2 * droop * t, d.z);
+    nrm.crossVectors(s, tan).normalize().multiplyScalar(flip);
+    nl.copy(nrm).addScaledVector(s, 0.4).normalize();
+    nr.copy(nrm).addScaledVector(s, -0.4).normalize();
+    g.v(cx - s.x * w * 0.5, cy - s.y * w * 0.5 + fold, cz - s.z * w * 0.5, nl.x, nl.y, nl.z, 0, t);
     g.v(cx, cy, cz, nrm.x, nrm.y, nrm.z, 0.5, t);
-    g.v(cx + s.x * w * 0.5, cy + s.y * w * 0.5 + fold, cz + s.z * w * 0.5, nrm.x, nrm.y, nrm.z, 1, t);
+    g.v(cx + s.x * w * 0.5, cy + s.y * w * 0.5 + fold, cz + s.z * w * 0.5, nr.x, nr.y, nr.z, 1, t);
   }
   for (let i = 0; i < segs; i++) {
     const a = base + i * 3;
@@ -210,7 +218,7 @@ function buildPlant(kind: PlantKind, seed: number): { geo: THREE.BufferGeometry;
         const p = V(Math.cos(a) * 0.04, 0.02, Math.sin(a) * 0.04);
         const stemTop = V(Math.cos(a) * 0.1, 0.12 + r() * 0.1, Math.sin(a) * 0.1);
         stem(g, p, V(p.x, stemTop.y * 0.6, p.z), stemTop, 0.004, 0.003, H, r(), c1);
-        blade(g, stemTop, V(Math.cos(a), up * 0.5, Math.sin(a)).normalize(), V(-Math.sin(a), 0, Math.cos(a)), 0.2 + r() * 0.05, 0.12, 0.35, H, r(), c1, c2, 0.45);
+        blade(g, stemTop, V(Math.cos(a), up * 0.5, Math.sin(a)).normalize(), V(-Math.sin(a), 0, Math.cos(a)), 0.2 + r() * 0.05, 0.13, 0.45, H, r(), c1, c2, 0.62, 5);
       }
       break;
     }
@@ -221,22 +229,42 @@ function buildPlant(kind: PlantKind, seed: number): { geo: THREE.BufferGeometry;
         const ring = k / 18;
         const up = 1.4 - ring * 1.1;
         const len = 0.08 + ring * 0.07;
-        blade(g, V(Math.cos(a) * 0.01, 0.01 + (1 - ring) * 0.03, Math.sin(a) * 0.01), V(Math.cos(a), up, Math.sin(a)).normalize(), V(-Math.sin(a), 0, Math.cos(a)), len, 0.1, 0.25, H, r(), srgb(0x8ab840), srgb(0xb0d060), 0.35);
+        blade(g, V(Math.cos(a) * 0.01, 0.01 + (1 - ring) * 0.03, Math.sin(a) * 0.01), V(Math.cos(a), up, Math.sin(a)).normalize(), V(-Math.sin(a), 0, Math.cos(a)), len, 0.1, 0.35, H, r(), srgb(0x8ab840), srgb(0xb0d060), 0.6, 3);
       }
       break;
     }
     case 'cabbage': {
       H = 0.26; R = 0.22;
       const c1 = srgb(0x6a8a80), c2 = srgb(0x8aa898);
-      g.setColor(c2);
-      g.setSway(0.3, r(), -1, 0);
-      const ball = new THREE.SphereGeometry(0.075, 12, 8);
-      g.addGeometry(ball, new THREE.Matrix4().makeScale(1, 0.85, 1).setPosition(0, 0.09, 0));
-      ball.dispose();
+      // a lumpy pale heart, cupped by a few broad wrapper leaves (a smooth sphere read as a plastic ball)
+      {
+        const ball = new THREE.SphereGeometry(0.072, 14, 10);
+        const pa = ball.getAttribute('position') as THREE.BufferAttribute;
+        const na = ball.getAttribute('normal') as THREE.BufferAttribute;
+        const v = new THREE.Vector3();
+        for (let i = 0; i < pa.count; i++) {
+          v.fromBufferAttribute(pa, i);
+          const n = Math.sin(v.x * 90 + 1.3) * Math.sin(v.z * 80 + 0.7) * Math.sin(v.y * 70 + 0.4);
+          const k = 1 + 0.06 * n;
+          pa.setXYZ(i, v.x * k, v.y * k, v.z * k);
+          // keep smooth (sphere) normals, slightly perturbed by the lumps
+          v.normalize();
+          na.setXYZ(i, v.x + 0.25 * n * v.z, v.y, v.z - 0.25 * n * v.x);
+        }
+        ball.normalizeNormals();
+        g.setColor(c2.clone().multiplyScalar(1.12));
+        g.setSway(0.3, r(), -1, 0);
+        g.addGeometry(ball, new THREE.Matrix4().makeScale(1, 0.85, 1).setPosition(0, 0.085, 0));
+        ball.dispose();
+      }
+      for (let k = 0; k < 5; k++) {
+        const a = (k / 5) * Math.PI * 2 + r() * 0.5;
+        blade(g, V(Math.cos(a) * 0.05, 0.015, Math.sin(a) * 0.05), V(Math.cos(a) * 0.42, 1, Math.sin(a) * 0.42).normalize(), V(-Math.sin(a), 0, Math.cos(a)), 0.15, 0.15, 0.2, H, r(), c1, c2, 0.6, 4);
+      }
       for (let k = 0; k < 11; k++) {
         const a = k * 2.4;
         const ring = k / 11;
-        blade(g, V(Math.cos(a) * 0.03, 0.03, Math.sin(a) * 0.03), V(Math.cos(a), 1.1 - ring * 0.8, Math.sin(a)).normalize(), V(-Math.sin(a), 0, Math.cos(a)), 0.13 + ring * 0.06, 0.14, 0.4, H, r(), c1, c2, 0.4);
+        blade(g, V(Math.cos(a) * 0.03, 0.03, Math.sin(a) * 0.03), V(Math.cos(a), 1.1 - ring * 0.8, Math.sin(a)).normalize(), V(-Math.sin(a), 0, Math.cos(a)), 0.13 + ring * 0.06, 0.14, 0.5, H, r(), c1, c2, 0.6, 3);
       }
       break;
     }
