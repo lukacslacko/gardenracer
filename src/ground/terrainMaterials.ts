@@ -9,9 +9,9 @@ import * as THREE from 'three';
 export const LAYER = { packed: 0, loose: 1, gravel: 2, lawn: 3, worn: 4, noise: 5 } as const;
 export const LAYER_COUNT = 6;
 /** World size (m) of one texture tile per layer. */
-export const LAYER_TILE = [1.0, 0.75, 0.6, 0.4, 0.5, 1.0];
+export const LAYER_TILE = [1.0, 0.75, 0.44, 0.4, 0.5, 1.0];
 /** Height (m) of a 0..1 height-channel step per layer, used to derive normals. */
-const LAYER_RELIEF = [0.0025, 0.007, 0.011, 0.006, 0.004, 0.001];
+export const LAYER_RELIEF = [0.0032, 0.007, 0.0085, 0.006, 0.004, 0.001];
 
 const VERT = /* glsl */ `
 in vec3 position;
@@ -155,9 +155,10 @@ Mat layerLoose(vec2 uv) {
   if (b2 + base * 0.5 + 0.03 * tex > h) { h = b2 + base * 0.5 + 0.03 * tex; inf = i2; lvl = 2.0; }
   if (b1 + base * 0.4 + 0.05 * tex > h) { h = b1 + base * 0.4 + 0.05 * tex; inf = i1; lvl = 3.0; }
   m.h = saturate(h);
-  vec3 dry = lin(vec3(0.45, 0.37, 0.29));
-  vec3 moist = lin(vec3(0.36, 0.285, 0.215));
-  vec3 fines = lin(vec3(0.32, 0.255, 0.195));
+  // loose dry crumbs are clearly lighter than tyre-packed soil (air voids, dry tops): berms and spray read light
+  vec3 dry = lin(vec3(0.53, 0.44, 0.345));
+  vec3 moist = lin(vec3(0.43, 0.345, 0.265));
+  vec3 fines = lin(vec3(0.38, 0.305, 0.235));
   vec3 c = lvl > 0.5 ? mix(moist, dry, 0.25 + 0.6 * inf.x) : fines;
   c = mix(c, lin(vec3(0.22, 0.17, 0.12)), lvl > 0.5 ? step(0.95, inf.x) * 0.7 : 0.0);  // humus bits
   c *= 0.9 + 0.14 * tex;
@@ -165,7 +166,7 @@ Mat layerLoose(vec2 uv) {
   c *= lvl > 0.5 ? mix(1.04, 0.85, inf.y * inf.y) : 0.9;
   m.albedo = c;
   m.rough = 0.92 + 0.06 * tex;
-  m.ao = lvl > 0.5 ? mix(1.0, 0.7, inf.y * inf.y) : mix(0.45, 0.75, saturate((base - 0.18) * 6.0));
+  m.ao = lvl > 0.5 ? mix(1.0, 0.8, inf.y * inf.y) : mix(0.6, 0.85, saturate((base - 0.18) * 6.0));
   return m;
 }
 
@@ -179,7 +180,10 @@ Mat layerPacked(vec2 uv) {
   vec4 ic;
   float cr = blobs(warp(uv, 12.0, 0.007, 58.0), 52.0, 59.0, 0.5, 0.3, 0.55, 0.08, 0.2, 1.0, ic);
   vec4 is;
-  float st = blobs(warp(uv, 24.0, 0.002, 61.0), 110.0, 54.0, 0.06, 0.22, 0.42, 0.3, 0.55, 0.4, is);
+  float st = blobs(warp(uv, 24.0, 0.002, 61.0), 110.0, 54.0, 0.11, 0.22, 0.42, 0.3, 0.55, 0.4, is);
+  // sand / grit grains (1-3 mm) pressed into the surface
+  vec4 ig;
+  float gr = blobs(uv, 180.0, 63.0, 0.4, 0.25, 0.45, 0.05, 0.14, 1.0, ig);
   vec4 vc = voronoiB(warp(uv, 8.0, 0.012, 57.0), 7.0, 53.0, 0.9);
   float crackMask = smoothstep(0.3, 0.55, fbm(uv, 3.0, 3, 55.0));
   float crack = (1.0 - smoothstep(0.0, 0.01, vc.x)) * crackMask;
@@ -197,6 +201,14 @@ Mat layerPacked(vec2 uv) {
     h = hb + cr;
     c *= mix(1.04, 0.95, ic.x);
   }
+  if (gr > 0.0 && hb + gr > h) {
+    h = hb + gr;
+    c *= ig.x < 0.3 ? 0.8 : (ig.x > 0.75 ? 1.22 : 1.06);
+    rough -= 0.06;
+  }
+  // dry dust on the micro-crests, damper soil in the dips: breaks up the smooth "clay" look
+  c *= mix(0.9, 1.1, smoothstep(0.36, 0.52, h));
+  rough += 0.08 * grain;
   if (st > 0.0 && hb + st > h) {
     h = hb + st;
     c = lin(mix(vec3(0.4, 0.36, 0.31), vec3(0.31, 0.27, 0.23), is.x)) * mix(1.0, 0.88, is.y * is.y);
@@ -211,7 +223,7 @@ Mat layerPacked(vec2 uv) {
   return m;
 }
 
-// ---- 2: gravel (tile 0.6 m): individual rounded stones over fines ------------------------------------
+// ---- 2: gravel (tile 0.44 m, ~1.2 cm stones): individual domed pebbles over fines -----------------------
 Mat layerGravel(vec2 uv) {
   Mat m;
   vec2 w = warp(uv, 20.0, 0.0035, 1.0);
@@ -221,9 +233,10 @@ Mat layerGravel(vec2 uv) {
   float gap = 0.05 + 0.11 * r.x;
   float present = step(0.07, r.y);
   float e = v.x - gap;
-  float stoneR = 0.28 + 0.22 * r.z;
+  // rounding radius ~ the stone's inscribed radius: domed pebbles (flat-topped plates read as crazy paving)
+  float stoneR = 0.36 + 0.16 * r.z;
   float te = saturate(e / stoneR);
-  float prof = sqrt(te * (2.0 - te)) * (1.0 - 0.3 * v.y * v.y);   // rounded rim, gently domed top
+  float prof = sqrt(te * (2.0 - te)) * (1.0 - 0.45 * v.y * v.y);
   float h1 = present * step(0.0, e) * (0.5 + 0.5 * r.w) * prof;
   // second, smaller stones under / between
   vec4 v2 = voronoiB(warp(uv, 30.0, 0.002, 4.0), 92.0, 5.0, 0.95);

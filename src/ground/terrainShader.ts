@@ -1,7 +1,9 @@
 // GLSL for the terrain: CDLOD vertex morph + height displacement (shared by the colour and shadow passes) and the
 // per-pixel ground material (injected into MeshStandardMaterial so three's lights, shadows, fog, env map apply).
 // Owner: terrain-render.
-import { GROUND_GLSL } from './GroundTextures';
+import { FENCE } from '../world/layout';
+import { GROUND_GLSL, WEAR_REF } from './GroundTextures';
+import { LAYER, LAYER_RELIEF } from './terrainMaterials';
 import { SURROUND_BLEND, SURROUND_GLSL } from './terrainSurround';
 
 /** Vertex-side declarations: ground sampling, surroundings, CDLOD morph. */
@@ -56,16 +58,20 @@ export const TERRAIN_VERTEX_MAIN = /* glsl */ `
 export const TERRAIN_FRAGMENT_PARS = /* glsl */ `
 ${GROUND_GLSL}
 ${SURROUND_GLSL}
+uniform vec3 uTerrainCam;
 uniform sampler2D uGroundDetailTex;
+uniform sampler2D uTerrainWearTex;    // R grassFlat, G wetness, B compaction rise, A loose change (GroundTextures)
 uniform highp sampler2DArray uMatA;
 uniform highp sampler2DArray uMatB;
 uniform float uTileInv[5];
 uniform vec4 uTerrainMisc;      // x: debug view, y: micro-normal strength, z: height-blend contrast, w: blend depth
 uniform vec4 uTerrainLook;      // x: albedo gain, y: wet darkening, z: cavity AO strength, w: stripe strength
+uniform float uTerrainPom;      // gravel parallax-occlusion strength (0 = off)
 varying vec2 vTerrainXZ;
 varying vec3 vTerrainN;
 varying float vTerrainLevel;
 varying float vTerrainMorphK;
+varying float vTerrainY;
 
 const mat2 TR_ROT = mat2(0.7986355, 0.6018150, -0.6018150, 0.7986355);
 
@@ -99,7 +105,7 @@ export const TERRAIN_FRAGMENT_MAIN = /* glsl */ `
   vec2 guv = groundUV(xz);
   float dOut = gardenOutsideDist(xz);
   vec4 S = texture2D(uSurfaceTex, guv);
-  vec4 S2 = texture2D(uSurfaceTex2, guv);
+  vec4 S2 = texture2D(uTerrainWearTex, guv);
   vec4 D = texture2D(uGroundDetailTex, guv);
   vec4 N1 = texture(uMatB, vec3(xz * (1.0 / 14.0), 5.0));
   vec4 N2 = texture(uMatB, vec3(xz * (1.0 / 3.3) + 0.5, 5.0));
@@ -112,7 +118,7 @@ export const TERRAIN_FRAGMENT_MAIN = /* glsl */ `
     float worn = smoothstep(0.68, 0.8, N3.r + (N2.a - 0.5) * 0.25) * smoothstep(2.0, 5.0, dOut);
     float gO = (1.0 - strip * 0.75) * (1.0 - worn * 0.6) * (0.9 + 0.1 * N1.g);
     vec4 So = vec4(gO, 0.0, (1.0 - gO) * 0.2, 0.4);
-    vec4 S2o = vec4(0.0, 0.5, 0.5, 0.14 + 0.1 * N1.r);
+    vec4 S2o = vec4(0.0, 0.14 + 0.1 * N1.r, 0.0, 0.5);
     vec3 nv = normalize(vTerrainN);
     vec4 Do = vec4(-nv.x / nv.y, -nv.z / nv.y, 0.0, 0.0);
     S = mix(So, S, inside);
@@ -124,18 +130,31 @@ export const TERRAIN_FRAGMENT_MAIN = /* glsl */ `
   float looseT = S.b * 0.03;
   float comp = S.a;
   float flatG = S2.r;
-  float wet = S2.a;
+  float wet = S2.g;
   float dig = D.z;
   float cav = D.w;
 
+  // ---- driving wear, measured against the untouched garden (absolute packing / loose depth vary by area)
+  // press: the first passes squeeze the crumbly top layer flat (loose soil drops by mm) -> smooth darker bands
+  // wear:  repeated passes keep packing the line (compaction above pristine) -> dark, dense, faintly polished
+  // piled: loosened / thrown soil above pristine (berms, spray, wheelspin scoops) -> light, dry, rough crumbs
+  float dComp = S2.b * ${WEAR_REF.comp.toFixed(3)};
+  float dLoose = (S2.a - 0.5) * ${(2 * WEAR_REF.loose).toFixed(4)};
+  float press = max(smoothstep(0.0005, 0.0026, -dLoose), smoothstep(0.012, 0.07, dComp));
+  float wear = smoothstep(0.03, 0.3, dComp);
+  float piled = smoothstep(0.0006, 0.006, dLoose);
+
   // ---- layer weights from the simulated surface state
-  float wGrav = smoothstep(0.0008, 0.013, gravelT);
+  // gravel shows soil between the stones as it thins (pristine ~26-35 mm, ruts ~15 mm, scattered < 5 mm)
+  float wGrav = smoothstep(0.003, 0.025, gravelT);
   float lawn = smoothstep(0.55, 0.95, grass);
   float worn = smoothstep(0.03, 0.45, grass) * (1.0 - lawn);
   float soil = max(1.0 - lawn - worn, 0.0);
-  float looseAmt = smoothstep(0.0015, 0.012, looseT);
+  // tyres press the crumbly top into the packed layer
+  float looseAmt = smoothstep(0.0015, 0.012, looseT) * (1.0 - press);
+  looseAmt = max(looseAmt, piled);
   looseAmt = max(looseAmt, clamp(dig / 0.012, 0.0, 1.0) * 0.8);
-  looseAmt *= 1.0 - 0.6 * smoothstep(0.5, 1.0, comp);
+  looseAmt *= 1.0 - 0.6 * smoothstep(0.5, 1.0, comp) * (1.0 - piled);
   float keep = 1.0 - wGrav;
   if (uTerrainMisc.x > 8.5) { wGrav = 0.0; lawn = 0.0; worn = 0.0; soil = 0.0; keep = 0.0; }
   float wl[5];
@@ -145,8 +164,54 @@ export const TERRAIN_FRAGMENT_MAIN = /* glsl */ `
   wl[3] = lawn * keep;
   wl[4] = worn * keep;
 
-  // ---- sample active layers, height-blend
   float mask = N2.b * 0.6 + N1.a * 0.4;
+
+  // ---- parallax occlusion on gravel near the camera: at RC-car eye height the stones must hide the gaps
+  // between them (a flat texture reads as crazy paving). Marches the gravel height along the view ray (the
+  // dominant one of terrainSampleLayer's two taps, one fetch per step); every layer is then sampled at the found
+  // point. Faded out by 2.8 m and with the gravel weight.
+  vec2 lxz = xz;
+  if (wGrav > 0.05 && uTerrainPom > 0.0 && uTerrainMisc.x < 8.5) {
+    vec3 Vw = uTerrainCam - vec3(xz.x, vTerrainY, xz.y);
+    float vd = length(Vw);
+    float pomK = min(uTerrainPom, 1.0) * wGrav * (1.0 - smoothstep(1.2, 2.8, vd));
+    if (pomK > 0.02) {
+      Vw /= vd;
+      // xz shift per unit of layer height (h 0..1 spans the layer relief)
+      vec2 dirH = Vw.xz / max(Vw.y, 0.12) * (${(LAYER_RELIEF[LAYER.gravel] * 0.85).toFixed(5)} * pomK);
+      const float HREF = 0.45;   // the rasterised surface sits at this layer height
+      const float GL = ${LAYER.gravel.toFixed(1)};
+      float inv = uTileInv[${LAYER.gravel}];
+      // the tap's uv is affine in xz: uv(xz + dirH * k) = uv0 + duv * k
+      vec2 uv0, duv, gx, gy;
+      if (mask < 0.5) {
+        uv0 = xz * inv + vec2(0.137, 0.71) * GL;
+        duv = dirH * inv; gx = dxz * inv; gy = dyz * inv;
+      } else {
+        float s2 = inv * 0.578;
+        uv0 = (TR_ROT * xz) * s2 + vec2(0.43, 0.29) + vec2(0.31, 0.17) * GL;
+        duv = (TR_ROT * dirH) * s2; gx = (TR_ROT * dxz) * s2; gy = (TR_ROT * dyz) * s2;
+      }
+      float nSteps = floor(mix(10.0, 4.0, smoothstep(0.15, 0.6, Vw.y)));
+      float ds = 1.0 / nSteps;
+      // linear search from the top of the relief down, then one secant step between the bracketing levels
+      float sA = 1.0, dA = -1.0;   // last level above the surface and (height - level) there (< 0)
+      for (int i = 0; i <= 10; i++) {
+        float sl = 1.0 - float(i) * ds;
+        float d = textureGrad(uMatA, vec3(uv0 + duv * (sl - HREF), GL), gx, gy).a - sl;
+        if (d >= 0.0) {
+          float sHit = i == 0 ? sl : mix(sA, sl, -dA / max(d - dA, 1e-4));
+          lxz = xz + dirH * (sHit - HREF);
+          break;
+        }
+        sA = sl;
+        dA = d;
+        if (sl <= 0.0) break;
+      }
+    }
+  }
+
+  // ---- sample active layers, height-blend
   vec4 la[5];
   vec4 lb[5];
   float sc[5];
@@ -156,7 +221,7 @@ export const TERRAIN_FRAGMENT_MAIN = /* glsl */ `
     la[L] = vec4(0.0);
     lb[L] = vec4(0.5, 0.5, 1.0, 1.0);
     if (wl[L] < 0.004) continue;
-    terrainSampleLayer(L, xz, dxz, dyz, mask, la[L], lb[L]);
+    terrainSampleLayer(L, lxz, dxz, dyz, mask, la[L], lb[L]);
     sc[L] = wl[L] + la[L].a * uTerrainMisc.z * min(wl[L] * 3.0, 1.0);
     smax = max(smax, sc[L]);
   }
@@ -199,15 +264,24 @@ export const TERRAIN_FRAGMENT_MAIN = /* glsl */ `
   // flattened grass shows lighter, yellower, slightly glossy blade backs
   albedo = mix(albedo, albedo * vec3(1.32, 1.24, 0.86), flatG * lawnW * 0.75);
   rough -= flatG * lawnW * 0.12;
-  // compaction: the driving line darkens and polishes. Pristine garden soil is at most ~0.6 compacted, so the
-  // extra response above that makes repeatedly driven lines read from the chase / standing / top cameras.
-  float drive = smoothstep(0.6, 0.98, comp) * soilW * (1.0 - looseAmt);
-  albedo *= 1.0 - 0.07 * comp * soilW - 0.13 * drive;
-  rough -= 0.06 * comp * soilW * (1.0 - looseAmt) + 0.16 * drive;
-  tSpec += 0.08 * comp * soilW * (1.0 - looseAmt) + 0.1 * drive;
+  // compaction: packed soil is a little darker and smoother than crumbly soil
+  albedo *= 1.0 - 0.07 * comp * soilW;
+  rough -= 0.06 * comp * soilW * (1.0 - looseAmt);
+  tSpec += 0.08 * comp * soilW * (1.0 - looseAmt);
+  // the driving line (relative to the untouched ground, so it reads from the first pass on): pressed bands are
+  // smoother and darker; a line packed by many passes is clearly darker, dense and dully polished. Loosened and
+  // thrown soil dries out lighter and rougher, so lanes + berms read as a two-tone band from the standing cameras.
+  float pressS = press * soilW;
+  float wearS = wear * soilW;
+  float piledS = piled * soilW * (1.0 - pressS);
+  albedo *= (1.0 - 0.17 * pressS - 0.22 * wearS) * (1.0 + 0.12 * piledS);
+  rough += -0.1 * pressS - 0.14 * wearS + 0.05 * piledS;
+  tSpec += 0.02 * pressS + 0.06 * wearS - 0.05 * piledS;
   // dug below the pristine surface: subsoil is darker, redder and holds moisture
-  float dug = smoothstep(0.004, 0.03, -dig) * keep * (1.0 - lawnW);
+  float dug = smoothstep(0.002, 0.025, -dig) * keep * (1.0 - lawnW);
   albedo *= mix(vec3(1.0), vec3(0.94, 0.9, 0.87), dug);
+  // gravel ruts: stones pushed down and aside, dusty fines churned up between them, shadowed floors
+  albedo *= 1.0 - 0.2 * smoothstep(0.003, 0.018, -dig) * wGrav;
   wet = clamp(wet + dug * wet * 0.5, 0.0, 1.0);
 
   // ---- wetness: darker, glossier, smoother mud; water pools in rut floors
@@ -221,7 +295,7 @@ export const TERRAIN_FRAGMENT_MAIN = /* glsl */ `
   float wetRough = mix(0.55, 0.36, smoothstep(0.6, 1.0, wet));
   rough = mix(rough, min(rough, wetRough), wetS * mix(1.0, 0.4, lawnW));
   // pressed driving lines are smoother; wet soil slumps
-  float microK = (1.0 - 0.6 * wetS * keep * (1.0 - lawnW)) * (1.0 - 0.35 * drive);
+  float microK = (1.0 - 0.6 * wetS * keep * (1.0 - lawnW)) * (1.0 - 0.4 * pressS - 0.25 * wearS);
   // standing water only where it is very wet AND locally concave (rut floors, tyre scoops), filling the
   // micro-relief from the bottom up
   float pool = smoothstep(0.7, 0.98, wet) * clamp(-cav / 0.003 - dig / 0.08, 0.0, 1.0);
@@ -271,6 +345,8 @@ export const TERRAIN_FRAGMENT_MAIN = /* glsl */ `
       tAlbedo = vec3(tAO);
     } else if (dbg == 7) {
       tAlbedo = vec3(clamp(-dig / 0.03, 0.0, 1.0), clamp(dig / 0.015, 0.0, 1.0), clamp(-cav / 0.01, 0.0, 1.0));
+    } else if (dbg == 8) {
+      tAlbedo = vec3(press, wear, piled);
     }
   }
   diffuseColor.rgb = tAlbedo;
@@ -281,6 +357,20 @@ export const TERRAIN_AO_FRAGMENT = /* glsl */ `
     float dotNVao = saturate(dot(geometryNormal, geometryViewDir));
     reflectedLight.indirectDiffuse *= tAO;
     float specOcc = saturate(pow(dotNVao + tAO, exp2(-16.0 * material.roughness - 1.0)) - 1.0 + tAO);
+    // skyline occlusion: the env map is open sky, but the garden is walled in (fence along the grid edge, the
+    // hedges, trees and houses beyond). Reflection rays below that skyline see dark wood and foliage, not sky;
+    // without this, wet / glossy ground mirrors bright sky (a pale halo round the puddle at dusk) where the
+    // planar water next to it shows dark trees.
+    vec3 Rw = reflect(-geometryViewDir, normal) * mat3(viewMatrix);   // view -> world (rotation only)
+    float rl = max(length(Rw.xz), 1e-4);
+    vec2 dh = Rw.xz / rl;
+    vec2 sgn = step(0.0, dh) * 2.0 - 1.0;
+    vec2 tt = (uGroundMin + uGroundSize * step(0.0, dh) - vTerrainXZ) / (sgn * max(abs(dh), vec2(1e-3)));
+    float tf = max(min(tt.x, tt.y), 0.05);
+    tf = mix(tf, 40.0, step(0.001, gardenOutsideDist(vTerrainXZ)));
+    float skyTan = max(${FENCE[0].height.toFixed(2)} / tf, 6.0 / (tf + 12.0));
+    float sw = 0.05 + 0.4 * material.roughness * material.roughness;
+    specOcc *= mix(0.22, 1.0, smoothstep(skyTan - sw, skyTan + sw, Rw.y / rl));
     reflectedLight.indirectSpecular *= specOcc;
     // micro-shadowing: crevices also lose some direct light
     float micro = mix(1.0, tAO, 0.55);
