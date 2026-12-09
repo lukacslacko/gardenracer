@@ -344,7 +344,11 @@ const VERT_MAIN = /* glsl */ `
   // pressed blades form a mat: our blade count is ~10x below a real lawn's, so widen them to hide the soil
   float gMatW = 1.0 + 1.2 * gFlat * smoothstep(0.5, 1.2, gTheta) * (1.0 - gLeafy);
   vec3 gPos = gSpine + gSv * (gSide * 0.5 * gW * gWp * gMatW);
-  vec3 objectNormal = normalize(cross(gTan, gSv));
+  // must match the winding: rows go (left, right, next left), so the CCW front face's normal is Sv x Tan.
+  // (three flips the normal of DoubleSide back faces by gl_FrontFacing; with the opposite sign every blade
+  // was shaded with a normal facing away from the viewer: front light lit nothing but the translucency term
+  // and back light lit the blades' visible side)
+  vec3 objectNormal = normalize(cross(gSv, gTan));
   // daisy head: a disc on top of the stalk facing up, tilted toward the viewer by 15-40 degrees (a camera-
   // facing disc reads as a lollipop from the low cameras). Its rows form a hexagon: back row, front row,
   // front point (fewer rows at coarse LODs). vec2(gDiscV, gDiscU) are disc coordinates for the fragment stage.
@@ -397,8 +401,8 @@ const VERT_MAIN = /* glsl */ `
   float gAway = dot(gFdir, -gToCam);
   float gSheen = gFlat * uLook.y;
   float gLie = gSheen * smoothstep(0.5, 1.2, gTheta);
-  gCol = gCol * (1.0 + gSheen * (0.02 + 0.14 * gAway)) + gSheen * (0.3 + 0.7 * max(gAway, 0.0)) * vec3(0.024, 0.03, 0.032);
-  gCol = mix(gCol, vec3(dot(gCol, vec3(0.3, 0.55, 0.15))), 0.22 * gLie);
+  gCol = gCol * (1.0 + gSheen * (0.0 + 0.12 * gAway)) + gSheen * (0.2 + 0.4 * max(gAway, 0.0)) * vec3(0.016, 0.024, 0.018);
+  gCol = mix(gCol, vec3(dot(gCol, vec3(0.3, 0.55, 0.15))), 0.08 * gLie);
   float gAoMin = mix(0.3, 0.75, max(gFlat, 1.0 - smoothstep(0.2, 0.9, gCover)));
   gAoMin = mix(gAoMin, 0.65, gLeafy);
   float gAo = mix(mix(1.0, gAoMin, uLook.z), 1.0, pow(gT, 0.75));
@@ -408,7 +412,7 @@ const VERT_MAIN = /* glsl */ `
   vGrassCol = gCol;
   // roughness: blades 0.5 (wet 0.28; pressed blades show a glossier sheen when seen along their lay),
   // clover 0.66 (a lower value mirrors the blue sky and turns the leaves teal), daisies 0.55
-  float gRough = mix(0.5, 0.28, gWet) - 0.12 * gLie * max(gAway, 0.0);
+  float gRough = mix(0.5, 0.28, gWet) - 0.06 * gLie * max(gAway, 0.0);
   gRough = mix(gRough, 0.66, gClover);
   gRough = mix(gRough, 0.55, gFlower);
   vGrassB = vec4(gRough, uLook.x * mix(0.45, 1.0, gT) * mix(1.0, 0.6, gLeafy) * (1.0 - gDust), mix(gFar, 0.25 * gHead, gFlower), 0.0);
@@ -433,7 +437,7 @@ void RE_Direct_Grass( const in IncidentLight directLight, const in vec3 geometry
   float fwd = vl * vl;
   fwd *= fwd * vl;
   vec3 tint = material.diffuseColor * vec3( 1.0, 1.4, 0.45 ) + vec3( 0.004, 0.01, 0.0 );
-  reflectedLight.directDiffuse += directLight.color * tint * ( back * 0.22 + fwd * 0.5 * ( 1.0 - 0.5 * abs( nl ) ) ) * vGrassB.y;
+  reflectedLight.directDiffuse += directLight.color * tint * ( back * 0.75 + fwd * 0.6 * ( 1.0 - 0.5 * abs( nl ) ) ) * vGrassB.y;
 }
 #undef RE_Direct
 #define RE_Direct RE_Direct_Grass
