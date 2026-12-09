@@ -20,8 +20,9 @@
 //   it reloads the stored garden but keeps the 32 cm tiles it worked itself since its last sync (TileTracker
 //   .changed), then saves the union. A stale tab re-syncs (merge) as soon as it is visible (announcement while
 //   visible, or the stored stamp checked when the tab becomes visible again), so an old background tab that is
-//   brought back picks up the garden dug in another tab before the player drives on. The synchronous page-hide
-//   save is skipped while stale (it cannot read first); a stale tab then saves through the merging async path.
+//   brought back picks up the garden dug in another tab before the player drives on. The synchronous save on a
+//   tab switch reads the stamp in its own write transaction too (refused → merge when visible again); only a page
+//   that is unloading writes unchecked, and not at all while it knows it is stale.
 // * Fails gracefully: without IndexedDB (private mode, file://, quota) everything resolves quietly and the game
 //   simply starts with a fresh garden.
 import { bus } from '../core/events';
@@ -189,28 +190,36 @@ export class GroundPersistence {
   }
 
   /**
-   * Write the garden (`rec`, or delete it when null) and its meta in one transaction. `check`: only if the stored
-   * garden is still the one this tab is synced with (read inside the same transaction, so no other tab can write in
-   * between); resolves 'conflict' otherwise. `commit` asks IndexedDB to commit right away (page hide: the put is
-   * issued synchronously, before this call returns).
+   * Write the garden (`rec`, or delete it when null) and its meta in one transaction. `expect` (unless null): only if
+   * the stored garden is still that one (stamp read inside the same transaction, so no other tab can write in
+   * between; a garden last written by this tab also passes); resolves 'conflict' otherwise. `commit` asks IndexedDB
+   * to commit as soon as the put is issued (page hide). Unchecked, the put is issued synchronously, before this call
+   * returns (unload: callbacks may never run).
    */
-  private write(db: IDBDatabase, rec: SaveRecord | null, meta: SaveMeta, check: boolean, commit = false): Promise<'ok' | 'conflict' | 'error'> {
+  private write(
+    db: IDBDatabase, rec: SaveRecord | null, meta: SaveMeta, expect: string | null, commit = false,
+  ): Promise<'ok' | 'conflict' | 'error'> {
     return new Promise((resolve) => {
       let conflict = false;
       try {
         const tx = db.transaction(STORE, 'readwrite', { durability: 'relaxed' });
         const st = tx.objectStore(STORE);
+        const done = () => {
+          if (commit && typeof tx.commit === 'function') tx.commit();
+        };
         const put = () => {
           if (rec) st.put(rec, this.key);
           else st.delete(this.key);
           st.put(meta, this.metaKey);
+          done();
         };
-        if (check) {
+        if (expect !== null) {
           const g = st.get(this.metaKey);
           g.onsuccess = () => {
             const cur = g.result as SaveMeta | undefined;
-            if (cur && typeof cur.stamp === 'string' && cur.stamp !== this.syncedStamp && cur.writer !== this.tabId) {
+            if (cur && typeof cur.stamp === 'string' && cur.stamp !== expect && cur.writer !== this.tabId) {
               conflict = true;
+              done();
               return;
             }
             put();
@@ -219,7 +228,6 @@ export class GroundPersistence {
         tx.oncomplete = () => resolve(conflict ? 'conflict' : 'ok');
         tx.onabort = () => resolve('error');
         tx.onerror = () => resolve('error');
-        if (commit && typeof tx.commit === 'function') tx.commit();
       } catch {
         resolve('error');
       }
@@ -294,8 +302,13 @@ export class GroundPersistence {
    * garden). A regular save already running is returned instead of starting a second one.
    */
   save(urgent = false): Promise<void> {
+    return this.saveNow(urgent, false);
+  }
+
+  /** `unload`: the page is going away (pagehide) — the write is issued unchecked (no callback may ever run). */
+  private saveNow(urgent: boolean, unload: boolean): Promise<void> {
     if (urgent) {
-      const p = this.stale ? null : this.saveSync();
+      const p = this.stale ? null : this.saveSync(!unload);
       if (p) return p;
       // database not open yet, or another tab saved meanwhile (merge first): best effort, unsliced
       this.urgent = true;
@@ -328,7 +341,7 @@ export class GroundPersistence {
           const rec: SaveRecord = {
             fp: this.fingerprint(), savedAt, compressed: packed !== null, data: packed ?? raw.buffer, stamp,
           };
-          const res = await this.write(db, rec, { stamp, savedAt, writer: this.tabId }, true);
+          const res = await this.write(db, rec, { stamp, savedAt, writer: this.tabId }, this.syncedStamp);
           if (res !== 'ok') {
             this.giveBack(flags);
             if (res === 'error') return;
@@ -361,10 +374,13 @@ export class GroundPersistence {
   }
 
   /**
-   * Synchronous snapshot + put (page hide / unload). Returns null when the database is not open yet. The returned
+   * Synchronous snapshot + write (page hide / unload). Returns null when the database is not open yet. The returned
    * promise resolves when IndexedDB confirmed the write (the page may be gone by then — the data was handed over).
+   * `checked`: the stored stamp is compared inside the write transaction (tab switch: the page lives on, so the put
+   * can follow the read); on a conflict nothing is written and the tab merges when it is visible again. Unchecked
+   * (unload) the put is issued right away.
    */
-  private saveSync(): Promise<void> | null {
+  private saveSync(checked: boolean): Promise<void> | null {
     const db = this.dbHandle;
     if (!db) return null;
     const t0 = performance.now();
@@ -388,12 +404,16 @@ export class GroundPersistence {
     this.syncedStamp = stamp;
     this.lastSaveAt = performance.now();
     this.drivenSinceSave = false;
-    return this.write(db, rec, { stamp, savedAt, writer: this.tabId }, false, true).then((ok) => {
+    return this.write(db, rec, { stamp, savedAt, writer: this.tabId }, checked ? prevStamp : null, true).then((ok) => {
       if (ok !== 'ok') {
-        // not written: let the next autosave retry
+        // not written: let the next autosave retry (after merging, if another tab saved meanwhile)
         this.giveBack(flags);
         if (this.syncedStamp === stamp) this.syncedStamp = prevStamp;
         if (gen === this.generation && this.savedVersion === version) this.savedVersion = -1;
+        if (ok === 'conflict') {
+          this.stats.conflicts++;
+          this.stale = true;
+        }
         return;
       }
       this.inFlight.delete(flags);
@@ -419,7 +439,7 @@ export class GroundPersistence {
     this.stale = false;
     const db = await this.openDb();
     if (!db) return;
-    const ok = await this.write(db, null, { stamp, savedAt: Date.now(), writer: this.tabId, cleared: true }, false);
+    const ok = await this.write(db, null, { stamp, savedAt: Date.now(), writer: this.tabId, cleared: true }, null);
     if (ok === 'ok') this.announce(stamp);
   }
 
@@ -527,7 +547,9 @@ export class GroundPersistence {
     else void this.checkStored();
   };
 
-  private readonly onPageHide = (): void => this.maybeSave(true);
+  private readonly onPageHide = (): void => {
+    if (this.ground.version !== this.savedVersion) void this.saveNow(true, true);
+  };
 
   /** Another tab announced a save: our garden is out of date (merged right away while this tab is visible). */
   private readonly onMessage = (e: MessageEvent): void => {
