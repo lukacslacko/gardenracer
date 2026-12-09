@@ -49,6 +49,19 @@ const MIN_STAY_S = 2;
 const POOL_R = 4.6;
 const POOL_LIFT = 0.07;
 /**
+ * Decal gain: the analytic irradiance ratio assumes flat, horizontal ground; the real light also hits upright blades,
+ * plants and posts from the side (more light far out in the pool), with normal maps and translucency. Fitted per lamp
+ * (its surroundings: dirt, lawn, flower bed) so a pool keeps its mean brightness when its real light hands over to the
+ * decal and back: night, top view of each lamp, mean linear luminance with the real light (shadowed and unshadowed
+ * slot) vs. the decal, bisected on the gain. Measured mismatch at gain 1 was -8 % .. +2 %; after the fit within 1 %.
+ */
+const POOL_GAIN = 1;
+const POOL_GAIN_BY_LAMP: Record<string, number> = {
+  'lamp-1': 1.077, 'lamp-2': 0.995, 'lamp-3': 1.086, 'lamp-4': 0.978, 'lamp-5': 1.095, 'lamp-6': 1.17,
+};
+/** score bonus that keeps a real light on the lamp it serves while that lamp is in view (fewer visible hand-overs) */
+const HOLD_IN_VIEW = 22;
+/**
  * The ambient irradiance the decal divides by: the hemisphere light is only the lighting module's extra fill (0.3x the
  * sky irradiance); the environment map supplies the physical sky light (1x), i.e. this multiple of the hemisphere.
  */
@@ -87,6 +100,8 @@ interface LampState {
   leanX: number; leanZ: number;
   /** real-light slot currently serving this lamp (-1: the pool decal stands in) */
   slot: number;
+  /** pool decal gain fitted to this lamp's surroundings (POOL_GAIN_BY_LAMP) */
+  gain: number;
 }
 
 interface LightSlot {
@@ -286,6 +301,8 @@ export class Lamps {
   private readonly tmp2 = new THREE.Vector3();
   /** number of shadow-casting lamp lights (quality dependent) */
   readonly nShadow: number;
+  /** decal strength relative to the analytic irradiance (calibrated against the real SpotLight's pool, see POOL_GAIN) */
+  poolGain = POOL_GAIN;
   private readonly score: Float32Array;
   private readonly order: Int32Array;
   private readonly want: Uint8Array;
@@ -366,7 +383,7 @@ export class Lamps {
       // garden lamps with dusk sensors: on between sunset and civil twilight, staggered (and a flicker when starting)
       this.lamps.push({
         o, group, bulbMat, glassMat, threshold: 0.05 + r() * 0.08, on: 0, flicker: 0, b: 0,
-        wx: 0, wz: 0, vx: 0, vz: 0, wob: false, leanX, leanZ, slot: -1,
+        wx: 0, wz: 0, vx: 0, vz: 0, wob: false, leanX, leanZ, slot: -1, gain: POOL_GAIN_BY_LAMP[o.id] ?? 1.05,
       });
     }
     const n = this.lamps.length;
@@ -608,9 +625,11 @@ export class Lamps {
       let s = Math.max(0, 9 - dc * (1 - 0.4 * smoothstep(0.5, 0.95, ahead))) * 9;
       this.sphere.center.set(l.o.x + l.leanX, l.group.position.y + 0.4, l.o.z + l.leanZ);
       // prominent in view (a lamp right next to a spectator matters as much as one the car is passing)
-      if (this.frustum.intersectsSphere(this.sphere)) s += 48 / (1 + 0.2 * this.sphere.center.distanceTo(this.camPos));
-      // hysteresis: a lamp that has a light keeps it unless another clearly matters more
-      if (l.slot >= 0) s += 10;
+      const inView = this.frustum.intersectsSphere(this.sphere);
+      if (inView) s += 48 / (1 + 0.2 * this.sphere.center.distanceTo(this.camPos));
+      // hysteresis: a lamp that has a light keeps it unless another clearly matters more; more so while it is in view
+      // (a hand-over there shows: the decal has no shadows)
+      if (l.slot >= 0) s += inView ? HOLD_IN_VIEW : 10;
       for (let j = 0; j < K; j++) if (this.slots[j].target === i) s += 6;
       if (l.b < 0.01 && l.on < 0.01) s -= 1000;
       this.score[i] = s;
@@ -768,7 +787,7 @@ export class Lamps {
       const real = l.slot >= 0 ? smoothstep(0, 1, this.slots[l.slot].w) : 0;
       this.lampLightPos(l, this.tmp, this.tmp2);
       const P = this.poolU[i];
-      P.set(this.tmp.x, this.tmp.y, this.tmp.z, LAMP_CANDELA * l.b * (1 - real));
+      P.set(this.tmp.x, this.tmp.y, this.tmp.z, LAMP_CANDELA * this.poolGain * l.gain * l.b * (1 - real));
       if (P.w < 1e-3) P.w = 0;
       this.tmp2.sub(this.tmp).normalize();
       this.axisU[i].set(this.tmp2.x, this.tmp2.y, this.tmp2.z, 0);
