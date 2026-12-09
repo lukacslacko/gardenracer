@@ -9,16 +9,28 @@ and race timed laps.
 Stack: Vite + TypeScript (strict) + three.js r187 (WebGL2, `WebGLRenderer`). No runtime network assets: all
 textures/geometry/audio are generated procedurally at startup (small generated files under `public/` are OK).
 
+## Gardens (built-in and custom)
+
+`src/world/gardenDef.ts` defines custom gardens (size, painted lawn/dirt/gravel grid at 10 cm, puddles, fence
+lamps, bumpiness) and their localStorage store. `main.ts` picks the garden (saved choice, `?garden=<id>`, or the
+test hook `?demoGarden=WxD`), calls `configureWorld(width, depth)` and only then dynamically imports the game, so
+every module evaluates `WORLD`, `GRID` and `layout.ts` for that garden. `layout.ts` builds either the authored back
+garden or the custom one (`IS_CUSTOM_GARDEN`, `GARDEN_ID`, `GARDEN_NAME`, `PLAY_AREA`); feature areas that only
+exist in the authored garden (flower bed, veg patch, patio, jump, gravel path) are "nowhere" in custom gardens.
+Tracks (`TrackStore`) and ground saves (`Persistence`) are stored per garden. The Garden Designer UI lives in
+`src/designer/` and must not import three.js or `layout.ts`; playing a garden reloads the page.
+
 ## Conventions
 
-- Units: metres, seconds, kg, radians, Newtons. **Y is up.** Garden: x ∈ [-14, 14] (east +), z ∈ [-10, 10] (south +).
+- Units: metres, seconds, kg, radians, Newtons. **Y is up.** Garden centred on the origin: x ∈ [WORLD.minX, WORLD.maxX]
+  (east +), z ∈ [WORLD.minZ, WORLD.maxZ] (south +); the authored back garden is 28 × 20 m.
   On the 2D map, +x is right and +z is down.
 - Car (chassis) frame: **+X right, +Y up, −Z forward**, origin = centre of mass. Yaw ψ about +Y: forward =
   (−sin ψ, 0, −cos ψ). Wheel order everywhere: 0 FL, 1 FR, 2 RL, 3 RR.
 - Steering: `ControlInput.steer` + = right; `WheelState.steer` (rad) + = wheel turned right → wheel pivot
   `rotation.y = -steer`. Rolling forward = `spin` increasing → spinner `rotation.x = -spin`.
 - Ground lateral axis for a heading (fx, fz): right = (−fz, fx).
-- Ground grid: `GRID` in `src/core/config.ts` — 2 cm cells, 1400 × 1000. Cell (i, j) centre at
+- Ground grid: `GRID` in `src/core/config.ts` — 2 cm cells (1400 × 1000 for the back garden, up to 2500 × 2000). Cell (i, j) centre at
   `x = minX + (i+0.5)*cell`, `z = minZ + (j+0.5)*cell`, index `k = j*nx + i`. GPU textures use the same layout
   (texel (i,j) ↔ cell (i,j), uv = ((x−minX)/width, (z−minZ)/depth), no flipY, linear filtering).
 - Fixed simulation tick: `TICK_DT = 1/120 s`. Physics may substep internally.

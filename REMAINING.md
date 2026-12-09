@@ -60,6 +60,16 @@ Below: what is still open, roughly by priority. Area names refer to the module m
   `ground-rut-guidance.js`); `src/vehicle/physicsTests.ts` and `src/game/inputTests.ts` ship in the bundle only when
   imported (they are dev tools).
 
+## Custom gardens / car setup (added after round 1)
+
+- Large custom gardens are memory-heavy (50 × 40 m ≈ 480 MB JS heap, ~4 s load) because the ground keeps ~15
+  float fields per 2 cm cell; a coarser grid or Uint16 fields for big gardens would halve that.
+- Custom gardens have no trees, so night riding relies on fence lamps + headlights; the middle of a very large
+  garden stays dark. A "lamp posts on a grid" option or a moon-brightness boost could help.
+- The designer cannot place jumps/mounds or obstacles yet (deliberately obstacle-free for now).
+- The car setup's acceleration slider is an ESC current limit (gentle launch, same top speed); top speed is
+  calibrated on flat ground (TOP_SPEED_CAL in VehiclePhysics.ts) and reads a little lower uphill / on gravel.
+
 ## Ideas not started
 
 - Session lap history beyond the HUD list, per-track leaderboards, sharing tracks by link.

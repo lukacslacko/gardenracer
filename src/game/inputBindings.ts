@@ -6,6 +6,7 @@ export type GameAction =
   | 'reset'         // respawn car upright (R)
   | 'dayNight'      // toggle day/night (N)
   | 'map'           // open/close track editor (M)
+  | 'garden'        // open/close the garden designer (G)
   | 'headlights'    // toggle car lights (L)
   | 'pause'         // (P / Esc)
   | 'help'          // (H / F1)
@@ -20,6 +21,7 @@ export const KEY_ACTIONS: Readonly<Record<string, GameAction>> = {
   KeyR: 'reset',
   KeyN: 'dayNight',
   KeyM: 'map',
+  KeyG: 'garden',
   KeyL: 'headlights',
   KeyP: 'pause',
   Escape: 'pause',
@@ -100,6 +102,7 @@ export const KEYBOARD_HELP: HelpSection[] = [
     title: 'Race & garden',
     rows: [
       { keys: ['M'], label: 'Track editor — draw gates' },
+      { keys: ['G'], label: 'Garden designer — paint your own' },
       { keys: ['T'], label: 'Restart lap' },
       { keys: ['P', 'Esc'], label: 'Pause' },
       { keys: ['K'], label: 'Mute' },

@@ -5,6 +5,7 @@ import { GAMEPAD_HELP, KEYBOARD_HELP, type GameAction } from '../game/inputBindi
 import type { ConfirmRequest } from './bridge';
 import { button, esc, h, kbds } from './dom';
 import { ICONS } from './icons';
+import { GARDEN_NAME } from '../world/layout';
 import { CAR_LIMITS, CAR_PRESETS, saveSettings, settings, setFlag, type CarSetup } from './settings';
 
 export type ModalKind = 'help' | 'settings' | 'confirm';
@@ -132,6 +133,10 @@ export class Overlays {
       this.host.action('pause');
       this.host.action('map');
     }, menu);
+    button('gr-btn', `${ICONS.sun}Garden designer<kbd>G</kbd>`, () => {
+      this.host.action('pause');
+      this.host.action('garden');
+    }, menu);
     button('gr-btn', `${ICONS.settings}Settings`, () => this.openSettings(), menu);
     button('gr-btn', `${ICONS.keyboard}Controls<kbd>H</kbd>`, () => this.openHelp(false), menu);
 
@@ -226,7 +231,12 @@ export class Overlays {
       saveSettings();
       this.setSwitch(this.fpsSw, settings.showFps);
     });
-    const gRow = row('Garden', 'Smooth away every rut, berm and racing line');
+    const dRow = row(`Garden: ${GARDEN_NAME}`, 'Choose a garden or paint your own (G)');
+    button('gr-btn', 'Garden designer…', () => {
+      this.closeModal();
+      this.host.action('garden');
+    }, dRow);
+    const gRow = row('Ruts & wear', 'Smooth away every rut, berm and racing line');
     button('gr-btn gr-danger', 'Restore garden…', () => this.askResetGarden(), gRow);
     const sFoot = h('div', 'gr-card-foot', '<span class="gr-foot-hint"><kbd>Esc</kbd> closes</span>', this.settingsCard);
     button('gr-btn gr-primary', 'Done', () => this.closeModal(), sFoot);

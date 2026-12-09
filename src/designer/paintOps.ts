@@ -190,25 +190,4 @@ export const MAX_PUDDLES = GARDEN_LIMITS.maxPuddles;
 
 // ---- lamps -----------------------------------------------------------------------------------------
 
-/**
- * Where "Along the fence" lamp posts stand in the designer preview: inside the fence, roughly every 7 m, one in
- * each corner region, evenly spaced per side.
- */
-export function fenceLampSpots(width: number, depth: number, inset = 0.45, spacing = 7): Array<{ x: number; z: number }> {
-  const out: Array<{ x: number; z: number }> = [];
-  const hx = width / 2 - inset;
-  const hz = depth / 2 - inset;
-  const side = (ax: number, az: number, bx: number, bz: number, len: number) => {
-    const n = Math.max(1, Math.round(len / spacing));
-    // posts at segment midpoints: corners stay free, spacing is even
-    for (let k = 0; k < n; k++) {
-      const t = (k + 0.5) / n;
-      out.push({ x: ax + (bx - ax) * t, z: az + (bz - az) * t });
-    }
-  };
-  side(-hx, -hz, hx, -hz, width);
-  side(hx, hz, -hx, hz, width);
-  side(-hx, hz, -hx, -hz, depth);
-  side(hx, -hz, hx, hz, depth);
-  return out;
-}
+export { fenceLampSpots } from '../world/gardenDef';

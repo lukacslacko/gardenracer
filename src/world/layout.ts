@@ -9,7 +9,7 @@
 import { WORLD } from '../core/config';
 import { clamp, distToSegment, fbm2, noise2, saturate, smoothstep } from '../core/math';
 import type { ObstacleKind, TrackDef } from '../core/types';
-import { activeGarden, decodePaint, PAINT, PAINT_CELL, paintDims, type GardenDef } from './gardenDef';
+import { activeGarden, decodePaint, fenceLampSpots, PAINT, PAINT_CELL, paintDims, type GardenDef } from './gardenDef';
 
 // ---- which garden ------------------------------------------------------------------------------------------
 // The authored back garden below, or a player-made custom garden (gardenDef.ts; chosen by main.ts before this
@@ -124,21 +124,10 @@ const AUTHORED_OBSTACLES: Obstacle[] = [
   { id: 'shed', kind: 'shed', name: 'Shed', x: 11.6, z: -7.8, shape: 'box', radius: 2.2, halfX: 1.6, halfZ: 1.4, rotY: 0, height: 2.4, variant: 1 },
 ];
 
-/** Lamp posts just inside the fence of a custom garden, every ~8 m, corners included. */
+/** Lamp posts just inside the fence of a custom garden (same spots as the designer's preview). */
 function fenceLamps(def: GardenDef): Obstacle[] {
   if (def.lamps !== 'fence') return [];
-  const inset = 0.4;
-  const x0 = WORLD.minX + inset, x1 = WORLD.maxX - inset, z0 = WORLD.minZ + inset, z1 = WORLD.maxZ - inset;
-  const pts: Array<[number, number]> = [];
-  const side = (ax: number, az: number, bx: number, bz: number) => {
-    const n = Math.max(1, Math.round(Math.hypot(bx - ax, bz - az) / 8));
-    for (let i = 0; i < n; i++) pts.push([ax + ((bx - ax) * i) / n, az + ((bz - az) * i) / n]);
-  };
-  side(x0, z0, x1, z0);
-  side(x1, z0, x1, z1);
-  side(x1, z1, x0, z1);
-  side(x0, z1, x0, z0);
-  return pts.map(([x, z], i) => ({
+  return fenceLampSpots(WORLD.width, WORLD.depth).map(({ x, z }, i) => ({
     id: `fence-lamp-${i + 1}`, kind: 'lamp' as const, name: `Lamp ${i + 1}`, x, z, shape: 'cylinder' as const,
     radius: 0.05, height: 1.6, variant: (i % 6) + 1,
   }));

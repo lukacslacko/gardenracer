@@ -16,6 +16,9 @@ npm run dev          # then open http://127.0.0.1:5173
 
 Production build: `npm run build` (output in `dist/`), serve it with `npx vite preview`.
 
+**Car setup** (Settings → Car setup): presets Easy / Relaxed / Sport / Full plus sliders for top speed
+(10–75 km/h), acceleration, turning speed and steering lock — "Easy" gives a slow, forgiving car.
+
 Quality presets (Low / Medium / High / Ultra) are in Settings (gear icon). If the frame rate is low, try Medium.
 The garden's wear is saved in the browser (IndexedDB) and restored on reload; Settings → "Restore garden" (or
 Backspace) smooths everything back to pristine.
@@ -32,6 +35,7 @@ Backspace) smooths everything back to pristine.
 | C | cycle camera: chase · driver (sitting in the car) · standing in the garden · orbit |
 | V | next standing spot in the garden |
 | M | track planner (map) |
+| G | garden designer (paint your own garden) |
 | T | restart lap from the start line |
 | R | flip the car back onto its wheels (the lap keeps running) |
 | N | day / night (Settings also has Morning / Day / Dusk / Night) |
@@ -42,6 +46,15 @@ Backspace) smooths everything back to pristine.
 
 Gamepad (standard mapping): RT throttle, LT brake/reverse, left stick steer, A handbrake, B reset, X lights,
 Y camera, LB standing spot, RB restart lap, View = map, Menu = pause, D-pad up = day/night.
+
+## Designing your own garden
+
+Press **G** (or Pause → Garden designer). Pick the built-in back garden, or create your own: choose a size from
+8 × 6 m up to 50 × 40 m, paint lawn, dirt and gravel with a brush or straight-line tool, drop up to six puddles,
+choose lamp posts along the fence (for night riding) or none, and set the ground bumpiness. Templates (oval, figure
+eight, dirt yard, gravel pit, rally…) give a quick start. Custom gardens are obstacle-free — just you, the fence and
+the ground. "Play this garden" reloads the game in it; every garden keeps its own tracks and its own wear.
+Very large gardens take a few seconds longer to load and use more memory.
 
 ## Making a track
 

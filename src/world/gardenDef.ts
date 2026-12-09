@@ -60,6 +60,26 @@ export function clampSize(width: number, depth: number): { width: number; depth:
   };
 }
 
+/** Lamp posts along the inside of the fence (shared by the game layout and the designer preview). */
+export function fenceLampSpots(width: number, depth: number, inset = 0.45, spacing = 7): Array<{ x: number; z: number }> {
+  const out: Array<{ x: number; z: number }> = [];
+  const hx = width / 2 - inset;
+  const hz = depth / 2 - inset;
+  const side = (ax: number, az: number, bx: number, bz: number, len: number) => {
+    const n = Math.max(1, Math.round(len / spacing));
+    // posts at segment midpoints: corners stay free, spacing is even
+    for (let k = 0; k < n; k++) {
+      const t = (k + 0.5) / n;
+      out.push({ x: ax + (bx - ax) * t, z: az + (bz - az) * t });
+    }
+  };
+  side(-hx, -hz, hx, -hz, width);
+  side(hx, hz, -hx, hz, width);
+  side(-hx, hz, -hx, -hz, depth);
+  side(hx, -hz, hx, hz, depth);
+  return out;
+}
+
 // ---- paint encoding: run-length (value byte + LEB128 run length) -> base64 -------------------------
 
 export function encodePaint(data: Uint8Array): string {

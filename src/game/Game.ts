@@ -19,6 +19,7 @@ import { GateMarkers } from '../track/GateMarkers';
 import { LapTimer } from '../track/LapTimer';
 import { TrackEditor } from '../track/TrackEditor';
 import { TrackStore } from '../track/TrackStore';
+import { GardenDesigner } from '../designer/GardenDesigner';
 import { startPose } from '../track/trackGeom';
 import { Hud, type HudData } from '../ui/Hud';
 import { settings, settingsMeta } from '../ui/settings';
@@ -81,6 +82,7 @@ export class Game {
   trackStore!: TrackStore;
   lapTimer!: LapTimer;
   editor!: TrackEditor;
+  designer!: GardenDesigner;
   gateMarkers!: GateMarkers;
   persistence!: GroundPersistence;
   readonly autopilot = new Autopilot();
@@ -224,9 +226,11 @@ export class Game {
         this.activating = false;
       }
     };
-    this.editor.onOpenChange = (open) => {
-      this.input.enabled = !open;
-    };
+    this.editor.onOpenChange = () => this.syncInputEnabled();
+    // garden designer (G): paint your own obstacle-free garden; playing one reloads the page with it
+    this.designer = new GardenDesigner(container);
+    this.designer.onOpenChange = () => this.syncInputEnabled();
+    this.designer.onPlay = () => this.reloadWithGarden();
     const activeId = this.trackStore.activeId;
     this.setTrack(activeId ? this.trackStore.get(activeId) : null);
 
@@ -369,12 +373,12 @@ export class Game {
 
     // The track planner covers the whole screen: the game is frozen behind it (no lap clock running, no driving) and,
     // after a couple of frames for its translucent backdrop, the 3D scene is not drawn at all.
-    const planning = this.editor.isOpen;
+    const planning = this.editor.isOpen || this.designer.isOpen;
     this.plannerFrames = planning ? this.plannerFrames + 1 : 0;
     this.applyCarSetup();
     if (planning && this.plannerFrames > 2) {
       this.input.poll(dt);
-      this.updatePlanner(dt);
+      if (this.editor.isOpen) this.updatePlanner(dt);
       this.audio.update(dt, this.physics.state, cam, true);
       this.updateHud(dt, night);
       return;
@@ -506,6 +510,25 @@ export class Game {
   canRight(): boolean {
     const s = this.physics.state;
     return this.tilted() || s.velocity.lengthSq() < RESCUE_SPEED * RESCUE_SPEED || this.stallT > RESCUE_STALL_S;
+  }
+
+  /** driving keys are ignored while a full-screen editor (track planner, garden designer) is open */
+  private syncInputEnabled(): void {
+    this.input.enabled = !this.editor.isOpen && !this.designer.isOpen;
+  }
+
+  /** Reload the page so the garden chosen in the designer (GardenStore.activeId) is built (drops URL overrides). */
+  private reloadWithGarden(): void {
+    try {
+      void this.persistence.save();
+    } catch {
+      /* best effort */
+    }
+    const u = new URL(location.href);
+    u.searchParams.delete('garden');
+    u.searchParams.delete('demoGarden');
+    if (u.toString() === location.href) location.reload();
+    else location.href = u.toString();
   }
 
   // ---- car setup (Settings → Car setup) ---------------------------------------------------------------
@@ -682,7 +705,12 @@ export class Game {
         this.lighting.toggleDayNight();
         break;
       case 'map':
+        if (this.designer.isOpen) break;
         this.editor.toggle();
+        break;
+      case 'garden':
+        if (this.editor.isOpen) break;
+        this.designer.toggle();
         break;
       case 'headlights':
         this.car.setHeadlights(!this.car.headlightsOn);

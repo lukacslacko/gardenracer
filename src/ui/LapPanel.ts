@@ -7,6 +7,7 @@ import type { LapState } from '../core/types';
 import { button, esc, h, setClass } from './dom';
 import { ClockDisplay, fmtDelta, fmtTime } from './format';
 import { ICONS } from './icons';
+import { IS_CUSTOM_GARDEN } from '../world/layout';
 
 /** laps kept in the session list */
 const HISTORY_ROWS = 6;
@@ -63,7 +64,7 @@ export class LapPanel {
 
   constructor(parent: HTMLElement) {
     this.el = h('div', 'gr-lap gr-panel', undefined, parent);
-    this.noTrack = h('div', 'gr-notrack', `${ICONS.flag}<span>No track yet — press <kbd>M</kbd> and draw gates between trees, lamps and the fence.</span>`, this.el);
+    this.noTrack = h('div', 'gr-notrack', `${ICONS.flag}<span>No track yet — press <kbd>M</kbd> and draw gates between ${IS_CUSTOM_GARDEN ? 'lamps, the fence and free points' : 'trees, lamps and the fence'}.</span>`, this.el);
     this.body = h('div', '', undefined, this.el);
     const head = h('div', 'gr-lap-head', undefined, this.body);
     this.trackEl = h('span', 'gr-label gr-lap-track', '', head);
