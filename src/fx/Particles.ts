@@ -25,6 +25,11 @@ const K_DIRT = KIND_INDEX.dirt;
 const K_GRAVEL = KIND_INDEX.gravel;
 const K_GRASS = KIND_INDEX.grass;
 
+/** silt suspended in the puddle (linear RGB), mixed into droplets and spray sheets */
+const MUD_R = 0.22;
+const MUD_G = 0.15;
+const MUD_B = 0.08;
+
 /** quadratic drag (1/m) of a sphere of radius r and density rho: a = 3 rho_air Cd / (8 rho r) |v| v */
 const sphereKq = (r: number, rho: number, cd = 0.6): number => (3 * 1.2 * cd) / (8 * rho * Math.max(r, 2e-4));
 
@@ -61,6 +66,8 @@ export class Particles {
   private readonly puffs: PuffPool;
   private readonly probe = new EnvProbe();
   private readonly envIrr = new THREE.Vector3();
+  /** smoothed camera velocity (m/s) */
+  private readonly camVel = new THREE.Vector3();
   private renderer: THREE.WebGLRenderer | null = null;
   private scene: THREE.Scene;
 
@@ -88,7 +95,7 @@ export class Particles {
   /** private, sanitised copy of the ejecta being spawned (the caller reuses its object) */
   private readonly ej: Ejecta = { kind: 'dirt', x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, volume: 0, size: 0, count: 1 };
   private readonly sizes = new Float32Array(128);
-  private readonly col = new Float32Array(3);
+  private readonly col = new Float32Array(6);
   private vx = 0;
   private vy = 0;
   private vz = 0;
@@ -110,10 +117,11 @@ export class Particles {
     });
     cardMat.name = 'fx-card';
 
-    this.clods = new MeshPool(makeClodGeometry(), clodMat, Math.round(B * 0.4), { cards: false, radiusScale: 0.85, sinkTime: 0.6 });
-    this.stones = new MeshPool(makeStoneGeometry(), stoneMat, Math.round(B * 0.17), { cards: false, radiusScale: 0.8, sinkTime: 0.8 });
-    this.cards = new MeshPool(makeCardGeometry(), cardMat, Math.round(B * 0.13), { cards: true, radiusScale: 0.1, sinkTime: 1.2 });
-    this.sprites = new SpritePool(Math.round(B * 0.18));
+    this.clods = new MeshPool(makeClodGeometry(), clodMat, Math.round(B * 0.32), { cards: false, radiusScale: 0.85, sinkTime: 0.6 });
+    this.stones = new MeshPool(makeStoneGeometry(), stoneMat, Math.round(B * 0.16), { cards: false, radiusScale: 0.8, sinkTime: 0.8 });
+    this.cards = new MeshPool(makeCardGeometry(), cardMat, Math.round(B * 0.12), { cards: true, radiusScale: 0.1, sinkTime: 1.2 });
+    // (specks, droplets and the visual-only grain parcels / spray sheets that give a roost its mass)
+    this.sprites = new SpritePool(Math.round(B * 0.28));
     this.puffs = new PuffPool(Math.min(1500, Math.round(B * 0.12)), makePuffTexture());
 
     for (const p of [this.clods, this.stones]) {
@@ -132,6 +140,7 @@ export class Particles {
     // the billboard materials share the measured environment irradiance
     this.puffs.material.uniforms.uEnvIrr.value = this.envIrr;
     this.sprites.material.uniforms.uEnvIrr.value = this.envIrr;
+    this.sprites.material.uniforms.uCamVel.value = this.camVel;
     const spriteU = this.sprites.material.uniforms;
     this.sprites.mesh.onBeforeRender = (renderer, sc, camera) => {
       this.renderer = renderer;
@@ -187,7 +196,7 @@ export class Particles {
         break;
       case 'dust':
         this.explicitDustT = 1.5;
-        this.spawnDust(e.x, e.y, e.z, e.vx, e.vy, e.vz, e.count, e.size, 'dust');
+        this.spawnDust(e.x, e.y, e.z, e.vx, e.vy, e.vz, e.count, e.size, 'dust', 0.95);
         if (vol > 0) this.depositPredicted(e.x, e.y, e.z, e.vx, e.vy, e.vz, vol, K_DIRT, 0.2);
         break;
       case 'water':
@@ -203,8 +212,8 @@ export class Particles {
     const t0 = performance.now();
     this.time += dt;
     this.impactBudget = 8;
-    this.dustTokens = Math.min(16, this.dustTokens + dt * 70 * this.qScale);
-    this.dropTokens = Math.min(400, this.dropTokens + dt * 1500 * this.qScale);
+    this.dustTokens = Math.min(24, this.dustTokens + dt * 150 * this.qScale);
+    this.dropTokens = Math.min(600, this.dropTokens + dt * 2600 * this.qScale);
     if (this.explicitDustT > 0) this.explicitDustT -= dt;
     const t = this.time;
     // light, gusty breeze from the west-south-west
@@ -214,6 +223,19 @@ export class Particles {
     const wz = this.wind.y;
     camera.updateMatrixWorld();
     const ce = camera.matrixWorld.elements;
+    if (dt > 0) {
+      // camera velocity for camera-relative motion blur (a chase camera moves with the dirt it follows);
+      // a jump (camera cut / mode switch) resets it instead of smearing everything for a frame
+      const cv = this.camVel;
+      const vx = (ce[12] - this.camX) / dt, vy = (ce[13] - this.camY) / dt, vz = (ce[14] - this.camZ) / dt;
+      if (vx * vx + vy * vy + vz * vz > 30 * 30) cv.set(0, 0, 0);
+      else {
+        const k = 1 - Math.exp(-dt * 25);
+        cv.x += (vx - cv.x) * k;
+        cv.y += (vy - cv.y) * k;
+        cv.z += (vz - cv.z) * k;
+      }
+    }
     this.camX = ce[12];
     this.camY = ce[13];
     this.camZ = ce[14];
@@ -328,6 +350,23 @@ export class Particles {
     this.vz = (vz + this.gauss() * sp * spread) * k;
   }
 
+  /**
+   * Velocity for visual-only fines (-> vx, vy, vz): the ejecta velocity scattered by `spread` (see jitter), fanned
+   * out sideways (perpendicular to its horizontal direction, `fan` x horizontal speed, 1 sigma) and flung higher:
+   * fine stuff is not held back by the tread like the clods. (Only the vertical part is boosted: the horizontal
+   * velocity also carries the car's own motion.)
+   */
+  private fling(vx: number, vy: number, vz: number, spread: number, fan: number, s0: number, s1: number, up0: number, up1: number, minUp: number): void {
+    this.jitter(vx, vy, vz, spread, s0, s1, minUp);
+    const h = Math.sqrt(vx * vx + vz * vz);
+    if (h > 0.05) {
+      const f = this.gauss() * fan;
+      this.vx -= vz * f;
+      this.vz += vx * f;
+    }
+    this.vy *= up0 + (up1 - up0) * this.rnd();
+  }
+
   private depositPredicted(x: number, y: number, z: number, vx: number, vy: number, vz: number, vol: number, kind: number, kq: number): void {
     if (!(vol > 0)) return;
     const w = this.world;
@@ -349,20 +388,27 @@ export class Particles {
     const dark = 1 - 0.5 * wet;
     const y0 = Math.max(e.y, this.world.heightAt(e.x, e.z) + 0.004);
     const sc = this.visScale(e.x, y0, e.z, this.clods.pressure);
+    const scS = this.visScale(e.x, y0, e.z, this.sprites.fill);
     const base = Math.max(1, e.count);
-    const nClod = Math.min(48, this.sround(base * sc));
+    const cm3 = vol * 1e6;
+    const sp = Math.sqrt(e.vx * e.vx + e.vy * e.vy + e.vz * e.vz);
+    // how hard the tyre throws: 0 = a dribble off the tread, 1 = full roost / slide / plough
+    const thr = smoothstep(0.6, 3.5, sp);
+    // clods: the ground's suggestion plus smaller crumbs in proportion to the volume, now and then a big lump
+    const nClod = Math.min(48, this.sround((base + cm3 * 2.5) * sc));
+    const lump = nClod > 0 && sc > 0.5 && this.rnd() < 0.065 * thr * Math.min(1, cm3 / 0.08) * (mud ? 1.4 : 1) ? 1 : 0;
     const nSpray = Math.min(64, this.sround(base * 1.6 * sc * (mud ? 0.6 : 1)));
     const meanR = clamp(e.size > 0 ? e.size : 0.004, 0.0012, 0.0075);
     // sizes (log-normal) and their volume weights
     const S = this.sizes;
     let wsum = 0;
     for (let i = 0; i < nClod; i++) {
-      const r = clamp(meanR * Math.exp(0.5 * this.gauss()), 0.001, 0.0075);
+      const r = i < lump ? 0.007 + 0.004 * this.rnd() : clamp(meanR * (i < base ? 1 : 0.75) * Math.exp(0.55 * this.gauss()), 0.0015, 0.008);
       S[i] = r;
       wsum += r * r * r;
     }
     for (let i = 0; i < nSpray; i++) {
-      const r = 0.0005 + 0.0011 * this.rnd();
+      const r = 0.0007 + 0.0013 * this.rnd();
       S[nClod + i] = r;
       wsum += r * r * r;
     }
@@ -373,7 +419,8 @@ export class Particles {
       const r = S[i];
       const v = wsum > 0 ? (vol * r * r * r) / wsum : 0;
       // bigger lumps fly a little slower, fine stuff gets flung harder
-      this.jitter(e.vx, e.vy, e.vz, 0.22, 0.65, 1.15, 0.2);
+      if (i < lump) this.jitter(e.vx, e.vy, e.vz, 0.18, 0.55, 0.95, 0.25);
+      else this.jitter(e.vx, e.vy, e.vz, 0.22, 0.65, 1.15, 0.2);
       const sod = grass > 0.35 && this.rnd() < grass * 0.6;
       const ax = 0.75 + 0.5 * this.rnd(), ay = 0.6 + 0.5 * this.rnd(), az = 0.75 + 0.5 * this.rnd();
       const idx = this.clods.add(
@@ -401,6 +448,40 @@ export class Particles {
       if (ok) left -= v;
     }
     if (left > vol * 1e-9 && left > 0) this.depositPredicted(e.x, y0, e.z, e.vx, e.vy, e.vz, left, K_DIRT, sphereKq(meanR, 1400));
+    // The bulk of a roost is sand-sized stuff, far too many grains to simulate one by one: visual-only fine spray
+    // and grain parcels (their volume is negligible, the clods above carry the material). They follow the ejecta
+    // velocity, so a launch throws a rooster tail, a slide a sideways fan and braking a low spray pushed ahead.
+    const fineK = (0.3 + thr) * scS * (mud ? 0.5 : 1);
+    const nFine = Math.min(32, this.sround((2.5 + cm3 * 9) * fineK));
+    for (let i = 0; i < nFine; i++) {
+      this.fling(e.vx, e.vy, e.vz, 0.28, 0.3, 0.75, 1.3, 1.1, 1.5, 0.25);
+      const r = 0.0013 + 0.0015 * this.rnd();
+      PAL.pick(pal, this.rnd(), 0.15, dark * 0.95, C, 0);
+      const ok = this.sprites.add(
+        e.x + (this.rnd() - 0.5) * 0.04, y0 + this.rnd() * 0.01, e.z + (this.rnd() - 0.5) * 0.04, this.vx, this.vy, this.vz,
+        r, sphereKq(r, 1300), 2, 1, C[0], C[1], C[2], SpriteType.Soil, 0, K_DIRT,
+      );
+      if (!ok) break;
+    }
+    const nPar = Math.min(14, this.sround((0.8 + cm3 * 3.2) * fineK * (grass > 0.5 ? 0.6 : 1) * (mud ? 1.1 : 1)));
+    for (let i = 0; i < nPar; i++) {
+      this.fling(e.vx, e.vy, e.vz, 0.2, 0.3, 0.7, 1.2, 1.15, 1.6, 0.3);
+      // dry fines look lighter than the clods (more scattering); mud splatters dark and stays together
+      PAL.pick(grass > 0.5 && this.rnd() < 0.5 ? PAL.SOD : pal, this.rnd(), 0.12, dark * (mud ? 0.85 : 1), C, 0);
+      if (!mud) {
+        const f = 0.25 + 0.2 * this.rnd();
+        PAL.pick(PAL.DUST_SOIL, this.rnd(), 0.05, dark, C, 3);
+        C[0] += (C[3] - C[0]) * f;
+        C[1] += (C[4] - C[1]) * f;
+        C[2] += (C[5] - C[2]) * f;
+      }
+      const ok = this.sprites.add(
+        e.x + (this.rnd() - 0.5) * 0.04, y0 + 0.004 + this.rnd() * 0.01, e.z + (this.rnd() - 0.5) * 0.04, this.vx, this.vy, this.vz,
+        0.008 + 0.01 * this.rnd(), 0.12 + 0.18 * this.rnd(), 0.5 + 0.5 * this.rnd(), (mud ? 0.9 : 0.8) * (0.85 + 0.3 * this.rnd()),
+        C[0], C[1], C[2], SpriteType.Grains, 0, K_DIRT, (mud ? 0.015 : 0.03) + 0.04 * this.rnd(),
+      );
+      if (!ok) break;
+    }
     // dry soil makes dust
     if (!mud) this.autoDust(e, base, wet, grass > 0.5 ? 'grass' : 'dirt');
     if (wet > 0.8 && this.world.inWater(e.x, this.world.waterLevel - 0.001, e.z)) this.spawnWater(e.x, y0, e.z, e.vx, e.vy, e.vz, base * 0.6, 0.0012);
@@ -412,13 +493,18 @@ export class Particles {
     const wet = saturate(g.wetness[k]);
     const y0 = Math.max(e.y, this.world.heightAt(e.x, e.z) + 0.005);
     const sc = this.visScale(e.x, y0, e.z, this.stones.pressure);
+    const scS = this.visScale(e.x, y0, e.z, this.sprites.fill);
     const base = Math.max(1, e.count);
-    const n = Math.min(40, this.sround(base * sc));
+    const cm3 = vol * 1e6;
+    const sp = Math.sqrt(e.vx * e.vx + e.vy * e.vy + e.vz * e.vz);
+    const thr = smoothstep(0.6, 3.5, sp);
+    // the ground's suggestion plus smaller grit in proportion to the volume (all share the material by r^3)
+    const n = Math.min(40, this.sround((base + cm3 * 1.3) * sc));
     const meanR = clamp(e.size > 0 ? e.size : 0.005, 0.002, 0.009);
     const S = this.sizes;
     let wsum = 0;
     for (let i = 0; i < n; i++) {
-      const r = clamp(meanR * Math.exp(0.35 * this.gauss()), 0.0018, 0.01);
+      const r = clamp(meanR * (i < base ? 1 : 0.6) * Math.exp(0.35 * this.gauss()), 0.0018, 0.01);
       S[i] = r;
       wsum += r * r * r;
     }
@@ -439,11 +525,29 @@ export class Particles {
       this.setColor(this.stones, idx, C);
     }
     if (left > 0 && left > vol * 1e-9) this.depositPredicted(e.x, y0, e.z, e.vx, e.vy, e.vz, left, K_GRAVEL, sphereKq(meanR, 2600, 0.5));
-    // a few soil crumbs from underneath + a bit of dust
-    if (this.rnd() < 0.5) {
-      PAL.pick(PAL.SOIL, this.rnd(), 0.1, 1 - 0.4 * wet, C, 0);
+    // grit and soil crumbs from underneath, and a little gritty spray (visual only)
+    const fineK = (0.3 + thr) * scS;
+    const nGrit = Math.min(12, this.sround((0.5 + cm3 * 0.6) * fineK));
+    for (let i = 0; i < nGrit; i++) {
+      PAL.pick(this.rnd() < 0.6 ? PAL.GRAVEL : PAL.SOIL, this.rnd(), 0.1, 1 - 0.4 * wet, C, 0);
       this.jitter(e.vx, e.vy, e.vz, 0.3, 0.8, 1.3, 0.3);
-      this.sprites.add(e.x, y0, e.z, this.vx, this.vy, this.vz, 0.0008, sphereKq(0.0008, 1300), 3, 1, C[0], C[1], C[2], SpriteType.Soil, 0, K_DIRT);
+      const r = 0.001 + 0.0012 * this.rnd();
+      const ok = this.sprites.add(
+        e.x + (this.rnd() - 0.5) * 0.03, y0, e.z + (this.rnd() - 0.5) * 0.03, this.vx, this.vy, this.vz,
+        r, sphereKq(r, 2000), 2, 1, C[0], C[1], C[2], SpriteType.Soil, 0, K_DIRT,
+      );
+      if (!ok) break;
+    }
+    const nPar = Math.min(6, this.sround((0.12 + cm3 * 0.3) * fineK));
+    for (let i = 0; i < nPar; i++) {
+      PAL.pick(this.rnd() < 0.5 ? PAL.GRAVEL : PAL.DUST_GRAVEL, this.rnd(), 0.08, 0.9 - 0.35 * wet, C, 0);
+      this.fling(e.vx, e.vy, e.vz, 0.22, 0.25, 0.6, 1.1, 1.0, 1.35, 0.3);
+      const ok = this.sprites.add(
+        e.x + (this.rnd() - 0.5) * 0.03, y0 + 0.005, e.z + (this.rnd() - 0.5) * 0.03, this.vx, this.vy, this.vz,
+        0.008 + 0.006 * this.rnd(), 0.25 + 0.15 * this.rnd(), 0.4 + 0.4 * this.rnd(), 0.35 + 0.15 * this.rnd(),
+        C[0], C[1], C[2], SpriteType.Grains, 0, K_GRAVEL, 0.05 + 0.05 * this.rnd(),
+      );
+      if (!ok) break;
     }
     this.autoDust(e, base * 0.6, wet, 'gravel');
   }
@@ -505,17 +609,18 @@ export class Particles {
     if (dry <= 0) return;
     const sp = Math.sqrt(e.vx * e.vx + e.vy * e.vy + e.vz * e.vz);
     const own = this.explicitDustT > 0 ? 0.25 : 1;
-    this.dustAcc += amount * 0.06 * dry * own * clamp(sp / 3, 0.3, 1.5) * (surf === 'grass' ? 0.4 : surf === 'gravel' ? 0.7 : 1);
+    this.dustAcc += amount * 0.15 * dry * own * clamp(sp / 3, 0.3, 1.5) * (surf === 'grass' ? 0.4 : surf === 'gravel' ? 0.7 : 1);
     if (this.dustAcc < 1) return;
     const n = Math.min(3, Math.floor(this.dustAcc));
     this.dustAcc -= n;
-    this.spawnDust(e.x, e.y, e.z, e.vx * 0.35, e.vy * 0.25, e.vz * 0.35, n * 2, 0.05, surf);
+    this.spawnDust(e.x, e.y, e.z, e.vx * 0.35, e.vy * 0.25, e.vz * 0.35, n, 0.05, surf, 1);
   }
 
-  private spawnDust(x: number, y: number, z: number, vx: number, vy: number, vz: number, count: number, size: number, surf: string): void {
+  /** `count` x `mult` puffs (scaled by quality / distance / pool load and limited by the dust token bucket). */
+  private spawnDust(x: number, y: number, z: number, vx: number, vy: number, vz: number, count: number, size: number, surf: string, mult = 0.5): void {
     const sc = this.visScale(x, y, z, this.puffs.fill * 0.7);
     // token bucket: however often the ground reports dust, the cloud is built from a sane number of puffs
-    const n = Math.min(12, Math.floor(this.dustTokens), this.sround(Math.max(1, count) * 0.5 * sc));
+    const n = Math.min(12, Math.floor(this.dustTokens), this.sround(Math.max(1, count) * mult * sc));
     if (!(n > 0)) return; // (also rejects NaN, which would poison the token bucket for good)
     this.dustTokens -= n;
     const C = this.col;
@@ -527,8 +632,8 @@ export class Particles {
       const ok = this.puffs.add(
         x + (this.rnd() - 0.5) * 0.08, Math.max(y, gy + r0 * 0.6) + this.rnd() * 0.04, z + (this.rnd() - 0.5) * 0.08,
         vx + this.gauss() * 0.25, vy * 0.3 + 0.04 + this.rnd() * 0.12, vz + this.gauss() * 0.25,
-        r0 * (0.8 + 0.4 * this.rnd()), r0 * (4 + 4 * this.rnd()), 0.5 + 0.6 * this.rnd(), 1.8 + 2.2 * this.rnd(),
-        0.25 + 0.17 * this.rnd(), C[0], C[1], C[2], 2.2, 0.35,
+        r0 * (0.8 + 0.4 * this.rnd()), r0 * (3.5 + 3 * this.rnd()), 0.5 + 0.6 * this.rnd(), 1.8 + 2.2 * this.rnd(),
+        0.27 + 0.17 * this.rnd(), C[0], C[1], C[2], 2.2, 0.35,
       );
       if (!ok) break;
     }
@@ -536,34 +641,50 @@ export class Particles {
 
   private spawnWater(x: number, y: number, z: number, vx: number, vy: number, vz: number, count: number, size: number): void {
     const sc = this.visScale(x, y, z, this.sprites.fill);
-    let n = Math.min(60, Math.floor(this.dropTokens), this.sround(Math.max(1, count) * 2.2 * sc));
+    let n = Math.min(90, Math.floor(this.dropTokens), this.sround(Math.max(1, count) * 4 * sc));
     if (!(n > 0)) n = 0;
     this.dropTokens -= n;
     const C = this.col;
     const gy = this.world.heightAt(x, z);
     const y0 = Math.max(y, Math.max(gy, this.world.waterLevel) + 0.005);
-    const rm = clamp(size > 0 ? size * 1.6 : 0.002, 0.001, 0.004);
+    const rm = clamp(size > 0 ? size * 1.6 : 0.003, 0.002, 0.006);
+    // garden puddle water is muddy: drops and sheets carry its brown, but still show the sky they reflect
     for (let i = 0; i < n; i++) {
       this.jitter(vx, vy, vz, 0.35, 0.5, 1.3, 0.4);
-      const r = rm * (0.5 + this.rnd());
+      const u = this.rnd();
+      const r = Math.max(0.0012, rm * (0.3 + 0.7 * u * u));
       PAL.pick(PAL.WATER, this.rnd(), 0.05, 1, C, 0);
-      // garden puddles are a bit muddy, but drops mostly show the sky they reflect
-      const m = 0.3;
+      const m = 0.6;
       const ok = this.sprites.add(
         x + (this.rnd() - 0.5) * 0.05, y0, z + (this.rnd() - 0.5) * 0.05, this.vx, this.vy, this.vz,
-        r, sphereKq(r, 1000, 0.47), 3, 0.6, C[0] * (1 - m) + 0.22 * m, C[1] * (1 - m) + 0.15 * m, C[2] * (1 - m) + 0.08 * m,
+        r, sphereKq(r, 1000, 0.47), 3, 0.65, C[0] * (1 - m) + MUD_R * m, C[1] * (1 - m) + MUD_G * m, C[2] * (1 - m) + MUD_B * m,
         SpriteType.Water, 0, K_DIRT,
       );
       if (!ok) break;
     }
+    // spray sheets: the bow wave a tyre throws up, a translucent arc of muddy water (visual only)
+    const hs = Math.sqrt(vx * vx + vz * vz);
+    const nSheet = n > 0 ? Math.min(10, this.sround((0.8 + 0.5 * Math.max(0, count)) * clamp(hs / 3.5, 0.25, 1.6) * sc)) : 0;
+    for (let i = 0; i < nSheet; i++) {
+      this.fling(vx, vy, vz, 0.1, 0.15, 0.8, 1.15, 1.1, 1.35, 0.6);
+      PAL.pick(PAL.WATER, this.rnd(), 0.05, 1, C, 0);
+      const m = 0.6;
+      const ok = this.sprites.add(
+        x + (this.rnd() - 0.5) * 0.04, y0, z + (this.rnd() - 0.5) * 0.04, this.vx, this.vy, this.vz,
+        0.006 + 0.007 * this.rnd(), 0.3 + 0.25 * this.rnd(), 0.9, 0.45 + 0.15 * this.rnd(),
+        C[0] * (1 - m) + MUD_R * m, C[1] * (1 - m) + MUD_G * m, C[2] * (1 - m) + MUD_B * m,
+        SpriteType.Sheet, 0, K_DIRT, 0.025 + 0.03 * this.rnd(),
+      );
+      if (!ok) break;
+    }
     // fine mist
-    const nm = n > 0 ? this.sround(Math.max(0, count) * 0.12 * sc) : 0;
-    for (let i = 0; i < Math.min(nm, 3); i++) {
+    const nm = n > 0 ? this.sround(Math.max(0, count) * 0.2 * sc) : 0;
+    for (let i = 0; i < Math.min(nm, 4); i++) {
       PAL.pick(PAL.MIST, this.rnd(), 0.03, 1, C, 0);
       this.puffs.add(
         x + (this.rnd() - 0.5) * 0.06, y0 + 0.03, z + (this.rnd() - 0.5) * 0.06,
         vx * 0.3 + this.gauss() * 0.2, 0.25 + this.rnd() * 0.3, vz * 0.3 + this.gauss() * 0.2,
-        0.03, 0.09 + 0.1 * this.rnd(), 0.3, 0.6 + 0.5 * this.rnd(), 0.13, C[0], C[1], C[2], 3, 0.65,
+        0.03, 0.09 + 0.1 * this.rnd(), 0.3, 0.6 + 0.5 * this.rnd(), 0.1, C[0], C[1], C[2], 3, 0.65,
       );
     }
   }
@@ -579,7 +700,16 @@ export class Particles {
       const v = (0.25 + 0.35 * this.rnd()) * sp;
       PAL.pick(PAL.SOIL, this.rnd(), 0.15, 1 - 0.5 * wet, C, 0);
       this.sprites.add(x, y, z, Math.cos(a) * v, 0.3 * sp * this.rnd() + 0.2, Math.sin(a) * v,
-        0.0005 + 0.0008 * this.rnd(), 0.4, 2, 1, C[0], C[1], C[2], SpriteType.Soil, 0, K_DIRT);
+        0.0006 + 0.0012 * this.rnd(), 0.4, 2, 1, C[0], C[1], C[2], SpriteType.Soil, 0, K_DIRT);
+    }
+    // the fines of the lump burst out low along the ground
+    const np = sp > 1.2 ? this.sround((1 + 0.4 * Math.min(sp, 4)) * this.qScale) : 0;
+    for (let i = 0; i < np; i++) {
+      const a = this.rnd() * Math.PI * 2;
+      const v = (0.15 + 0.25 * this.rnd()) * sp;
+      PAL.pick(PAL.SOIL, this.rnd(), 0.12, 1.05 - 0.5 * wet, C, 0);
+      this.sprites.add(x, y + 0.004, z, Math.cos(a) * v, 0.15 * sp * this.rnd() + 0.15, Math.sin(a) * v,
+        0.005 + 0.004 * this.rnd(), 0.6, 0.3 + 0.15 * this.rnd(), 0.5, C[0], C[1], C[2], SpriteType.Grains, 0, K_DIRT, 0.08 + 0.06 * this.rnd());
     }
     if (wet < 0.35 && this.rnd() < 0.35 * Math.min(1, sp / 3)) {
       PAL.pick(PAL.DUST_SOIL, this.rnd(), 0.08, 1, C, 0);

@@ -156,11 +156,11 @@ ${LIGHTS_GLSL}
 attribute vec4 iPosSize;   // world xyz, radius
 attribute vec4 iColor;     // linear albedo rgb, opacity
 attribute vec4 iMisc;      // rotation, ground y under the centre, atlas tile, forward scattering
+uniform vec2 uNearFade;
 varying vec2 vUv;
 varying vec4 vColor;
 varying float vGround;
 varying float vSoft;
-varying float vDepth;
 void main() {
   vec3 C = iPosSize.xyz;
   float r = iPosSize.w;
@@ -169,6 +169,13 @@ void main() {
   vec4 mvC = viewMatrix * vec4( C, 1.0 );
   vec4 mvPosition = mvC + vec4( q * r, 0.0, 0.0 );
   gl_Position = projectionMatrix * mvPosition;
+  // (billboard: one depth for the whole quad) fade near the lens, and fade puffs that swallow the camera: their
+  // screen radius (in half screen heights) beyond ~1 only adds a flat veil and full-screen overdraw
+  float depth = -mvC.z;
+  float rN = r * projectionMatrix[ 1 ][ 1 ] / max( depth, 1e-3 );
+  float vis = smoothstep( uNearFade.x, uNearFade.y, depth ) * ( 1.0 - smoothstep( 1.0, 2.4, rN ) );
+  // an invisible quad is moved outside the clip volume: no fragments at all
+  if ( iColor.a * vis < 0.002 ) gl_Position = vec4( 0.0, 0.0, 2.0, 1.0 );
   #include <logdepthbuf_vertex>
   #include <fog_vertex>
   // world-space corner (camera right/up are the rows of the view matrix)
@@ -177,7 +184,6 @@ void main() {
   vec3 W = C + ( camR * q.x + camU * q.y ) * r;
   vGround = W.y - iMisc.y;
   vSoft = max( r * 0.55, 0.02 );
-  vDepth = -mvPosition.z;
   // volumetric-ish shading: corner normals bulge out of the billboard plane
   vec3 V = normalize( -mvC.xyz );
   // a puff is lit like a soft lump: corner normals bulge out of the billboard and lean towards the sky (the top
@@ -185,7 +191,7 @@ void main() {
   vec3 upV = normalize( viewMatrix[ 1 ].xyz );
   vec3 N = normalize( vec3( q * 0.85, 0.0 ) + V * 0.6 + upV * 0.55 );
   vec3 E = fxIrradiance( mvC.xyz + vec3( q * r * 0.5, 0.0 ), C + ( W - C ) * 0.5 + vec3( 0.0, 0.03, 0.0 ), N, V, 0.7, iMisc.w );
-  vColor = vec4( iColor.rgb * E * RECIPROCAL_PI, iColor.a );
+  vColor = vec4( iColor.rgb * E * RECIPROCAL_PI, iColor.a * vis );
   float tile = iMisc.z;
   vUv = ( position.xy * 0.5 + 0.5 ) * 0.5 + vec2( mod( tile, 2.0 ), floor( tile * 0.5 ) ) * 0.5;
 }
@@ -196,18 +202,15 @@ const PUFF_FRAG = /* glsl */ `
 #include <fog_pars_fragment>
 #include <logdepthbuf_pars_fragment>
 uniform sampler2D uTex;
-uniform vec2 uNearFade;
 varying vec2 vUv;
 varying vec4 vColor;
 varying float vGround;
 varying float vSoft;
-varying float vDepth;
 void main() {
   #include <logdepthbuf_fragment>
   float d = texture2D( uTex, vUv ).r;
   float a = vColor.a * d;
   a *= smoothstep( 0.0, vSoft, vGround );
-  a *= smoothstep( uNearFade.x, uNearFade.y, vDepth );
   if ( a < 0.002 ) discard;
   // denser parts self-shadow a little
   vec3 col = vColor.rgb * ( 1.08 - 0.25 * d );
@@ -224,25 +227,32 @@ const SPRITE_VERT = /* glsl */ `
 #include <logdepthbuf_pars_vertex>
 ${LIGHTS_GLSL}
 attribute vec4 iPosSize;   // world xyz, radius
-attribute vec4 iVel;       // world velocity, glint (0 soil, 1 water)
+attribute vec4 iVel;       // world velocity, type + pattern seed (0 soil speck, 1 droplet, 2 grain parcel, 3 water sheet)
 attribute vec4 iColor;     // albedo, opacity
 uniform float uShutter;
 uniform float uPixelScale; // projection[1][1] * viewport height / 2
+uniform vec3 uCamVel;      // camera velocity (world, m/s): motion blur is relative to the (chasing) camera
 varying vec2 vQ;
 varying vec4 vColor;
+varying vec3 vMisc;        // x: 0 speck / drop, 1 grain parcel, 2 sheet; y: pattern seed; z: grain pattern contrast
 void main() {
   vec3 P = iPosSize.xyz;
   float s = iPosSize.w;
-  vec3 D = iVel.xyz * uShutter;
+  float typ = floor( iVel.w + 1e-3 );
+  float seed = iVel.w - typ;
+  float drop = typ == 1.0 ? 1.0 : 0.0;
+  float water = ( typ == 1.0 || typ == 3.0 ) ? 1.0 : 0.0;
+  // streak length (motion blur) per kind: spray sheets smear into long jets
+  vec3 D = ( iVel.xyz - uCamVel ) * ( uShutter * ( typ == 3.0 ? 6.0 : typ == 2.0 ? 1.4 : 1.0 ) );
   vec4 mv0 = viewMatrix * vec4( P - D, 1.0 );
   vec4 mv1 = viewMatrix * vec4( P, 1.0 );
   float z = max( -mv1.z, 0.05 );
   // keep at least ~1.2 px wide; fade instead of shrinking further (avoids sub-pixel shimmer)
   float px = s * uPixelScale / z;
-  float k = max( 1.0, ( 1.2 + 0.4 * iVel.w ) / max( px, 1e-4 ) );
+  float k = max( 1.0, ( 1.2 + 0.4 * drop ) / max( px, 1e-4 ) );
   float sw = s * k;
-  // soil specks fade with their covered area; water drops are glints (fade slower)
-  float alpha = iColor.a / mix( k * k, k, iVel.w );
+  // specks, parcels and sheets fade with their covered area; water drops are glints (fade slower)
+  float alpha = iColor.a / mix( k * k, k, drop );
   vec2 axis = mv1.xy - mv0.xy;
   float len = length( axis );
   vec2 dir = len > 1e-6 ? axis / len : vec2( 0.0, 1.0 );
@@ -252,18 +262,22 @@ void main() {
   mv.xy += dir * position.x * sw + perp * position.y * sw;
   // energy conserving streaks
   alpha *= sw / ( sw + len * 0.5 );
+  // big soft spray must not smear over the lens when it flies at the camera
+  if ( typ >= 2.0 ) alpha *= smoothstep( 0.12, 0.5, z );
   gl_Position = projectionMatrix * mv;
   vec4 mvPosition = mv;
   #include <logdepthbuf_vertex>
   #include <fog_vertex>
   vec3 V = normalize( -mv1.xyz );
   vec3 N = normalize( vec3( position.xy * 0.7, 0.0 ) + V );
-  vec3 E = fxIrradiance( mv1.xyz, P, N, V, 0.4, 0.25 + 0.35 * iVel.w );
+  vec3 E = fxIrradiance( mv1.xyz, P, N, V, 0.4, 0.25 + 0.35 * water );
   vec3 col = iColor.rgb * E * RECIPROCAL_PI;
-  // droplets: a little extra sparkle from the brightest light around (specular of a tiny sphere)
-  col += iVel.w * 0.12 * E;
+  // droplets: a little extra sparkle from the brightest light around (specular of a tiny sphere); sheets a hint
+  col += ( drop * 0.12 + ( water - drop ) * 0.04 ) * E;
   vColor = vec4( col, alpha );
   vQ = position.xy;
+  // grains are ~2 px per pattern cell at full contrast: blend them into an even haze before they alias
+  vMisc = vec3( max( typ - 1.0, 0.0 ), seed, smoothstep( 1.5, 4.0, px * k / 2.3 ) );
 }
 `;
 
@@ -273,12 +287,46 @@ const SPRITE_FRAG = /* glsl */ `
 #include <logdepthbuf_pars_fragment>
 varying vec2 vQ;
 varying vec4 vColor;
+varying vec3 vMisc;
+vec2 fxHash22( vec2 p ) {
+  vec3 p3 = fract( vec3( p.xyx ) * vec3( 0.1031, 0.1030, 0.0973 ) );
+  p3 += dot( p3, p3.yzx + 33.33 );
+  return fract( ( p3.xx + p3.yz ) * p3.zy );
+}
+// one round grain per cell of a jittered grid, random radius in [rmin, rmax] (cell units)
+float fxGrains( vec2 p, float rmin, float rmax ) {
+  vec2 c = floor( p );
+  vec2 h = fxHash22( c );
+  float r = mix( rmin, rmax, fract( h.x * 7.13 + h.y * 3.71 ) );
+  vec2 o = r + ( 1.0 - 2.0 * r ) * h;
+  return 1.0 - smoothstep( r * 0.5, r, length( p - c - o ) );
+}
 void main() {
   #include <logdepthbuf_fragment>
   float d = length( vQ );
-  float a = vColor.a * ( 1.0 - smoothstep( 0.55, 1.0, d ) );
+  float a;
+  vec3 col = vColor.rgb;
+  if ( vMisc.x < 0.5 ) {
+    a = vColor.a * ( 1.0 - smoothstep( 0.55, 1.0, d ) );
+  } else if ( vMisc.x < 1.5 ) {
+    // a parcel of fine soil: loose grains (smeared along the motion like the streak) in a thin haze of finer stuff
+    vec2 o = vec2( 61.0, 113.0 ) * vMisc.y;
+    float gr = max( fxGrains( vQ * 2.3 + o, 0.16, 0.34 ), 0.8 * fxGrains( vQ * 3.7 + o.yx + 7.0, 0.12, 0.3 ) );
+    gr = mix( 0.45, gr, vMisc.z );
+    a = vColor.a * ( 1.0 - smoothstep( 0.3, 1.0, d ) ) * ( 0.16 + 0.84 * gr );
+    // the haze of fines scatters light (looks paler), the grains are solid soil and shade each other
+    col *= mix( 1.25, 0.8, gr );
+  } else {
+    // a sheet of water spray smeared into a jet along its motion: thin filaments that catch the light
+    float fil = 0.5 + 0.5 * sin( ( vQ.y * 2.7 + vMisc.y * 2.0 ) * 3.14159 );
+    fil *= fil;
+    fil = mix( 0.4, fil * fil, vMisc.z );
+    float env = ( 1.0 - smoothstep( 0.35, 1.0, abs( vQ.y ) ) ) * ( 1.0 - smoothstep( 0.45, 1.0, abs( vQ.x ) ) );
+    a = vColor.a * env * ( 0.25 + 0.75 * fil );
+    col *= 0.8 + 0.7 * fil;
+  }
   if ( a < 0.004 ) discard;
-  gl_FragColor = vec4( vColor.rgb, a );
+  gl_FragColor = vec4( col, a );
   #include <tonemapping_fragment>
   #include <colorspace_fragment>
   #include <fog_fragment>
@@ -306,7 +354,7 @@ export function makePuffMaterial(tex: THREE.Texture): THREE.ShaderMaterial {
 
 export function makeSpriteMaterial(): THREE.ShaderMaterial {
   const m = new THREE.ShaderMaterial({
-    uniforms: baseUniforms({ uShutter: { value: 1 / 220 }, uPixelScale: { value: 600 } }),
+    uniforms: baseUniforms({ uShutter: { value: 1 / 220 }, uPixelScale: { value: 600 }, uCamVel: { value: new THREE.Vector3() } }),
     vertexShader: SPRITE_VERT,
     fragmentShader: SPRITE_FRAG,
     lights: true,
