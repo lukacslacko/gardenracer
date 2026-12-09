@@ -5,7 +5,7 @@ import { GAMEPAD_HELP, KEYBOARD_HELP, type GameAction } from '../game/inputBindi
 import type { ConfirmRequest } from './bridge';
 import { button, esc, h, kbds } from './dom';
 import { ICONS } from './icons';
-import { saveSettings, settings, setFlag, THROTTLE_LIMITS } from './settings';
+import { CAR_LIMITS, CAR_PRESETS, saveSettings, settings, setFlag, type CarSetup } from './settings';
 
 export type ModalKind = 'help' | 'settings' | 'confirm';
 
@@ -60,7 +60,8 @@ export class Overlays {
   private readonly assistSw: Switch;
   private readonly ghostSw: Switch;
   private readonly stableSw: Switch;
-  private readonly limitBtns = new Map<number, HTMLButtonElement>();
+  private readonly presetBtns = new Map<string, HTMLButtonElement>();
+  private readonly carSliders: Array<{ key: keyof CarSetup; input: HTMLInputElement; val: HTMLSpanElement; fmt: (v: number) => string }> = [];
   private night = -1;
   private qualityShown: QualityLevel | null | undefined = undefined;
   /** fired when a modal opens / closes */
@@ -108,7 +109,7 @@ export class Overlays {
       'div',
       'gr-card-foot gr-sticky-foot',
       '<span class="gr-foot-hint gr-foot-2"><span>Hit <kbd>W</kbd> to start driving · hold <kbd>Shift</kbd> for gentle throttle · <kbd>H</kbd> brings this back</span>' +
-        '<span class="gr-foot-sub">New to RC cars? <b>Settings → Throttle limit 60%</b> tames the launch.</span></span>',
+        '<span class="gr-foot-sub">New to RC cars? <b>Settings → Car setup → Easy</b> gives a slower, calmer car.</span></span>',
       this.helpCard,
     );
     button('gr-btn gr-primary', `Let's drive ${ICONS.play}`, () => this.closeModal(), foot);
@@ -140,6 +141,10 @@ export class Overlays {
     button('gr-card-close', ICONS.close, () => this.closeModal(), this.settingsCard, 'Close');
     h('div', 'gr-card-head', `<div class="gr-card-title"><small>Garden Racer</small>Settings</div>`, this.settingsCard);
     const set = h('div', 'gr-set', undefined, this.settingsCard);
+    // car setup gets its own full-width block below the general settings
+    const carBox = h('div', 'gr-set gr-carset', undefined, this.settingsCard);
+    const carRow = (label: string, sub = ''): HTMLDivElement =>
+      h('div', 'gr-set-row', `<div class="gr-set-l">${esc(label)}${sub ? `<small>${esc(sub)}</small>` : ''}</div>`, carBox);
     const row = (label: string, sub = ''): HTMLDivElement => {
       const r = h('div', 'gr-set-row', `<div class="gr-set-l">${esc(label)}${sub ? `<small>${esc(sub)}</small>` : ''}</div>`, set);
       return r;
@@ -165,32 +170,44 @@ export class Overlays {
       saveSettings();
       this.setSwitch(this.shakeSw, settings.cameraShake);
     });
-    const limSeg = h('div', 'gr-seg', undefined, row('Throttle limit', 'Caps power and top speed (transmitter end-point)'));
-    for (const l of THROTTLE_LIMITS) {
-      this.limitBtns.set(l, button('', `${Math.round(l * 100)}%`, () => {
-        settings.throttleLimit = l;
-        saveSettings();
-        this.syncLimit();
-      }, limSeg));
-    }
     this.assistSw = this.makeSwitch(row('Traction assist', 'Keyboard: eases the throttle in slow turns and slides'), () => {
       settings.tractionAssist = !settings.tractionAssist;
       saveSettings();
       this.setSwitch(this.assistSw, settings.tractionAssist);
     });
-    const steerRow = row('Steering speed', 'How fast keyboard steering builds up');
-    const range = h('input', 'gr-range', undefined, steerRow);
-    range.type = 'range';
-    range.min = '0.6';
-    range.max = '1.6';
-    range.step = '0.05';
-    range.value = String(settings.steerSpeed);
-    range.setAttribute('aria-label', 'Steering speed');
-    range.addEventListener('input', () => {
-      settings.steerSpeed = parseFloat(range.value) || 1;
-      saveSettings();
-    });
-    range.addEventListener('change', () => range.blur());
+    // ---- car setup: presets + fine-grained sliders (applied live by Game) ----------------------------------
+    const pSeg = h('div', 'gr-seg', undefined, carRow('Car setup', 'One-click presets — fine-tune with the sliders'));
+    for (const p of CAR_PRESETS) {
+      this.presetBtns.set(p.name, button('', p.name, () => {
+        Object.assign(settings, p.setup);
+        saveSettings();
+        this.syncCar();
+      }, pSeg));
+    }
+    const pct = (v: number) => `${Math.round(v * 100)} %`;
+    const speed = (v: number) => (settings.units === 'mph' ? `${Math.round(v * 0.621371)} mph` : `${Math.round(v)} km/h`);
+    const slider = (label: string, sub: string, key: keyof CarSetup, step: number, fmt: (v: number) => string) => {
+      const r = carRow(label, sub);
+      const wrap = h('div', 'gr-slide', undefined, r);
+      const val = h('span', 'gr-slide-v', '', wrap);
+      const input = h('input', 'gr-range', undefined, wrap);
+      input.type = 'range';
+      input.min = String(CAR_LIMITS[key][0]);
+      input.max = String(CAR_LIMITS[key][1]);
+      input.step = String(step);
+      input.setAttribute('aria-label', label);
+      input.addEventListener('input', () => {
+        settings[key] = parseFloat(input.value);
+        saveSettings();
+        this.syncCar();
+      });
+      input.addEventListener('change', () => input.blur());
+      this.carSliders.push({ key, input, val, fmt });
+    };
+    slider('Top speed', 'The speed controller caps the motor', 'carTopSpeed', 1, speed);
+    slider('Acceleration', 'Motor punch and throttle softness', 'carAccel', 0.01, pct);
+    slider('Turning speed', 'How fast the steering reacts', 'carTurning', 0.01, pct);
+    slider('Steering lock', 'Less = wider, calmer turns', 'carLock', 0.01, pct);
     const uSeg = h('div', 'gr-seg', undefined, row('Speed units'));
     this.kmhBtn = button('', 'km/h', () => this.setUnits('kmh'), uSeg);
     this.mphBtn = button('', 'mph', () => this.setUnits('mph'), uSeg);
@@ -219,7 +236,7 @@ export class Overlays {
     this.setSwitch(this.ghostSw, settings.showGhost);
     this.setSwitch(this.stableSw, settings.stableCockpit);
     this.syncUnits();
-    this.syncLimit();
+    this.syncCar();
 
     // ---- confirm ---------------------------------------------------------------------------------
     this.confirmCard = h('div', 'gr-card gr-small', undefined, this.layer);
@@ -411,6 +428,7 @@ export class Overlays {
     settings.units = u;
     saveSettings();
     this.syncUnits();
+    this.syncCar();
   }
 
   private syncUnits(): void {
@@ -418,8 +436,16 @@ export class Overlays {
     this.mphBtn.classList.toggle('gr-on', settings.units === 'mph');
   }
 
-  private syncLimit(): void {
-    for (const [l, b] of this.limitBtns) b.classList.toggle('gr-on', Math.abs(l - settings.throttleLimit) < 0.01);
+  private syncCar(): void {
+    for (const sl of this.carSliders) {
+      const v = settings[sl.key];
+      if (document.activeElement !== sl.input) sl.input.value = String(v);
+      sl.val.textContent = sl.fmt(v);
+    }
+    for (const p of CAR_PRESETS) {
+      const on = (Object.keys(p.setup) as Array<keyof CarSetup>).every((k) => Math.abs(settings[k] - p.setup[k]) < 0.005 * Math.max(1, p.setup[k]));
+      this.presetBtns.get(p.name)?.classList.toggle('gr-on', on);
+    }
   }
 
   private syncQuality(): void {

@@ -258,6 +258,7 @@ export const HUD_CSS = /* css */ `
 .gr-pause-title .gr-pi { width: 42px; height: 42px; border-radius: 13px; display: grid; place-items: center; background: rgba(255,255,255,.08); }
 .gr-pause-title .gr-pi svg { width: 20px; height: 20px; }
 .gr-set { display: flex; flex-direction: column; margin-top: 10px; }
+.gr-carset { margin-top: 6px; padding-top: 4px; border-top: 1px solid rgba(255,255,255,.12); }
 .gr-set-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 8.5px 0; border-bottom: 1px solid rgba(255,255,255,.07); }
 .gr-set-row:last-child { border-bottom: 0; }
 .gr-set-row .gr-set-l { display: flex; flex-direction: column; gap: 2px; font-size: 14px; font-weight: 650; }
@@ -270,6 +271,10 @@ export const HUD_CSS = /* css */ `
 .gr-switch::after { content: ""; position: absolute; left: 3px; top: 3px; width: 21px; height: 21px; border-radius: 50%; background: #fff; box-shadow: 0 2px 5px rgba(0,0,0,.35); transition: transform .2s cubic-bezier(.3,.9,.4,1.2); }
 .gr-switch[aria-checked="true"] { background: var(--gr-accent); }
 .gr-switch[aria-checked="true"]::after { transform: translateX(19px); }
+/* slider with a value read-out (car setup) */
+.gr-slide { display: inline-flex; align-items: center; gap: 10px; }
+.gr-slide .gr-range { width: 130px; }
+.gr-slide-v { min-width: 58px; text-align: right; font: 700 12.5px/1 var(--gr-font); color: var(--gr-text); font-variant-numeric: tabular-nums; }
 .gr-range { -webkit-appearance: none; appearance: none; width: 160px; height: 5px; border-radius: 3px; background: rgba(255,255,255,.18); outline: none; cursor: pointer; }
 .gr-range::-webkit-slider-thumb { -webkit-appearance: none; width: 18px; height: 18px; border-radius: 50%; background: var(--gr-accent); box-shadow: 0 2px 6px rgba(0,0,0,.4); }
 .gr-range::-moz-range-thumb { width: 18px; height: 18px; border: 0; border-radius: 50%; background: var(--gr-accent); }
@@ -291,6 +296,7 @@ export const HUD_CSS = /* css */ `
   .gr-card.gr-settings { width: min(900px, 94vw); }
   .gr-settings .gr-set { display: grid; grid-template-columns: 1fr 1fr; column-gap: 34px; }
   .gr-settings .gr-set-row:last-child { border-bottom: 1px solid rgba(255,255,255,.07); }
+  .gr-settings .gr-carset .gr-set-row:first-child { grid-column: 1 / -1; }
 }
 @media (max-height: 700px) {
   /* small laptop windows: tighter help card (the sticky footer keeps "Let's drive" in view) */

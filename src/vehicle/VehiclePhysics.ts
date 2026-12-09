@@ -261,6 +261,36 @@ export class VehiclePhysics {
     };
   }
 
+  /** the spec's tuned values before any driver car setup (setTuning scales from these) */
+  private readonly tuneBase = {
+    maxMotorRpm: 0, stallTorque: 0, throttleResponse: 0, servoRate: 0, maxAngle: 0,
+  };
+
+  /**
+   * Driver's car setup (Settings → Car setup), applied live:
+   * - topSpeedKmh: the ESC caps the motor's free speed so the car tops out near this speed (calibrated, see below)
+   * - accel 0.15..1: ESC current limit (caps low-speed torque) and a softer throttle ramp
+   * - turning 0.2..1: steering servo speed
+   * - lock 0.5..1: maximum wheel angle
+   */
+  setTuning(topSpeedKmh: number, accel: number, turning: number, lock: number): void {
+    const b = this.tuneBase;
+    if (b.maxMotorRpm === 0) {
+      const d0 = this.spec.drivetrain, s0 = this.spec.steering;
+      b.maxMotorRpm = d0.maxMotorRpm;
+      b.stallTorque = d0.stallTorque;
+      b.throttleResponse = d0.throttleResponse;
+      b.servoRate = s0.servoRate;
+      b.maxAngle = s0.maxAngle;
+    }
+    const d = this.spec.drivetrain, st = this.spec.steering;
+    d.maxMotorRpm = b.maxMotorRpm * Math.min(1.05, freeSpeedFraction(topSpeedKmh));
+    d.torqueLimit = clamp(accel, 0.05, 1);
+    d.throttleResponse = b.throttleResponse + 0.28 * (1 - clamp(accel, 0, 1));
+    st.servoRate = b.servoRate * clamp(turning, 0.1, 1);
+    st.maxAngle = b.maxAngle * clamp(lock, 0.3, 1);
+  }
+
   /**
    * Wheel angle (rad) that ControlInput.steer = 1 commands at the given speed (speed-sensitive servo range), e.g. for
    * a path follower: steer = atan(curvature * wheelbase) / steerLimit(speed).
@@ -1174,3 +1204,25 @@ const _qa = new THREE.Quaternion();
 const _qb = new THREE.Quaternion();
 const _qc = new THREE.Quaternion();
 const _v = new THREE.Vector3();
+
+/**
+ * Motor free-speed fraction (of the spec's) that makes the car top out at `kmh` on flat ground. Measured
+ * calibration: with the linear torque-speed motor the achieved top speed sits below the free speed by an amount that
+ * grows with speed (drag, rolling resistance); interpolated from flat-ground runs (see setTuning).
+ */
+function freeSpeedFraction(kmh: number): number {
+  const T = TOP_SPEED_CAL;
+  if (kmh <= T[0][0]) return (T[0][1] * kmh) / T[0][0];
+  for (let i = 1; i < T.length; i++) {
+    if (kmh <= T[i][0]) {
+      const f = (kmh - T[i - 1][0]) / (T[i][0] - T[i - 1][0]);
+      return T[i - 1][1] + (T[i][1] - T[i - 1][1]) * f;
+    }
+  }
+  return T[T.length - 1][1];
+}
+/** [achieved top speed km/h, free-speed fraction]: full throttle on flat lawn / dirt, measured in a 50 m garden */
+const TOP_SPEED_CAL: ReadonlyArray<readonly [number, number]> = [
+  [8.1, 0.1], [16.2, 0.2], [24.3, 0.3], [35.8, 0.45], [46.8, 0.6], [57, 0.75], [66.5, 0.9], [72.8, 1.0], [75, 1.035],
+];
+

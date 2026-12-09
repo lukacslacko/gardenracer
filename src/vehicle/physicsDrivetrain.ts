@@ -118,12 +118,15 @@ export class Drivetrain {
     let Tm = 0;
     // overrun braking only while the ESC is still driving (partial throttle); at neutral the decaying motor
     // current must not brake the wheels (that is the drag brake's job, and in the air it would pitch the car)
+    // ESC current limit (driver's car setup "acceleration"): caps the torque at low speed only, so the launch gets
+    // gentler while the top speed (where the motor curve is below the cap anyway) stays where it was set
+    const cap = Ts * (d.torqueLimit ?? 1);
     if (u > 1e-4) {
       Tm = Ts * (u - wm / omegaFree);
-      Tm = clamp(Tm, this.driveCmd > 0 ? -d.coastTorque * Ts : 0, Ts * u);
+      Tm = clamp(Tm, this.driveCmd > 0 ? -d.coastTorque * Ts : 0, Math.min(Ts * u, cap));
     } else if (u < -1e-4) {
       Tm = Ts * (u - wm / omegaFree);
-      Tm = clamp(Tm, Ts * u, this.driveCmd < 0 ? d.coastTorque * Ts : 0);
+      Tm = clamp(Tm, Math.max(Ts * u, -cap), this.driveCmd < 0 ? d.coastTorque * Ts : 0);
     }
     this.motorTorque = Tm;
     const Tc = Tm * d.gearRatio * d.efficiency;

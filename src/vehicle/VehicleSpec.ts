@@ -94,6 +94,8 @@ export interface VehicleSpec {
     frontBias: number;
     /** max brake torque per wheel (N m) */
     brakeTorque: number;
+    /** ESC current limit as a fraction of the stall torque (driver's car setup; default 1 = none) */
+    torqueLimit?: number;
     /** reverse power fraction */
     reverseScale: number;
     /** brake held at standstill for this long (s) before the ESC switches to reverse */

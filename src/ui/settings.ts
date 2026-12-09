@@ -23,20 +23,43 @@ export interface UserSettings {
   showGhost: boolean;
   /** driver / bumper cam: filter the car's pitch and roll chatter (the view stays level-ish, steering stays direct) */
   stableCockpit: boolean;
+  /** car setup: top speed (km/h, 10..75) — the ESC limits the motor's free speed */
+  carTopSpeed: number;
+  /** car setup: acceleration 0.15..1 (motor torque / current limit and a softer throttle ramp) */
+  carAccel: number;
+  /** car setup: turning speed 0.2..1 (steering servo speed and keyboard steering build-up) */
+  carTurning: number;
+  /** car setup: steering lock 0.5..1 (maximum wheel angle; less = wider, calmer turns) */
+  carLock: number;
 }
+
+export interface CarSetup {
+  carTopSpeed: number;
+  carAccel: number;
+  carTurning: number;
+  carLock: number;
+}
+
+export const CAR_LIMITS = {
+  carTopSpeed: [10, 75], carAccel: [0.15, 1], carTurning: [0.2, 1], carLock: [0.5, 1],
+} as const satisfies Record<keyof CarSetup, readonly [number, number]>;
+
+/** One-click car setups (the sliders fine-tune from there). */
+export const CAR_PRESETS: ReadonlyArray<{ name: string; setup: CarSetup }> = [
+  { name: 'Easy', setup: { carTopSpeed: 22, carAccel: 0.35, carTurning: 0.45, carLock: 0.75 } },
+  { name: 'Relaxed', setup: { carTopSpeed: 35, carAccel: 0.55, carTurning: 0.65, carLock: 0.85 } },
+  { name: 'Sport', setup: { carTopSpeed: 55, carAccel: 0.85, carTurning: 0.9, carLock: 1 } },
+  { name: 'Full', setup: { carTopSpeed: 75, carAccel: 1, carTurning: 1, carLock: 1 } },
+];
 
 const KEY = 'gardenracer.settings.v1';
 
 export const THROTTLE_LIMITS = [0.6, 0.8, 1] as const;
 
-/**
- * New players start at an 80 % throttle end-point: full power from the start line reached ~35 km/h and the west fence
- * within 1.7 s of the first key press. The garden never lets the car reach top speed anyway; what 80 % mainly does
- * is soften the launch. Saved profiles keep their own value (Settings → Throttle limit; the help card mentions it).
- */
+/** Defaults: the 'Sport' car setup (Settings → Car setup has Easy / Relaxed presets for a calmer car). */
 const DEFAULTS: UserSettings = {
-  steerSpeed: 1, cameraShake: true, showFps: false, units: 'kmh', throttleLimit: 0.8, tractionAssist: true, showGhost: true,
-  stableCockpit: true,
+  steerSpeed: 1, cameraShake: true, showFps: false, units: 'kmh', throttleLimit: 1, tractionAssist: true, showGhost: true,
+  stableCockpit: true, ...CAR_PRESETS[2].setup,
 };
 
 function load(): UserSettings {
@@ -49,7 +72,14 @@ function load(): UserSettings {
       if (typeof v.cameraShake === 'boolean') s.cameraShake = v.cameraShake;
       if (typeof v.showFps === 'boolean') s.showFps = v.showFps;
       if (v.units === 'kmh' || v.units === 'mph') s.units = v.units;
-      if (typeof v.throttleLimit === 'number' && Number.isFinite(v.throttleLimit)) s.throttleLimit = Math.min(1, Math.max(0.6, v.throttleLimit));
+      // the old throttle end-point (0.6 / 0.8 / 1) became the car setup's top speed + acceleration
+      if (typeof v.throttleLimit === 'number' && Number.isFinite(v.throttleLimit) && v.carTopSpeed === undefined) {
+        s.carTopSpeed = Math.round(73 * Math.min(1, Math.max(0.6, v.throttleLimit)));
+      }
+      for (const k of Object.keys(CAR_LIMITS) as Array<keyof CarSetup>) {
+        const val = v[k];
+        if (typeof val === 'number' && Number.isFinite(val)) s[k] = Math.min(CAR_LIMITS[k][1], Math.max(CAR_LIMITS[k][0], val));
+      }
       if (typeof v.tractionAssist === 'boolean') s.tractionAssist = v.tractionAssist;
       if (typeof v.showGhost === 'boolean') s.showGhost = v.showGhost;
       if (typeof v.stableCockpit === 'boolean') s.stableCockpit = v.stableCockpit;
@@ -63,7 +93,11 @@ function load(): UserSettings {
 /** Live settings object (mutate, then call saveSettings()). */
 export const settings: UserSettings = load();
 
+/** bumped on every saveSettings() (Game re-applies the car setup when it changes) */
+export const settingsMeta = { version: 0 };
+
 export function saveSettings(): void {
+  settingsMeta.version++;
   try {
     localStorage.setItem(KEY, JSON.stringify(settings));
   } catch {

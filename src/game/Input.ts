@@ -201,8 +201,9 @@ export class Input {
     // steering: speed-dependent build-up, return-to-centre, counter-steer through centre
     const sTarget = (right ? 1 : 0) - (left ? 1 : 0);
     const hi = smoothstep(1.5, 14, speed);
-    const inRate = lerp(5.0, 2.3, hi) * settings.steerSpeed;
-    const outRate = lerp(7.5, 5.0, hi) * settings.steerSpeed;
+    const steerMul = 0.35 + 0.65 * settings.carTurning;
+    const inRate = lerp(5.0, 2.3, hi) * steerMul;
+    const outRate = lerp(7.5, 5.0, hi) * Math.max(0.6, steerMul);
     let s = this.kbSteer;
     if (sTarget === 0) s = approach(s, 0, outRate * dt);
     else if (s * sTarget < 0) s = approach(s, sTarget, (outRate + inRate) * dt);

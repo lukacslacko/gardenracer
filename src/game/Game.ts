@@ -21,6 +21,7 @@ import { TrackEditor } from '../track/TrackEditor';
 import { TrackStore } from '../track/TrackStore';
 import { startPose } from '../track/trackGeom';
 import { Hud, type HudData } from '../ui/Hud';
+import { settings, settingsMeta } from '../ui/settings';
 import { CarModel } from '../vehicle/CarModel';
 import { VehiclePhysics } from '../vehicle/VehiclePhysics';
 import { DEFAULT_SPEC } from '../vehicle/VehicleSpec';
@@ -172,7 +173,9 @@ export class Game {
     this.garden.setGroundUniforms(this.groundTex.uniforms);
     this.ground.waterDepthProvider = (x, z) => this.garden.waterDepthAt(x, z);
 
-    this.physics = new VehiclePhysics(this.ground, DEFAULT_SPEC);
+    // physics gets its own spec copy: the driver's car setup retunes motor and steering values in place
+    this.physics = new VehiclePhysics(this.ground, structuredClone(DEFAULT_SPEC));
+    this.applyCarSetup();
     this.car = new CarModel(DEFAULT_SPEC, { quality: q });
     scene.add(this.car.root);
     this.ghost = new CarModel(DEFAULT_SPEC, { ghost: true, quality: q });
@@ -368,6 +371,7 @@ export class Game {
     // after a couple of frames for its translucent backdrop, the 3D scene is not drawn at all.
     const planning = this.editor.isOpen;
     this.plannerFrames = planning ? this.plannerFrames + 1 : 0;
+    this.applyCarSetup();
     if (planning && this.plannerFrames > 2) {
       this.input.poll(dt);
       this.updatePlanner(dt);
@@ -502,6 +506,16 @@ export class Game {
   canRight(): boolean {
     const s = this.physics.state;
     return this.tilted() || s.velocity.lengthSq() < RESCUE_SPEED * RESCUE_SPEED || this.stallT > RESCUE_STALL_S;
+  }
+
+  // ---- car setup (Settings → Car setup) ---------------------------------------------------------------
+
+  private carSetupVersion = -1;
+
+  private applyCarSetup(): void {
+    if (this.carSetupVersion === settingsMeta.version) return;
+    this.carSetupVersion = settingsMeta.version;
+    this.physics.setTuning(settings.carTopSpeed, settings.carAccel, settings.carTurning, settings.carLock);
   }
 
   // ---- light visibility ----------------------------------------------------------------------

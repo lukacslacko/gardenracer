@@ -2,7 +2,7 @@
 // skipped and still open, last / best, this session's laps), next-gate pointer, arc speedometer, toasts for bus
 // 'notify' + 'lap' events, compact lap / best / wrong-way banner, camera label on change, status chips (camera, day /
 // night, headlights, sound, controls — all clickable), help overlay (first start), pause menu, settings (quality,
-// sound, day/night, shake, units, throttle limit, traction assist, ghost, cockpit stabilisation, reset garden with
+// sound, day/night, shake, units, car setup (top speed, acceleration, turning, steering lock), traction assist, ghost, cockpit stabilisation, reset garden with
 // confirmation). Help, settings and confirmation cards pause the game while they are open (if it was running) and
 // resume it on close. Per-frame update only touches the DOM when something changed.
 //
