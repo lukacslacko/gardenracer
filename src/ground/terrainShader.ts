@@ -2,7 +2,7 @@
 // per-pixel ground material (injected into MeshStandardMaterial so three's lights, shadows, fog, env map apply).
 // Owner: terrain-render.
 import { FENCE } from '../world/layout';
-import { GROUND_GLSL, WEAR_REF } from './GroundTextures';
+import { GROUND_GLSL, TREAD, WEAR_REF } from './GroundTextures';
 import { LAYER, LAYER_RELIEF } from './terrainMaterials';
 import { SURROUND_BLEND, SURROUND_GLSL } from './terrainSurround';
 
@@ -60,7 +60,8 @@ ${GROUND_GLSL}
 ${SURROUND_GLSL}
 uniform vec3 uTerrainCam;
 uniform sampler2D uGroundDetailTex;
-uniform sampler2D uTerrainWearTex;    // R grassFlat, G wetness, B compaction rise, A loose change (GroundTextures)
+// layer 0: R grassFlat, G wetness, B compaction rise, A loose change; layer 1: tyre prints (GroundTextures header)
+uniform highp sampler2DArray uTerrainWearTex;
 uniform highp sampler2DArray uMatA;
 uniform highp sampler2DArray uMatB;
 uniform float uTileInv[5];
@@ -95,6 +96,38 @@ void terrainSampleLayer(int L, vec2 xz, vec2 dx, vec2 dy, float mask, out vec4 A
   A = mix(a1, a2, t);
   B = mix(b1, b2, t);
 }
+
+// ---- tyre prints: the knob pattern of the car's tyres (CarModel: 4 staggered rows of 8.4 x 8.6 mm knobs at
+// +-6.6 / +-19.8 mm, 34 per row = 13.3 mm pitch; two tilted shoulder rows at +-30 mm that only print in soft soil).
+// sig: tyre-surface coordinate (m), v: lateral position on the tyre (m). Returns how far the soil is pressed in
+// (1 = under a knob). e = edge softness (m) along sig / v; fade -> 1 band-limits the pattern to its mean coverage
+// once a pixel spans about half a pitch (no shimmer at distance). grow: crumbs breaking into / out of the hole
+// edges (m); hard: 0 soft .. 1 firm soil, where the crowned tyre's outer rows and shoulders print shallower.
+#define TR_PITCH ${TREAD.pitch.toFixed(6)}
+#define TR_PERIOD ${TREAD.period.toFixed(6)}
+#define TR_VREF ${TREAD.vRef.toFixed(4)}
+float trBox(float x, float h, float e) { return 1.0 - smoothstep(h - e, h + e, abs(x)); }
+float treadDent(float sig, float v, vec2 e, vec2 fade, float grow, float hard) {
+  float vc, off, ha, hb, k, row;
+  if (abs(v) < 0.0264) {
+    row = clamp(floor((v + 0.0264) * (1.0 / 0.0132)), 0.0, 3.0);
+    vc = row * 0.0132 - 0.0198;
+    off = mod(row, 2.0) * 0.5;
+    ha = 0.0039; hb = 0.004; k = 1.0 - 0.35 * hard * step(0.013, abs(vc));
+  } else {
+    row = v > 0.0 ? 4.0 : 5.0;
+    vc = sign(v) * 0.0302;
+    off = v > 0.0 ? 0.75 : 0.25;
+    ha = 0.003; hb = 0.0036; k = 0.6 * (1.0 - 0.7 * hard);
+  }
+  float q = sig * (1.0 / TR_PITCH) - off;
+  float b = (fract(q + 0.5) - 0.5) * TR_PITCH;
+  // knobs wear unevenly and soil gives way unevenly: per-knob depth
+  k *= 0.72 + 0.28 * fract(sin(floor(q + 0.5) * 12.9898 + row * 78.233) * 43758.5453);
+  float dv = mix(trBox(v - vc, ha + grow, e.y), 0.6, fade.y);
+  float ds = mix(trBox(b, hb + grow, e.x), 0.6, fade.x);
+  return dv * ds * k * trBox(v, 0.0335, 0.0015 + e.y);
+}
 `;
 
 /** Replaces <map_fragment>: computes the whole ground surface into tAlbedo/tRough/tAO/tNormalW. */
@@ -105,7 +138,15 @@ export const TERRAIN_FRAGMENT_MAIN = /* glsl */ `
   vec2 guv = groundUV(xz);
   float dOut = gardenOutsideDist(xz);
   vec4 S = texture2D(uSurfaceTex, guv);
-  vec4 S2 = texture2D(uTerrainWearTex, guv);
+  vec4 S2 = texture(uTerrainWearTex, vec3(guv, 0.0));
+#ifndef TERRAIN_NO_PRINTS
+  vec4 TP = texture(uTerrainWearTex, vec3(guv, 1.0));
+#else
+  vec4 TP = vec4(0.5, 0.5, 0.5, 0.0);   // perf A/B probe: no prints
+#endif
+  // lateral position on the printing tyre; its screen derivatives give the tyre's axes (uniform control flow here)
+  float tvN = TP.b * 2.0 - 1.0;
+  vec2 tvD = vec2(dFdx(tvN), dFdy(tvN));
   vec4 D = texture2D(uGroundDetailTex, guv);
   vec4 N1 = texture(uMatB, vec3(xz * (1.0 / 14.0), 5.0));
   vec4 N2 = texture(uMatB, vec3(xz * (1.0 / 3.3) + 0.5, 5.0));
@@ -156,7 +197,8 @@ export const TERRAIN_FRAGMENT_MAIN = /* glsl */ `
   looseAmt = max(looseAmt, clamp(dig / 0.012, 0.0, 1.0) * 0.8);
   looseAmt *= 1.0 - 0.6 * smoothstep(0.5, 1.0, comp) * (1.0 - piled);
   float keep = 1.0 - wGrav;
-  if (uTerrainMisc.x > 8.5) { wGrav = 0.0; lawn = 0.0; worn = 0.0; soil = 0.0; keep = 0.0; }
+  bool skipLayers = abs(uTerrainMisc.x - 9.0) < 0.5;   // debug view 9: perf probe without material layers
+  if (skipLayers) { wGrav = 0.0; lawn = 0.0; worn = 0.0; soil = 0.0; keep = 0.0; }
   float wl[5];
   wl[0] = soil * (1.0 - looseAmt) * keep;
   wl[1] = soil * looseAmt * keep;
@@ -171,7 +213,7 @@ export const TERRAIN_FRAGMENT_MAIN = /* glsl */ `
   // dominant one of terrainSampleLayer's two taps, one fetch per step); every layer is then sampled at the found
   // point. Faded out by 2.8 m and with the gravel weight.
   vec2 lxz = xz;
-  if (wGrav > 0.05 && uTerrainPom > 0.0 && uTerrainMisc.x < 8.5) {
+  if (wGrav > 0.05 && uTerrainPom > 0.0 && !skipLayers) {
     vec3 Vw = uTerrainCam - vec3(xz.x, vTerrainY, xz.y);
     float vd = length(Vw);
     float pomK = min(uTerrainPom, 1.0) * wGrav * (1.0 - smoothstep(1.2, 2.8, vd));
@@ -264,25 +306,74 @@ export const TERRAIN_FRAGMENT_MAIN = /* glsl */ `
   // flattened grass shows lighter, yellower, slightly glossy blade backs
   albedo = mix(albedo, albedo * vec3(1.32, 1.24, 0.86), flatG * lawnW * 0.75);
   rough -= flatG * lawnW * 0.12;
-  // compaction: packed soil is a little darker and smoother than crumbly soil
-  albedo *= 1.0 - 0.07 * comp * soilW;
-  rough -= 0.06 * comp * soilW * (1.0 - looseAmt);
-  tSpec += 0.08 * comp * soilW * (1.0 - looseAmt);
+  // compaction: packed soil is a little darker (fewer air voids; warm, it must not go grey) and slightly smoother
+  albedo *= mix(vec3(1.0), vec3(0.94, 0.925, 0.91), comp * soilW);
+  rough -= 0.03 * comp * soilW * (1.0 - looseAmt);
   // the driving line (relative to the untouched ground, so it reads from the first pass on): pressed bands are
-  // smoother and darker; a line packed by many passes is clearly darker, dense and dully polished. Loosened and
-  // thrown soil dries out lighter and rougher, so lanes + berms read as a two-tone band from the standing cameras.
+  // darker and smoother; a line packed by many passes is clearly darker and dense. Packed soil darkens warm (a
+  // uniform darkening under the blue sky light reads as tarmac / concrete in shade) and stays matte while dry —
+  // only a damp line gets the dull polish. Loosened and thrown soil dries out lighter and rougher, so lanes +
+  // berms read as a two-tone band from the standing cameras.
   float pressS = press * soilW;
   float wearS = wear * soilW;
   float piledS = piled * soilW * (1.0 - pressS);
-  albedo *= (1.0 - 0.17 * pressS - 0.22 * wearS) * (1.0 + 0.12 * piledS);
-  rough += -0.1 * pressS - 0.14 * wearS + 0.05 * piledS;
-  tSpec += 0.02 * pressS + 0.06 * wearS - 0.05 * piledS;
+  albedo *= mix(vec3(1.0), vec3(0.87, 0.82, 0.76), pressS) * mix(vec3(1.0), vec3(0.84, 0.76, 0.67), wearS);
+  albedo *= 1.0 + 0.12 * piledS;
+  float damp = smoothstep(0.3, 0.55, wet);
+  rough += (-0.06 * pressS - 0.08 * wearS) * (0.4 + 0.6 * damp) + 0.05 * piledS;
+  rough = mix(rough, max(rough, 0.76), soilW * (1.0 - damp));
+  tSpec += (0.02 * pressS + 0.06 * wearS) * damp - 0.04 * wearS * (1.0 - damp) - 0.05 * piledS;
   // dug below the pristine surface: subsoil is darker, redder and holds moisture
   float dug = smoothstep(0.002, 0.025, -dig) * keep * (1.0 - lawnW);
   albedo *= mix(vec3(1.0), vec3(0.94, 0.9, 0.87), dug);
   // gravel ruts: stones pushed down and aside, dusty fines churned up between them, shadowed floors
   albedo *= 1.0 - 0.2 * smoothstep(0.003, 0.018, -dig) * wGrav;
   wet = clamp(wet + dug * wet * 0.5, 0.0, 1.0);
+
+  // ---- tyre print: knob pattern of the last tyre that rolled over the cell (GroundTextures.stampWheel). Only soil
+  // takes it (stones and turf don't); deep and crisp in loose / soft / wet soil, faint on a hard-packed line,
+  // covered by thrown soil. Smeared prints (wheelspin, slides) come with a low crispness (TP.a).
+  float tAmp = TP.a * inside * min(soilW + 0.7 * wl[4], 1.0) * (1.0 - 0.75 * smoothstep(0.6, 0.92, comp))
+             * (1.0 - 0.7 * piledS);
+  float dent = 0.0;
+  float dentRes = 0.0;   // 1 = pattern resolved, 0 = averaged out (far / grazing)
+  vec2 tGrad = vec2(0.0);
+  if (tAmp > 0.02 && !skipLayers) {
+    // the tyre's right axis = world gradient of the stored lateral position (screen derivatives -> world xz)
+    float det = dxz.x * dyz.y - dxz.y * dyz.x;
+    vec2 gv = vec2(tvD.x * dyz.y - tvD.y * dxz.y, tvD.y * dxz.x - tvD.x * dyz.x) / (abs(det) > 1e-14 ? det : 1e-14);
+    float gvl = length(gv);
+    vec2 cs = TP.rg * 2.0 - 1.0;
+    float csl = length(cs);
+    // |grad| = 1 / TR_VREF = 20 inside a print; much steeper in the texel between a print's edge and unprinted
+    // ground (the stored position jumps there) or between two prints, where the pattern would be garbage; there the
+    // interpolated phase vector also shrinks (and atan(0, 0) is undefined)
+    tAmp *= smoothstep(2.0, 6.0, gvl) * (1.0 - smoothstep(30.0, 45.0, gvl)) * smoothstep(0.25, 0.5, csl);
+    if (tAmp > 0.02) {
+      vec2 rgt = gv / gvl;
+      vec2 fwd = vec2(rgt.y, -rgt.x);
+      float sig = atan(cs.y, cs.x) * (TR_PERIOD / 6.2831853);
+      float vv = tvN * TR_VREF;
+      // pixel footprint along the tyre's circumference / across it
+      vec2 fp = vec2(length(vec2(dot(dxz, fwd), dot(dyz, fwd))), length(vec2(dot(dxz, rgt), dot(dyz, rgt))));
+      vec2 fade = smoothstep(vec2(0.2 * TR_PITCH), vec2(0.5 * TR_PITCH), fp);
+      vec2 e = min(vec2(0.0006) + 0.5 * fp, vec2(0.0022));
+      float grow = (hMicro - 0.45) * 0.0016 * (1.0 - max(fade.x, fade.y));
+      float hard = smoothstep(0.45, 0.85, comp) * (1.0 - damp);
+      dent = treadDent(sig, vv, e, fade, grow, hard);
+      vec2 h = max(0.5 * e, vec2(0.0003));
+      float dS = treadDent(sig + h.x, vv, e, fade, grow, hard) - dent;
+      float dV = treadDent(sig, vv + h.y, e, fade, grow, hard) - dent;
+      tGrad = (dS / h.x) * fwd + (dV / h.y) * rgt;
+      dentRes = 1.0 - max(fade.x, fade.y);
+    }
+  }
+  float dk = dent * tAmp;
+  // knob holes are pressed smooth and a little darker; the soil squeezed up between the knobs stays crumbly and
+  // dry (zero mean: the averaged-out pattern leaves the band's tone to the press / wear terms above)
+  albedo *= 1.0 + tAmp * (0.03 - 0.085 * dent);
+  rough -= 0.08 * dk;
+  ao *= 1.0 - 0.18 * dk * dentRes;
 
   // ---- wetness: darker, glossier, smoother mud; water pools in rut floors
   // A smooth moisture gradient would read as a soft dark blob: break the drying front up into irregular damp
@@ -305,6 +396,8 @@ export const TERRAIN_FRAGMENT_MAIN = /* glsl */ `
   // wet films: F0 of water ~0.02 => specularIntensity ~0.5-0.6 (three scales F90 with it too)
   tSpec = mix(tSpec, 0.6, max(wetS * mix(1.0, 0.5, lawnW), water));
   microK *= 1.0 - water;
+  // knob holes in wet mud: smeared smooth, glossy floors
+  rough = mix(rough, rough * 0.65, dk * wetS);
 
   // ---- cavity occlusion (rut floors, hoof prints of the tyres), slight crest lift
   ao *= clamp(1.0 + cav * uTerrainLook.z, 0.45, 1.0);
@@ -315,6 +408,9 @@ export const TERRAIN_FRAGMENT_MAIN = /* glsl */ `
   vec3 Tm = normalize(vec3(1.0, D.x, 0.0));
   vec3 Bm = normalize(vec3(0.0, D.y, 1.0));
   nxy *= uTerrainMisc.y * microK;
+  // tyre print: the knob faces press the crumb relief smooth, the hole walls tilt the normal (~2.4 mm deep holes)
+  nxy = nxy * (1.0 - 0.6 * dk) + tGrad * (0.0024 * tAmp * (1.0 - water));
+  nxy *= min(1.0, 0.9 / max(length(nxy), 1e-4));
   vec3 nT = vec3(nxy, sqrt(max(1.0 - dot(nxy, nxy), 0.04)));
   vec3 tNormalW = normalize(Tm * nT.x + Bm * nT.y + Nm * nT.z);
   // specular anti-aliasing: normal variance within the pixel footprint raises roughness
@@ -347,6 +443,8 @@ export const TERRAIN_FRAGMENT_MAIN = /* glsl */ `
       tAlbedo = vec3(clamp(-dig / 0.03, 0.0, 1.0), clamp(dig / 0.015, 0.0, 1.0), clamp(-cav / 0.01, 0.0, 1.0));
     } else if (dbg == 8) {
       tAlbedo = vec3(press, wear, piled);
+    } else if (dbg == 10) {
+      tAlbedo = vec3(dent, tAmp, TP.a);
     }
   }
   diffuseColor.rgb = tAlbedo;

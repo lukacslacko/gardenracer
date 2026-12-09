@@ -7,10 +7,16 @@
 //
 // Extension (terrain-render): detailTex RGBA16F, mip-mapped, derived on the GPU from heightTex for dirty rects:
 //   R dh/dx, G dh/dz, B height - base (m), A cavity (height - local mean, m). See terrainDetail.ts.
-// Extension (terrain-render): wearTex RGBA8, the terrain's view of the driven state relative to the pristine garden
-//   (the terrain colour program samples it instead of surfaceTex2, so it costs no extra texture unit):
-//   R grassFlat, G wetness, B (compaction - compaction0) / WEAR_REF.comp,
-//   A 0.5 + 0.5 * (loose - loose0) / WEAR_REF.loose
+// Extension (terrain-render): wearTex, a 2-layer RGBA8 texture array (one texture unit; the terrain colour program
+//   samples it instead of surfaceTex2, so it costs no extra unit):
+//   layer 0 — the terrain's view of the driven state relative to the pristine garden:
+//     R grassFlat, G wetness, B (compaction - compaction0) / WEAR_REF.comp, A 0.5 + 0.5 * (loose - loose0) / WEAR_REF.loose
+//   layer 1 — tyre print of the last tyre that rolled over the cell (stampWheel(), fed by every GroundSim.applyWheel):
+//     RG cos/sin(2 pi sigma / TREAD.period) * 0.5 + 0.5, sigma = tyre-surface (circumferential) coordinate that
+//        touched the cell (m); B lateral position on the tyre * 0.5 / TREAD.vRef + 0.5; A print crispness (0 = none,
+//        low after wheelspin / slides, which smear the knobs).
+//   The sim keeps no tyre phase / lateral position (prints are a rendering concern), so GroundTextures observes the
+//   contacts itself; the terrain shader turns them into the knob pattern of the car's tyres.
 //
 // heightTex is R32F with linear filtering, which needs OES_texture_float_linear. Without it (some mobile GPUs) a
 // linearly filtered R32F texture is incomplete and samples as 0 (flat ground, no ruts): heightTex then falls back to
@@ -19,7 +25,7 @@
 // Texel (i, j) <-> cell (i, j); uv = ((x - minX) / width, (z - minZ) / depth); linear filtering; no flipY.
 import * as THREE from 'three';
 import { GRID, SURFACE_REF, WORLD } from '../core/config';
-import type { DirtyRect } from '../core/types';
+import type { DirtyRect, WheelGroundContact } from '../core/types';
 import type { GroundSim } from './GroundSim';
 import { TerrainDetailMap } from './terrainDetail';
 
@@ -77,6 +83,18 @@ export const WEAR_REF = {
   loose: 0.012,
 } as const;
 
+/** Tyre print layer (wearTex layer 1) geometry, shared with the terrain shader. */
+export const TREAD = {
+  /** circumferential knob pitch (m): 34 knobs per row round the 72 mm tyre (CarModel / VehicleSpec) */
+  pitch: (2 * Math.PI * 0.072) / 34,
+  /** stored phase period (m) = 12 pitches: neighbouring cells stay < 70 deg apart, so bilinear cos/sin is clean */
+  period: (12 * 2 * Math.PI * 0.072) / 34,
+  /** lateral position (m) mapped to 0 / 255 */
+  vRef: 0.05,
+  /** half length of the stamped contact patch (m) */
+  halfLen: 0.018,
+} as const;
+
 interface WebGLTextureProps {
   __webglTexture?: WebGLTexture;
 }
@@ -85,8 +103,9 @@ export class GroundTextures {
   readonly heightTex: THREE.DataTexture;
   readonly surfaceTex: THREE.DataTexture;
   readonly surfaceTex2: THREE.DataTexture;
-  /** Terrain-only: grassFlat, wetness, compaction and loose soil relative to pristine (RGBA8, see header). */
-  readonly wearTex: THREE.DataTexture;
+  /** Terrain-only (RGBA8 array, see header): layer 0 grassFlat, wetness, compaction and loose soil relative to
+   *  pristine; layer 1 tyre prints. */
+  readonly wearTex: THREE.DataArrayTexture;
   /** false when OES_texture_float_linear is missing and heightTex is a half-float mirror */
   readonly floatHeight: boolean;
   /** Derived gradient / dig depth / cavity (RGBA16F, mip-mapped). */
@@ -105,7 +124,15 @@ export class GroundTextures {
 
   private readonly surf: Uint8ClampedArray;
   private readonly surf2: Uint8ClampedArray;
+  /** wearTex data: layer 0 (surf3) followed by layer 1 (tread) */
+  private readonly wearData: Uint8ClampedArray;
   private readonly surf3: Uint8ClampedArray;
+  private readonly tread: Uint8ClampedArray;
+  /** per wheel: tyre-surface coordinate (m, mod TREAD.period) and the tread rect stamped since the last sync */
+  private readonly spin = new Float64Array(4);
+  private readonly treadRect = new Int32Array(16);
+  private treadMask = 0;
+  private treadFull = false;
   /** half-float height mirror (only without OES_texture_float_linear) */
   private readonly half: Uint16Array | null;
   private readonly nx = GRID.nx;
@@ -118,7 +145,9 @@ export class GroundTextures {
     const n = this.nx * this.nz;
     this.surf = new Uint8ClampedArray(n * 4);
     this.surf2 = new Uint8ClampedArray(n * 4);
-    this.surf3 = new Uint8ClampedArray(n * 4);
+    this.wearData = new Uint8ClampedArray(n * 8);
+    this.surf3 = this.wearData.subarray(0, n * 4);
+    this.tread = this.wearData.subarray(n * 4, n * 8);
     for (let i = 0; i < MAX_RECTS; i++) this.rects.push({ i0: 0, j0: 0, i1: 0, j1: 0 });
 
     // (has() also enables the extension; three already does so at startup when it exists)
@@ -135,7 +164,9 @@ export class GroundTextures {
     }
     this.surfaceTex = new THREE.DataTexture(this.surf, this.nx, this.nz, THREE.RGBAFormat, THREE.UnsignedByteType);
     this.surfaceTex2 = new THREE.DataTexture(this.surf2, this.nx, this.nz, THREE.RGBAFormat, THREE.UnsignedByteType);
-    this.wearTex = new THREE.DataTexture(this.surf3, this.nx, this.nz, THREE.RGBAFormat, THREE.UnsignedByteType);
+    this.wearTex = new THREE.DataArrayTexture(this.wearData, this.nx, this.nz, 2);
+    this.wearTex.format = THREE.RGBAFormat;
+    this.wearTex.type = THREE.UnsignedByteType;
     for (const t of [this.heightTex, this.surfaceTex, this.surfaceTex2, this.wearTex]) {
       t.magFilter = THREE.LinearFilter;
       t.minFilter = THREE.LinearFilter;
@@ -173,6 +204,94 @@ export class GroundTextures {
     this.detail.queue(0, 0, this.nx, this.nz);
     this.detail.flush();
     this.detail.updateMips(true);
+
+    // tyre prints: observe every contact the sim receives (wraps the instance method; the sim itself is unchanged)
+    const applyWheel = ground.applyWheel.bind(ground);
+    ground.applyWheel = (c: WheelGroundContact): void => {
+      applyWheel(c);
+      this.stampWheel(c);
+    };
+  }
+
+  /**
+   * Record the tyre print of one contact (called for every GroundSim.applyWheel). Every cell the contact patch
+   * covered during the step gets the tyre-surface coordinate that touched it (sigma: integrated wheel spin, so a
+   * rolling tyre prints its knobs 1:1 while wheelspin / a locked wheel stretches or freezes them), its lateral
+   * position on the tyre, and a crispness that drops with the distance the knobs slip while the cell is under the
+   * patch (wheelspin scoops and slides leave smeared ground, no knob marks).
+   */
+  stampWheel(c: WheelGroundContact): void {
+    const w = c.wheel & 3;
+    const cell = GRID.cell;
+    const nx = this.nx;
+    const fx = c.fwdX, fz = c.fwdZ;
+    const rx = -fz, rz = fx;
+    const x0 = c.x0, z0 = c.z0;
+    const dx = c.x1 - x0, dz = c.z1 - z0;
+    const P = TREAD.period;
+    const s0 = this.spin[w];
+    const ds = c.omega * c.radius * c.dt;
+    let s1 = s0 + ds;
+    s1 -= Math.floor(s1 / P) * P;
+    this.spin[w] = Number.isFinite(s1) ? s1 : 0;
+    if (!Number.isFinite(ds + dx + dz) || Math.abs(dx) + Math.abs(dz) > 0.5) return;   // NaN / teleport
+    // knob smear while a cell is under the patch: dwell time (patch length / ground speed) * slip speed
+    const dwell = (2 * TREAD.halfLen) / Math.max(c.speed, 0.05);
+    const smear = Math.hypot(c.slipLong, c.slipLat) * dwell;
+    let crisp = 1 - (smear - 0.0015) / 0.005;
+    crisp = crisp < 0 ? 0 : crisp > 1 ? 1 : crisp;
+    const hl = TREAD.halfLen;
+    const hw = 0.5 * c.width + 0.8 * cell;
+    const ex = Math.abs(fx) * hl + Math.abs(rx) * hw;
+    const ez = Math.abs(fz) * hl + Math.abs(rz) * hw;
+    const i0 = Math.max(0, Math.ceil((Math.min(x0, c.x1) - ex - WORLD.minX) / cell - 0.5));
+    const j0 = Math.max(0, Math.ceil((Math.min(z0, c.z1) - ez - WORLD.minZ) / cell - 0.5));
+    const i1 = Math.min(nx - 1, Math.floor((Math.max(x0, c.x1) + ex - WORLD.minX) / cell - 0.5));
+    const j1 = Math.min(this.nz - 1, Math.floor((Math.max(z0, c.z1) + ez - WORLD.minZ) / cell - 0.5));
+    if (i1 < i0 || j1 < j0) return;
+    const du = dx * fx + dz * fz;
+    const invDu = du > 1e-6 || du < -1e-6 ? 1 / du : 0;
+    const k2 = (2 * Math.PI) / P;
+    const vS = 127.5 / TREAD.vRef;
+    const cr = crisp * 255;
+    const T = this.tread;
+    let stamped = false;
+    for (let j = j0; j <= j1; j++) {
+      const oz = WORLD.minZ + (j + 0.5) * cell - z0;
+      let o = (j * nx + i0) * 4;
+      for (let i = i0; i <= i1; i++, o += 4) {
+        const ox = WORLD.minX + (i + 0.5) * cell - x0;
+        // when the patch centre passed the cell (fraction of the step), and the cell's offset from it then
+        let t = invDu !== 0 ? (ox * fx + oz * fz) * invDu : 1;
+        t = t < 0 ? 0 : t > 1 ? 1 : t;
+        const px = ox - dx * t, pz = oz - dz * t;
+        const a = px * fx + pz * fz;
+        if (a > hl || a < -hl) continue;
+        const b = px * rx + pz * rz;
+        if (b > hw || b < -hw) continue;
+        const ph = (s0 + ds * t + a) * k2;
+        T[o] = Math.cos(ph) * 127.5 + 127.5;
+        T[o + 1] = Math.sin(ph) * 127.5 + 127.5;
+        T[o + 2] = b * vS + 127.5;
+        T[o + 3] = cr;
+        stamped = true;
+      }
+    }
+    if (!stamped) return;
+    const r = this.treadRect;
+    const q = w * 4;
+    if (this.treadMask & (1 << w)) {
+      if (i0 < r[q]) r[q] = i0;
+      if (j0 < r[q + 1]) r[q + 1] = j0;
+      if (i1 + 1 > r[q + 2]) r[q + 2] = i1 + 1;
+      if (j1 + 1 > r[q + 3]) r[q + 3] = j1 + 1;
+    } else {
+      r[q] = i0;
+      r[q + 1] = j0;
+      r[q + 2] = i1 + 1;
+      r[q + 3] = j1 + 1;
+      this.treadMask |= 1 << w;
+    }
   }
 
   /** Rebuild 8-bit mirrors for a rect (Uint8Clamped: assignment clamps + rounds). */
@@ -272,6 +391,7 @@ export class GroundTextures {
     const src = this.ground.takeDirtyRects();
     if (src.length === 0) {
       this.lastSyncRects = 0;
+      this.uploadTread();
       this.detail.updateMips();
       return;
     }
@@ -286,8 +406,12 @@ export class GroundTextures {
       cells += (r.i1 - r.i0) * (r.j1 - r.j0);
       if (r.i0 === 0 && r.j0 === 0 && r.i1 === this.nx && r.j1 === this.nz) full = true;
     }
-    // a full-grid change means reset / reload: the pristine base may have changed as well
-    if (full) this.detail.invalidateBase();
+    // a full-grid change means reset / reload: the pristine base may have changed as well, old prints are gone
+    if (full) {
+      this.detail.invalidateBase();
+      this.tread.fill(0);
+      this.treadFull = true;
+    }
 
     const props = this.renderer.properties;
     const hOk = !!(props.get(this.heightTex) as WebGLTextureProps).__webglTexture;
@@ -313,13 +437,14 @@ export class GroundTextures {
         }
         if (sOk) this.upload(this.surfaceTex, gl.RGBA, gl.UNSIGNED_BYTE, r.i0, r.j0, w, h, this.surf);
         if (s2Ok) this.upload(this.surfaceTex2, gl.RGBA, gl.UNSIGNED_BYTE, r.i0, r.j0, w, h, this.surf2);
-        if (s3Ok) this.upload(this.wearTex, gl.RGBA, gl.UNSIGNED_BYTE, r.i0, r.j0, w, h, this.surf3);
+        if (s3Ok) this.uploadLayer(this.wearTex, 0, r.i0, r.j0, w, h, this.surf3);
       }
       gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
       gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
       gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
     }
     // Textures not on the GPU yet keep their pending full upload, which already includes these changes.
+    this.uploadTread();
 
     for (let q = 0; q < n; q++) {
       const r = this.rects[q];
@@ -335,6 +460,56 @@ export class GroundTextures {
   /** Number of merged rects of the last sync. */
   get rectCount(): number {
     return this.nRects;
+  }
+
+  /** Upload the tyre-print rects stamped since the last sync (wearTex layer 1). */
+  private uploadTread(): void {
+    if (this.treadMask === 0 && !this.treadFull) return;
+    const p = this.renderer.properties.get(this.wearTex) as WebGLTextureProps;
+    if (!p.__webglTexture) {
+      // not on the GPU yet: the pending full upload includes the stamps
+      this.treadMask = 0;
+      this.treadFull = false;
+      return;
+    }
+    const gl = this.renderer.getContext() as WebGL2RenderingContext;
+    const state = this.renderer.state;
+    state.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    state.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    state.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+    gl.pixelStorei(gl.UNPACK_ROW_LENGTH, this.nx);
+    const r = this.treadRect;
+    const full = this.treadFull;
+    for (let w = 0; w < 4; w++) {
+      if (!full && !(this.treadMask & (1 << w))) continue;
+      const q = w * 4;
+      const i0 = full ? 0 : r[q];
+      const j0 = full ? 0 : r[q + 1];
+      const i1 = full ? this.nx : r[q + 2];
+      const j1 = full ? this.nz : r[q + 3];
+      gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, i0);
+      gl.pixelStorei(gl.UNPACK_SKIP_ROWS, j0);
+      this.uploadLayer(this.wearTex, 1, i0, j0, i1 - i0, j1 - j0, this.tread);
+      if (full) break;
+    }
+    gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+    gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
+    gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
+    this.treadMask = 0;
+    this.treadFull = false;
+  }
+
+  /** texSubImage3D of one RGBA8 layer rect (unpack row length / skips set by the caller). */
+  private uploadLayer(
+    tex: THREE.DataArrayTexture, layer: number, x: number, y: number, w: number, h: number, data: ArrayBufferView,
+  ): void {
+    const gl = this.renderer.getContext() as WebGL2RenderingContext;
+    const p = this.renderer.properties.get(tex) as { __webglTexture: WebGLTexture };
+    this.renderer.state.bindTexture(gl.TEXTURE_2D_ARRAY, p.__webglTexture);
+    // 3D uploads validate SKIP_ROWS + height against the image height (0 = height of this upload)
+    gl.pixelStorei(gl.UNPACK_IMAGE_HEIGHT, this.nz);
+    gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, x, y, layer, w, h, 1, gl.RGBA, gl.UNSIGNED_BYTE, data);
+    gl.pixelStorei(gl.UNPACK_IMAGE_HEIGHT, 0);
   }
 
   private upload(
