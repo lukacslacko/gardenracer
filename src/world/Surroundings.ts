@@ -307,15 +307,15 @@ function hedge(out: SurroundOut, atlas: LeafAtlas, cx: number, cz: number, sx: n
     addCard(out.cards, atlas, rect, p.x, p.y, p.z, outN, size, r, col, 0.62 + 0.38 * yRel + (ny > 0.5 ? 0.12 : 0), 0.25 + 0.4 * yRel, -1);
   };
   const dens = 3.2;
-  // top
-  const nTop = Math.round(sx * sz * dens);
+  // top: densely sprigged, or the sunlit top reads as one smooth, glossy tube
+  const nTop = Math.round(sx * sz * dens * 2.2);
   for (let i = 0; i < nTop; i++) {
     const lx = (r() - 0.5) * (sx - 0.1), lz = (r() - 0.5) * (sz - 0.1);
     surf(lx, topY(lx, lz) - 0.06 + lumpN(lx, hy, lz) * 0.6, lz, (r() - 0.5) * 0.5, 1, (r() - 0.5) * 0.5, 0.45 + r() * 0.2);
   }
   // sprigs sticking out along the clipped top edges: a ragged, leafy silhouette against the sky
   for (const [axis, len, half] of [[0, sz, hx], [1, sx, hz]] as const) {
-    const n = Math.round(len * 4.5);
+    const n = Math.round(len * 7);
     for (let i = 0; i < n; i++) {
       const a = (r() - 0.5) * (len - 0.1);
       const sgn = r() < 0.5 ? -1 : 1;
@@ -333,7 +333,7 @@ function hedge(out: SurroundOut, atlas: LeafAtlas, cx: number, cz: number, sx: n
     [0, 1, sz, hx], [0, -1, sz, hx], [1, 1, sx, hz], [1, -1, sx, hz],
   ];
   for (const [axis, sgn, len, half] of sides) {
-    const n = Math.round(len * (hy - y0) * dens * 0.9);
+    const n = Math.round(len * (hy - y0) * dens * 1.3);
     for (let i = 0; i < n; i++) {
       const a = (r() - 0.5) * (len - 0.1);
       const ly = y0 + (hy + (axis === 0 ? run(sgn * half, a) : run(a, sgn * half)) - y0) * Math.sqrt(r()) - 0.05;
