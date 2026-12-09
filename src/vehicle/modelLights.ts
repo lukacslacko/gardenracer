@@ -18,10 +18,11 @@ export const HEADLIGHT = {
   /**
    * The SpotLight's own intensity (candela). The cookie carries the pattern scaled by cd / cdBase (half-float, so
    * values above 1 are fine): materials built from three's light chunks see the full pattern, while shaders that
-   * evaluate spot lights by hand without the cookie (the particles) see a plain cone of this modest intensity
-   * instead of the hot spot right in front of the lamp.
+   * evaluate spot lights by hand without the cookie (the grass blades, the particles) see a plain cone of this
+   * modest intensity instead of the hot spot. 1.5 cd puts the same ~8 lux as the cookie's flood (floodEv) on blades
+   * ~0.45 m ahead; more burnt the lawn right in front of the nose to a lime-yellow wedge.
    */
-  cdBase: 4,
+  cdBase: 1.5,
   /** light distance cutoff (m) */
   distance: 16,
   /** cone half angle (rad); the cookie shapes the pattern inside it (cookie square = +-angle) */
@@ -48,7 +49,171 @@ export const HEADLIGHT = {
   spreadUp: 0.3,
   /** LED lens emissive level (bloom) */
   lens: 14,
+  /**
+   * Near-field limit (lux): the most the beam may put on a solid surface in front of the lamps. 22 cd at 0.2 m would
+   * be ~550 lux on a rock / the shed / the fence (the lamp-lit lawn gets ~3-10 lux and nothing meters the frame: the
+   * face burnt out to white), so CarModel scales the light down while a solid is closer than ~3.3 m
+   * (HeadlightNearField), the way a camera's auto exposure would. 2 lux keeps the pale shed paint from blowing out.
+   */
+  nearEv: 2,
 };
+
+/** Relative hot-spot level of the beam at azimuth `a` (rad) off the axis, at the horizon (cookie x spot cone). */
+export function beamGain(a: number): number {
+  const H = HEADLIGHT;
+  const g = (1 - H.skirt) * Math.exp(-((a / H.spread) ** 2)) + H.skirt * Math.exp(-((a / H.skirtSpread) ** 2));
+  const c0 = Math.cos(H.angle), c1 = Math.cos(H.angle * (1 - H.penumbra));
+  const t = Math.min(Math.max((Math.cos(a) - c0) / (c1 - c0), 0), 1);
+  return g * t * t * (3 - 2 * t);
+}
+
+/** a solid the beam can hit: vertical cylinder (r > 0) or wall segment, with its vertical extent */
+interface NearCyl { x: number; z: number; r: number; y0: number; y1: number }
+interface NearSeg { ax: number; az: number; bx: number; bz: number; nx: number; nz: number; len: number; y0: number; y1: number }
+
+/** solids further from the lamps than this (m) are left alone (22 cd at 3.5 m is ~1.8 lux < nearEv) */
+const NEAR_RANGE = 3.5;
+/** closest distance the estimate uses (m): touching or inside a bush counts as this */
+const NEAR_MIN = 0.05;
+/** azimuths of the ray fan used against walls (rad) */
+const NEAR_FAN = [-0.6, -0.45, -0.3, -0.15, 0, 0.15, 0.3, 0.45, 0.6];
+const NEAR_FAN_GAIN = NEAR_FAN.map(beamGain);
+const NEAR_FAN_COS = NEAR_FAN.map(Math.cos);
+const NEAR_FAN_SIN = NEAR_FAN.map(Math.sin);
+
+/**
+ * Point-blank limiter for the headlight: estimates the brightest irradiance the beam puts on the garden's solids
+ * (trunks, lamp posts, rocks, bushes, the shed and the fence, all analytic shapes from the layout) and returns the
+ * factor that keeps it at or below HEADLIGHT.nearEv. Cylinders are evaluated exactly (the point of the obstacle
+ * nearest the beam axis and its nearest point), walls with a fan of rays (with the incidence cosine). Allocation
+ * free; ~30 shapes, so it costs microseconds.
+ */
+export class HeadlightNearField {
+  private readonly cyls: NearCyl[] = [];
+  private readonly segs: NearSeg[] = [];
+  /** last estimate: peak irradiance at full beam (lux) and distance of the nearest solid in the beam (m) */
+  peakLux = 0;
+  nearest = Infinity;
+
+  constructor(
+    obstacles: ReadonlyArray<{ x: number; z: number; shape: 'cylinder' | 'box'; radius: number; halfX?: number; halfZ?: number; rotY?: number; height: number }>,
+    fence: ReadonlyArray<{ ax: number; az: number; bx: number; bz: number; height: number; thickness: number }>,
+    groundAt: (x: number, z: number) => number,
+  ) {
+    const seg = (ax: number, az: number, bx: number, bz: number, y0: number, y1: number) => {
+      const len = Math.hypot(bx - ax, bz - az);
+      if (!(len > 1e-6)) return;
+      this.segs.push({ ax, az, bx, bz, nx: -(bz - az) / len, nz: (bx - ax) / len, len, y0, y1 });
+    };
+    for (const o of obstacles) {
+      const y0 = groundAt(o.x, o.z) - 0.3;
+      const y1 = y0 + 0.3 + o.height;
+      if (o.shape === 'box') {
+        const hx = o.halfX ?? o.radius, hz = o.halfZ ?? o.radius;
+        const c = Math.cos(o.rotY ?? 0), s = Math.sin(o.rotY ?? 0);
+        const px: number[] = [], pz: number[] = [];
+        for (const [u, v] of [[-hx, -hz], [hx, -hz], [hx, hz], [-hx, hz]]) {
+          // three's rotation.y convention: x' = x cos + z sin, z' = -x sin + z cos
+          px.push(o.x + u * c + v * s);
+          pz.push(o.z - u * s + v * c);
+        }
+        for (let k = 0; k < 4; k++) seg(px[k], pz[k], px[(k + 1) % 4], pz[(k + 1) % 4], y0, y1);
+      } else {
+        this.cyls.push({ x: o.x, z: o.z, r: o.radius, y0, y1 });
+      }
+    }
+    for (const f of fence) {
+      // the inner face of the boards (towards the garden centre)
+      const len = Math.hypot(f.bx - f.ax, f.bz - f.az);
+      let nx = -(f.bz - f.az) / len, nz = (f.bx - f.ax) / len;
+      if (nx * -f.ax + nz * -f.az < 0) {
+        nx = -nx;
+        nz = -nz;
+      }
+      const o = f.thickness * 0.5;
+      const y0 = Math.min(groundAt(f.ax, f.az), groundAt(f.bx, f.bz)) - 0.3;
+      seg(f.ax + nx * o, f.az + nz * o, f.bx + nx * o, f.bz + nz * o, y0, y0 + 0.3 + f.height + 0.3);
+    }
+  }
+
+  /**
+   * Intensity factor (0..1] for a lamp at (lx, ly, lz) whose beam axis is the unit vector (ax, ay, az): 1 when
+   * nothing solid is near, HEADLIGHT.nearEv / peak irradiance otherwise.
+   */
+  evaluate(lx: number, ly: number, lz: number, ax: number, ay: number, az: number): number {
+    this.peakLux = 0;
+    this.nearest = Infinity;
+    const hl = Math.hypot(ax, az);
+    // a beam pointing steeply up or down (car on its nose / tail, mid-flip) does not light the obstacles' faces
+    if (!(hl > 0.35) || !Number.isFinite(lx + ly + lz)) return 1;
+    const fx = ax / hl, fz = az / hl;
+    // right = (-fz, fx)
+    const rx = -fz, rz = fx;
+    const slope = ay / hl;
+    let peak = 0;
+    let nearest = Infinity;
+    for (const c of this.cyls) {
+      const dx = c.x - lx, dz = c.z - lz;
+      const along = dx * fx + dz * fz;
+      if (along < -c.r) continue;
+      const D = Math.hypot(dx, dz);
+      const gap = D - c.r;
+      if (gap > NEAR_RANGE) continue;
+      const y = ly + slope * Math.max(gap, 0);
+      if (y < c.y0 || y > c.y1) continue;
+      if (gap <= NEAR_MIN) {
+        // touching it, or inside a bush: leaves / bark all around the lenses
+        peak = Math.max(peak, 1 / (NEAR_MIN * NEAR_MIN));
+        nearest = Math.min(nearest, Math.max(gap, 0));
+        continue;
+      }
+      const ac = Math.abs(Math.atan2(dx * rx + dz * rz, along));
+      const w = Math.asin(Math.min(1, c.r / D));
+      // the ray nearest the beam axis that still hits the cylinder, and the cylinder's nearest point
+      const a = Math.max(0, ac - w);
+      const dl = ac - a;
+      const sd = D * Math.sin(dl);
+      const t = Math.max(D * Math.cos(dl) - Math.sqrt(Math.max(0, c.r * c.r - sd * sd)), NEAR_MIN);
+      const e = Math.max(beamGain(a) / (t * t), beamGain(ac) / (gap * gap));
+      if (e > peak) peak = e;
+      if (ac < 0.7 && gap < nearest) nearest = gap;
+    }
+    for (const s of this.segs) {
+      // reject walls out of range: distance from the lamp to the segment
+      const ex = (s.bx - s.ax) / s.len, ez = (s.bz - s.az) / s.len;
+      const u = Math.min(Math.max((lx - s.ax) * ex + (lz - s.az) * ez, 0), s.len);
+      const qx = s.ax + ex * u - lx, qz = s.az + ez * u - lz;
+      const dist = Math.hypot(qx, qz);
+      if (dist > NEAR_RANGE) continue;
+      if (ly < s.y0 || ly > s.y1 + 0.5) continue;
+      if (dist <= NEAR_MIN && qx * fx + qz * fz > -NEAR_MIN) {
+        peak = Math.max(peak, 1 / (NEAR_MIN * NEAR_MIN));
+        nearest = Math.min(nearest, dist);
+        continue;
+      }
+      for (let k = 0; k < NEAR_FAN.length; k++) {
+        const ca = NEAR_FAN_COS[k], sa = NEAR_FAN_SIN[k];
+        const ux = fx * ca + rx * sa, uz = fz * ca + rz * sa;
+        // lamp + t u = a + v e  ->  solve with 2D cross products
+        const den = ux * ez - uz * ex;
+        if (Math.abs(den) < 1e-6) continue;
+        const wx = s.ax - lx, wz = s.az - lz;
+        const t = (wx * ez - wz * ex) / den;
+        const v = (wx * uz - wz * ux) / den;
+        if (!(t > 0) || t > NEAR_RANGE * 1.5 || v < 0 || v > s.len) continue;
+        const y = ly + slope * t;
+        if (y < s.y0 || y > s.y1) continue;
+        const tt = Math.max(t, NEAR_MIN);
+        const e = (NEAR_FAN_GAIN[k] * Math.abs(ux * s.nx + uz * s.nz)) / (tt * tt);
+        if (e > peak) peak = e;
+        if (k === 4 && t < nearest) nearest = t;
+      }
+    }
+    this.peakLux = peak * HEADLIGHT.cd;
+    this.nearest = nearest;
+    return this.peakLux > HEADLIGHT.nearEv ? HEADLIGHT.nearEv / this.peakLux : 1;
+  }
+}
 
 /** Headlight beam pattern for a SpotLight whose axis is horizontal in the car frame (see HEADLIGHT). */
 export function makeHeadlightCookie(size = 128): THREE.DataTexture {
