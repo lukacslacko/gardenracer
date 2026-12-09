@@ -596,8 +596,9 @@ export class GateMarkers {
       const f = e.fit;
       if (!e.ring || !f) continue;
       const b = ri * RING_SEG * 2;
-      // a different twist of the fabric per tape
+      // a different twist of the fabric per tape; round a thin post the band lies flatter (less slack to crumple)
       const ph = (e.gate * 1.7 + (e.dx > 0 ? 0.6 : 0)) % (Math.PI * 2);
+      const slack = Math.min(1, Math.max(0.35, f.r[0] / 0.15));
       for (let k = 0; k < RING_SEG; k++) {
         const a = (k / RING_SEG) * Math.PI * 2;
         const ca = Math.cos(a);
@@ -616,7 +617,7 @@ export class GateMarkers {
         const nx = tz / tl;
         const nz = -tx / tl;
         // slightly irregular fabric: the band height wobbles round the trunk
-        const wob = 0.006 * Math.sin(a * 3 + 0.7 + ph) + 0.003 * Math.sin(a * 7 + ph * 2);
+        const wob = slack * (0.006 * Math.sin(a * 3 + 0.7 + ph) + 0.003 * Math.sin(a * 7 + ph * 2));
         for (let row = 0; row < 2; row++) {
           const v = b + row * RING_SEG + k;
           pos[v * 3] = x;
@@ -1131,6 +1132,15 @@ function makeNumberAtlas(): THREE.Texture {
 
 // ---- shaders -----------------------------------------------------------------------------------------
 
+// Box-filtered checkerboard (p in squares, w = pixel footprint in squares): the exact average of the pattern over the
+// footprint, so the squares fade to an even grey as they shrink below a pixel instead of breaking into a barcode.
+const CHECKER_GLSL = /* glsl */ `
+float checkerBox(vec2 p, vec2 w) {
+  vec2 i = 2.0 * (abs(fract((p - 0.5 * w) * 0.5) - 0.5) - abs(fract((p + 0.5 * w) * 0.5) - 0.5)) / w;
+  return 0.5 - 0.5 * i.x * i.y;
+}
+`;
+
 // Self-glow of pennants and ribbons. By day a touch keeps the colours saturated in shade; it is divided down as the
 // exposure rises at dusk / dawn (uDayGlow), so a white tape does not light up in the blue hour. At night the scene
 // exposure is ~3.3x the noon one, so the glow only goes up a little: the next gate's pennant ends up ~1 in exposed
@@ -1216,6 +1226,7 @@ varying vec2 vFlagUv;
 varying vec4 vFlagInfo;
 varying float vGlow;
 varying vec3 vTint;
+${CHECKER_GLSL}
 `;
 
 const FLAG_FS_COLOR = /* glsl */ `
@@ -1226,8 +1237,8 @@ const FLAG_FS_COLOR = /* glsl */ `
   if (fuv.x > notch) discard;
   vec3 col = vTint;
   if (vFlagInfo.y > 0.5) {
-    vec2 q = floor(vec2(fuv.x * 6.0, fuv.y * 4.0));
-    float chk = mod(q.x + q.y, 2.0);
+    vec2 q = vec2(fuv.x * 6.0, fuv.y * 4.0);
+    float chk = checkerBox(q, fwidth(q) * 1.3 + 1e-4);
     // white squares at ~0.78: cotton, not a light source (0.95 clipped under the sun and bloomed at night)
     col = mix(vec3(0.02), vec3(0.78), chk);
   } else {
@@ -1295,12 +1306,7 @@ uniform float uDayGlow;
 varying vec2 vUv2;
 varying vec4 vInfo;
 varying float vState;
-// Box-filtered checkerboard (p in squares, w = pixel footprint in squares): the exact average of the pattern over the
-// footprint, so the squares fade to an even grey as they shrink below a pixel instead of breaking into a barcode.
-float checkerBox(vec2 p, vec2 w) {
-  vec2 i = 2.0 * (abs(fract((p - 0.5 * w) * 0.5) - 0.5) - abs(fract((p + 0.5 * w) * 0.5) - 0.5)) / w;
-  return 0.5 - 0.5 * i.x * i.y;
-}
+${CHECKER_GLSL}
 void main() {
   float s = vUv2.x;          // metres along the gate
   float n = vUv2.y;          // metres across (+ = crossing direction)
