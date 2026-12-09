@@ -7,7 +7,7 @@
 import * as THREE from 'three';
 import { clamp } from '../core/math';
 import type { ControlInput, TrackDef, VehicleState } from '../core/types';
-import { DIRT_PATCH } from '../world/layout';
+import { PLAY_AREA } from '../world/layout';
 import { passageCentre } from '../track/trackGeom';
 
 export type AutopilotMode = 'off' | 'circle' | 'figure8' | 'track' | 'wander';
@@ -65,8 +65,8 @@ export class Autopilot {
     this.mode = m;
     this.path = [];
     this.idx = 0;
-    const cx = DIRT_PATCH.x - 0.5;
-    const cz = DIRT_PATCH.z - 0.2;
+    const cx = PLAY_AREA.x - 0.5;
+    const cz = PLAY_AREA.z - 0.2;
     if (m === 'circle') {
       for (let i = 0; i < 96; i++) {
         const t = (i / 96) * Math.PI * 2;
@@ -75,7 +75,7 @@ export class Autopilot {
     } else if (m === 'figure8') {
       for (let i = 0; i < 160; i++) {
         const t = (i / 160) * Math.PI * 2;
-        this.path.push([DIRT_PATCH.x + 3.3 * Math.sin(t), DIRT_PATCH.z + 2.1 * Math.sin(2 * t)]);
+        this.path.push([PLAY_AREA.x + 3.3 * Math.sin(t), PLAY_AREA.z + 2.1 * Math.sin(2 * t)]);
       }
     } else if (m === 'track' && track && track.gates.length >= 2) {
       const c = { x: 0, z: 0 };

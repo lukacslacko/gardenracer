@@ -5,7 +5,7 @@ import * as THREE from 'three';
 import { rng } from '../core/math';
 import type { GeoBuilder } from './geoBuilder';
 import { srgb, type HeightSource } from './gardenShared';
-import { GRAVEL_AREA, OBSTACLES } from './layout';
+import { GRAVEL_AREA, IS_CUSTOM_GARDEN, OBSTACLES } from './layout';
 import { LEAF, type LeafAtlas } from './leafAtlas';
 
 export interface PropsOut {
@@ -36,6 +36,8 @@ function lathe(g: GeoBuilder, profile: Array<[number, number]>, m: THREE.Matrix4
 }
 
 export function buildProps(out: PropsOut, ground: HeightSource, atlas: LeafAtlas): void {
+  // custom gardens are obstacle-free: no bench, pots or shed clutter
+  if (IS_CUSTOM_GARDEN) return;
   const r = rng(555);
   // ---- bench on the patio, back against the west fence ----------------------------------------------------
   {

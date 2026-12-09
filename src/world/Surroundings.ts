@@ -2,6 +2,7 @@
 // flickering TV), hedges and trees in the neighbours' gardens, a neighbour's shed roof, and a distant ring of
 // treeline / rooftop silhouettes, so every camera direction looks like a real suburban place. Owner: garden agent.
 import * as THREE from 'three';
+import { WORLD } from '../core/config';
 import { fbm2, rng } from '../core/math';
 import { weldPositions, type GeoBuilder } from './geoBuilder';
 import { srgb } from './gardenShared';
@@ -35,6 +36,11 @@ interface HouseDef {
   tv?: boolean;
 }
 
+// Everything here was placed around the authored 28 x 20 m garden; for other garden sizes each piece keeps its
+// distance to the nearest fence (identity for the authored size).
+const shiftX = (x: number) => (x > 14 ? x + (WORLD.maxX - 14) : x < -14 ? x + (WORLD.minX + 14) : x);
+const shiftZ = (z: number) => (z > 10 ? z + (WORLD.maxZ - 10) : z < -10 ? z + (WORLD.minZ + 10) : z);
+
 const _m = new THREE.Matrix4();
 const _r = new THREE.Matrix4();
 
@@ -59,13 +65,17 @@ export function buildSurroundings(out: SurroundOut, atlas: LeafAtlas, trees: Tre
     { cx: -34, cz: -5, nx: 1, nz: 0, width: 8, depth: 8, eave: 5.4, ridge: 8.8, tint: 0xf0e0d0, seed: 14, chimney: true },
     { cx: -34, cz: 8, nx: 1, nz: 0, width: 8, depth: 8, eave: 5.4, ridge: 8.8, tint: 0xe0d0c8, seed: 15, chimney: false },
   ];
-  for (const h of houses) house(out, h);
+  for (const h of houses) {
+    h.cx = shiftX(h.cx);
+    h.cz = shiftZ(h.cz);
+    house(out, h);
+  }
 
   // ---- hedges just beyond the fence ---------------------------------------------------------------------
-  hedge(out, atlas, -15.3, -4.5, 1.6, 15, 2.7, 0, 21);
-  hedge(out, atlas, 15.2, 3.0, 1.4, 12, 2.4, 0, 22);
-  hedge(out, atlas, 0.5, -11.4, 12, 1.4, 2.2, 0, 23);
-  hedge(out, atlas, -9.5, 11.2, 8, 1.2, 1.9, 0, 24);
+  hedge(out, atlas, shiftX(-15.3), shiftZ(-4.5), 1.6, 15, 2.7, 0, 21);
+  hedge(out, atlas, shiftX(15.2), shiftZ(3.0), 1.4, 12, 2.4, 0, 22);
+  hedge(out, atlas, shiftX(0.5), shiftZ(-11.4), 12, 1.4, 2.2, 0, 23);
+  hedge(out, atlas, shiftX(-9.5), shiftZ(11.2), 8, 1.2, 1.9, 0, 24);
 
   // ---- neighbours' trees --------------------------------------------------------------------------------
   const T: Array<[Parameters<TreeGenerator['build']>[0]['kind'], number, number, number, number, number]> = [
@@ -84,12 +94,12 @@ export function buildSurroundings(out: SurroundOut, atlas: LeafAtlas, trees: Tre
   ];
   let seed = 200;
   for (const [kind, x, z, h, c, rad] of T) {
-    trees.build({ kind, x, z, y: 0, height: h, canopy: c, radius: rad, seed: seed++, shake: -1, density: 0.55 });
+    trees.build({ kind, x: shiftX(x), z: shiftZ(z), y: 0, height: h, canopy: c, radius: rad, seed: seed++, shake: -1, density: 0.55 });
   }
 
   // ---- neighbour's shed peeking over the east fence ----------------------------------------------------------
   {
-    const x = 17.8, z = -6.5;
+    const x = shiftX(17.8), z = shiftZ(-6.5);
     out.shedWood.setColor(srgb(0xb89878));
     out.shedWood.box(_m.makeTranslation(x, 1.0, z), 2.4, 2.0, 2.0, 0.5, 1.0);
     const ang = 0.35;

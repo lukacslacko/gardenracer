@@ -25,6 +25,7 @@
 //   that is unloading writes unchecked, and not at all while it knows it is stale.
 // * Fails gracefully: without IndexedDB (private mode, file://, quota) everything resolves quietly and the game
 //   simply starts with a fresh garden.
+import { GARDEN_ID, IS_CUSTOM_GARDEN } from '../world/layout';
 import { bus } from '../core/events';
 import type { GroundSim } from '../ground/GroundSim';
 import { CODEC_VERSION, decodeGround, encodeGround, encodeGroundSync, layoutFingerprint, restorePristineTile } from './groundCodec';
@@ -127,7 +128,7 @@ export class GroundPersistence {
   private listening = false;
 
   constructor(private readonly ground: GroundSim) {
-    this.key = `ground-v${CODEC_VERSION}-${ground.nx}x${ground.nz}`;
+    this.key = `ground-v${CODEC_VERSION}-${ground.nx}x${ground.nz}${IS_CUSTOM_GARDEN ? `-${GARDEN_ID}` : ''}`;
     this.metaKey = `${this.key}-meta`;
   }
 

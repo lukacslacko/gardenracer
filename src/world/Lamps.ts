@@ -10,6 +10,7 @@
 // multiplies what is already on screen by (1 + lamp irradiance / ambient irradiance) per channel, i.e. the same pool
 // shape, colour and strength the real light gives, without a light. Owner: garden agent.
 import * as THREE from 'three';
+import { WORLD } from '../core/config';
 import type { QualitySettings } from '../core/config';
 import { clamp, damp, rng, smoothstep } from '../core/math';
 import { GROUND_GLSL, type GroundUniforms } from '../ground/GroundTextures';
@@ -513,7 +514,7 @@ export class Lamps {
       vertexShader: POOL_VERT, fragmentShader: POOL_FRAG,
       uniforms: {
         uHeightTex: { value: placeholder }, uSurfaceTex: { value: placeholder }, uSurfaceTex2: { value: placeholder },
-        uGroundMin: { value: new THREE.Vector2(-14, -10) }, uGroundSize: { value: new THREE.Vector2(28, 20) }, uGroundTexel: { value: new THREE.Vector2(1, 1) },
+        uGroundMin: { value: new THREE.Vector2(WORLD.minX, WORLD.minZ) }, uGroundSize: { value: new THREE.Vector2(WORLD.width, WORLD.depth) }, uGroundTexel: { value: new THREE.Vector2(1, 1) },
         uPool: { value: this.poolU }, uAxis: { value: this.axisU }, uLift: { value: POOL_LIFT },
         uWarm: { value: WARM.clone() }, uSkyAmb: { value: this.skyAmb }, uMoonIrr: { value: this.moonIrr },
         uMoonShadow: { value: null }, uMoonMat: { value: new THREE.Matrix4() },

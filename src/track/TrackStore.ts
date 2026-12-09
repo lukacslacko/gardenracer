@@ -1,12 +1,16 @@
 // Track persistence (localStorage): CRUD, built-in tracks, duplicate/rename, JSON import/export, and per-track
 // lap records (best lap, splits, compact best-lap ghost). Owner: track agent.
 import type { TrackDef } from '../core/types';
+import { GARDEN_ID, IS_CUSTOM_GARDEN } from '../world/layout';
 import { BUILTIN_TRACKS, LEGACY_BUILTINS } from './builtinTracks';
 import { clearRecord, getRecord, onRecordsChanged, setRecord, type LapRecord } from './records';
 import { cloneTrack, refreshAutoDirs, resolveEndpoint, sanitizeTrack, trackSignature, type TrackGate } from './trackGeom';
 
-const KEY = 'gardenracer.tracks.v1';
-const ACTIVE_KEY = 'gardenracer.activeTrack.v1';
+// each garden has its own tracks (gates are anchored to its obstacles / fence); the authored garden keeps the
+// original keys so existing tracks survive
+const GSUFFIX = IS_CUSTOM_GARDEN ? `.${GARDEN_ID}` : '';
+const KEY = `gardenracer.tracks.v1${GSUFFIX}`;
+const ACTIVE_KEY = `gardenracer.activeTrack.v1${GSUFFIX}`;
 
 export type { LapRecord, GhostData } from './records';
 export type TrackListener = () => void;
@@ -97,9 +101,9 @@ export class TrackStore {
 
   get activeId(): string | null {
     const v = store.get(ACTIVE_KEY);
-    if (v === null) return BUILTIN_TRACKS[0].id;
+    if (v === null) return (BUILTIN_TRACKS[0]?.id ?? null);
     if (v === '') return null;
-    return this.get(v) ? v : BUILTIN_TRACKS[0].id;
+    return this.get(v) ? v : (BUILTIN_TRACKS[0]?.id ?? null);
   }
 
   set activeId(id: string | null) {
@@ -123,7 +127,7 @@ export class TrackStore {
     this.tracks = this.tracks.filter((t) => t.id !== id);
     if (this.tracks.length === before) return false;
     clearRecord(id);
-    if (store.get(ACTIVE_KEY) === id) this.activeId = BUILTIN_TRACKS[0].id;
+    if (store.get(ACTIVE_KEY) === id) this.activeId = (BUILTIN_TRACKS[0]?.id ?? null);
     this.persist();
     return true;
   }

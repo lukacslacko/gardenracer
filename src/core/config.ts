@@ -1,6 +1,10 @@
 // Global constants shared by every module. Units: metres, seconds, kilograms, radians. Y is up.
 
-/** Garden extents (the fence runs exactly along this rectangle). x = east, z = south. */
+/**
+ * Garden extents (the fence runs exactly along this rectangle). x = east, z = south.
+ * Mutable only through configureWorld(), which main.ts calls BEFORE the game modules are loaded (the chosen garden
+ * decides the size). Everything else treats WORLD and GRID as constants.
+ */
 export const WORLD = {
   minX: -14,
   maxX: 14,
@@ -8,7 +12,7 @@ export const WORLD = {
   maxZ: 10,
   width: 28,
   depth: 20,
-} as const;
+};
 
 /**
  * Deformable ground grid. Cell (i, j) has its centre at
@@ -20,7 +24,23 @@ export const GRID = {
   cell: 0.02,
   nx: 1400,
   nz: 1000,
-} as const;
+};
+
+/** Set the garden size (m); the ground grid keeps its 2 cm cells. Call before any game module is imported. */
+export function configureWorld(width: number, depth: number): void {
+  const nx = Math.round(width / GRID.cell);
+  const nz = Math.round(depth / GRID.cell);
+  const w = nx * GRID.cell;
+  const d = nz * GRID.cell;
+  WORLD.width = w;
+  WORLD.depth = d;
+  WORLD.minX = -w / 2;
+  WORLD.maxX = w / 2;
+  WORLD.minZ = -d / 2;
+  WORLD.maxZ = d / 2;
+  GRID.nx = nx;
+  GRID.nz = nz;
+}
 
 /** Fixed simulation tick. Game calls physics.step / ground.tick / lapTimer.tick at this rate. */
 export const TICK_HZ = 120;

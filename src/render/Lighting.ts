@@ -13,6 +13,7 @@
 //    sky changes (rate-limited during transitions, every few seconds for drifting clouds). Its brightness is
 //    normalised and restored through scene.environmentIntensity so it stays continuous between regenerations.
 import * as THREE from 'three';
+import { WORLD } from '../core/config';
 import type { QualitySettings } from '../core/config';
 import { bus } from '../core/events';
 import { clamp, damp, smoothstep } from '../core/math';
@@ -184,8 +185,8 @@ function sunElevationAt(hours: number): number {
 }
 
 // ---- garden volume for shadow fitting ------------------------------------------------------------
-const RECV_MIN = new THREE.Vector3(-15, -0.4, -11);
-const RECV_MAX = new THREE.Vector3(15, 10, 11);
+const RECV_MIN = new THREE.Vector3(WORLD.minX - 1, -0.4, WORLD.minZ - 1);
+const RECV_MAX = new THREE.Vector3(WORLD.maxX + 1, 10, WORLD.maxZ + 1);
 /** how far beyond the receivers (towards the light) casters are still captured (m) */
 const CASTER_EXTENT = 30;
 
