@@ -6,8 +6,12 @@
 //   * a light line hugging the terrain (sampled from GroundSim, raised over unflattened grass) spans the passage:
 //     dashed for normal gates, chequered for start/finish, with animated chevrons on the NEXT gate;
 //   * states: next gate bright + pulsing, upcoming normal, passed (this lap) dark, smaller and lowered on the cane.
-//     Night: only a faint self-glow on top of the scene exposure (which already rises ~3x), so the markers read like
-//     reflective tape in the lamp light, never like neon (nothing reaches the night bloom threshold).
+//     The self-glow follows the scene exposure (which rises from ~1.3 at noon to ~4 in the blue hour and ~3.3 at
+//     night): by day and at dusk it is divided down so the lines keep (a little under) their noon brightness on
+//     screen instead of shining 3x brighter in the dim twilight; at night only a faint glow on top, so the markers
+//     read like reflective tape in the lamp light, never like neon (nothing reaches the night bloom threshold).
+//   * ribbons are fitted to the real trunk / post: the bark mesh is cut at the tape height once per anchor, and the
+//     tape follows that outline a few millimetres out (taper, lean and lumps included) instead of a loose hoop.
 //   * the NEXT gate also gets a soft vertical light beacon at both ends so it can be found from across the garden
 //     (tinted with the gate colour, RC scale, fading out near the camera).
 //   * pennants and canes dither away right in front of the camera (chase cam through a gate end), and canes bend
@@ -16,13 +20,23 @@
 import * as THREE from 'three';
 import type { Gate, LapState, TrackDef } from '../core/types';
 import type { GroundSim } from '../ground/GroundSim';
+import { renderEnv } from '../render/RenderEnv';
 import { DEFAULT_SPEC } from '../vehicle/VehicleSpec';
-import { OBSTACLE_BY_ID } from '../world/layout';
+import { OBSTACLE_BY_ID, type Obstacle } from '../world/layout';
 import { FENCE_ANCHOR, obstacleHit } from './trackGeom';
 
 const MAX_GATES = 64;
 const MAX_ENDS = MAX_GATES * 2;
 const RIBBON_H = 0.4;
+/** ribbon: segments round the trunk, band height, clearance over the bark / paint (m) */
+const RING_SEG = 48;
+const RING_BAND = 0.05;
+const TAPE_GAP_BARK = 0.006;
+const TAPE_GAP_POST = 0.004;
+/** noon exposure: the self-glow is tuned for it and divided down as the exposure rises (dusk, dawn) */
+const NOON_EXPOSURE = 1.29;
+/** > 1: at dusk the glow drops a little below its noon screen brightness (the rest of the scene is dimmer too) */
+const GLOW_EXPOSURE_POW = 1.3;
 const CANE_H = 0.6;
 const CANE_H_SF = 0.72;
 const FLAG_L = 0.21;
@@ -62,13 +76,27 @@ const COL_SF = new THREE.Color('#ecebe4');
 const BEACON_NEXT = new THREE.Color('#ffc21a');
 const BEACON_SF = new THREE.Color('#ffe2a0');
 
+/** Tape outline round a trunk / post at the tape height (world x/z centre, radius per angle incl. clearance). */
+interface RingFit {
+  cx: number;
+  cz: number;
+  /** tape centre height (pristine ground + RIBBON_H: a tied tape does not move when the soil around is dug) */
+  y: number;
+  /** RING_SEG radii at angles k * 2pi / RING_SEG (from +x towards +z) */
+  r: Float32Array;
+  /** fitted to the mesh (false: analytic fallback circle) */
+  measured: boolean;
+}
+
 interface EndInfo {
   gate: number;
   ring: boolean;
   /** cane base or ring centre */
   x: number;
   z: number;
+  /** ring: tape radius towards the gap, and the fitted outline */
   ringR: number;
+  fit: RingFit | null;
   /** flag hoist point (on the cane top / ring surface) and direction it flies (into the gap) */
   hx: number;
   hz: number;
@@ -111,6 +139,8 @@ export class GateMarkers {
   private readonly uniforms = {
     uTime: { value: 0 },
     uNight: { value: 0 },
+    /** day self-glow factor: 1 at the noon exposure, less as the exposure rises (dusk / dawn), see dayGlow() */
+    uDayGlow: { value: 1 },
     uAtlas: { value: null as THREE.Texture | null },
   };
 
@@ -136,10 +166,13 @@ export class GateMarkers {
   private readonly flagInfo: THREE.InstancedBufferAttribute;
   private readonly flagGlow: THREE.InstancedBufferAttribute;
   private readonly flagColor: THREE.InstancedBufferAttribute;
-  // ribbons
-  private readonly rings: THREE.InstancedMesh;
-  private readonly ringGlow: THREE.InstancedBufferAttribute;
-  private readonly ringColor: THREE.InstancedBufferAttribute;
+  // ribbons: one merged mesh (each tape has its own fitted outline), RING_SEG * 2 vertices per tape
+  private readonly rings: THREE.Mesh;
+  private readonly ringGeo = new THREE.BufferGeometry();
+  private ringGlow = new Float32Array(0);
+  private ringColor = new Float32Array(0);
+  /** fitted tape outlines per anchor id (trunks and posts do not move) */
+  private readonly ringFits = new Map<string, RingFit>();
 
   // beacons on the next gate (2 camera-facing additive quads)
   private readonly beaconGeo = new THREE.BufferGeometry();
@@ -153,7 +186,7 @@ export class GateMarkers {
   private readonly v2 = new THREE.Vector3();
   private readonly v3 = new THREE.Vector3();
 
-  constructor(scene: THREE.Scene, private readonly ground: GroundSim) {
+  constructor(private readonly scene: THREE.Scene, private readonly ground: GroundSim) {
     this.root.name = 'gate-markers';
     scene.add(this.root);
     this.uniforms.uAtlas.value = makeNumberAtlas();
@@ -173,6 +206,7 @@ export class GateMarkers {
     });
     stripMat.uniforms.uTime = this.uniforms.uTime;
     stripMat.uniforms.uNight = this.uniforms.uNight;
+    stripMat.uniforms.uDayGlow = this.uniforms.uDayGlow;
     this.strip = new THREE.Mesh(this.stripGeo, stripMat);
     this.strip.frustumCulled = false;
     this.strip.renderOrder = 2;
@@ -216,6 +250,7 @@ export class GateMarkers {
     flagMat.onBeforeCompile = (sh) => {
       sh.uniforms.uTime = this.uniforms.uTime;
       sh.uniforms.uNight = this.uniforms.uNight;
+      sh.uniforms.uDayGlow = this.uniforms.uDayGlow;
       sh.uniforms.uAtlas = this.uniforms.uAtlas;
       sh.vertexShader = sh.vertexShader
         .replace('#include <common>', `#include <common>\n${FLAG_VS_DECL}`)
@@ -227,7 +262,7 @@ export class GateMarkers {
         .replace('#include <color_fragment>', `#include <color_fragment>\n${FLAG_FS_COLOR}`)
         .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>\n${GLOW_FS}`);
     };
-    flagMat.customProgramCacheKey = () => 'gate-flag-v2';
+    flagMat.customProgramCacheKey = () => 'gate-flag-v3';
     this.flags = new THREE.InstancedMesh(flagGeo, flagMat, MAX_ENDS);
     this.flags.count = 0;
     this.flags.castShadow = true;
@@ -235,22 +270,13 @@ export class GateMarkers {
     this.flags.name = 'gate-flags';
     this.root.add(this.flags);
 
-    // ---- ribbons around trunks / posts
-    const ringGeo = new THREE.CylinderGeometry(1, 1, 0.05, 28, 1, true);
-    // slightly irregular fabric: wobble the band height around the circumference
-    const rp = ringGeo.attributes.position as THREE.BufferAttribute;
-    for (let i = 0; i < rp.count; i++) {
-      const a = Math.atan2(rp.getZ(i), rp.getX(i));
-      rp.setY(i, rp.getY(i) + 0.006 * Math.sin(a * 3 + 0.7) + 0.003 * Math.sin(a * 7));
-    }
-    this.ringGlow = new THREE.InstancedBufferAttribute(new Float32Array(MAX_ENDS), 1);
-    this.ringColor = new THREE.InstancedBufferAttribute(new Float32Array(MAX_ENDS * 3), 3);
-    ringGeo.setAttribute('aGlow', this.ringGlow);
-    ringGeo.setAttribute('aTint', this.ringColor);
+    // ---- ribbons around trunks / posts (geometry built per track: each tape follows its own trunk outline)
+    this.allocRings(0);
     const ringMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.7, metalness: 0, side: THREE.DoubleSide });
     ringMat.onBeforeCompile = (sh) => {
       sh.uniforms.uTime = this.uniforms.uTime;
       sh.uniforms.uNight = this.uniforms.uNight;
+      sh.uniforms.uDayGlow = this.uniforms.uDayGlow;
       sh.vertexShader = sh.vertexShader
         .replace('#include <common>', `#include <common>\n${RING_VS_DECL}`)
         .replace('#include <begin_vertex>', `#include <begin_vertex>\nvTint = aTint; vGlow = aGlow;`);
@@ -259,9 +285,8 @@ export class GateMarkers {
         .replace('#include <color_fragment>', `#include <color_fragment>\ndiffuseColor.rgb *= vTint;`)
         .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>\n${GLOW_FS}`);
     };
-    ringMat.customProgramCacheKey = () => 'gate-ring-v2';
-    this.rings = new THREE.InstancedMesh(ringGeo, ringMat, MAX_ENDS);
-    this.rings.count = 0;
+    ringMat.customProgramCacheKey = () => 'gate-ring-v3';
+    this.rings = new THREE.Mesh(this.ringGeo, ringMat);
     this.rings.frustumCulled = false;
     this.rings.name = 'gate-ribbons';
     this.root.add(this.rings);
@@ -275,7 +300,7 @@ export class GateMarkers {
     this.beaconGeo.setIndex([0, 1, 2, 1, 3, 2, 4, 5, 6, 5, 7, 6]);
     this.beaconGeo.setDrawRange(0, 0);
     const beaconMat = new THREE.ShaderMaterial({
-      uniforms: { uTime: this.uniforms.uTime, uNight: this.uniforms.uNight },
+      uniforms: { uTime: this.uniforms.uTime, uNight: this.uniforms.uNight, uDayGlow: this.uniforms.uDayGlow },
       vertexShader: BEACON_VS,
       fragmentShader: BEACON_FS,
       transparent: true,
@@ -306,6 +331,8 @@ export class GateMarkers {
   update(dt: number, lap: LapState, night: number, time: number, car?: MarkerCar | null): void {
     this.uniforms.uTime.value = time;
     this.uniforms.uNight.value = night;
+    // Lighting.update runs before this each frame: the exposure is the one this frame is rendered with
+    this.uniforms.uDayGlow.value = dayGlow(renderEnv.exposure);
     const t = this.track;
     if (!t) return;
     // gate states from the lap
@@ -446,13 +473,160 @@ export class GateMarkers {
       this.stripGeo.setDrawRange(0, 0);
       this.canes.count = 0;
       this.flags.count = 0;
-      this.rings.count = 0;
+      this.ringGeo.setDrawRange(0, 0);
       return;
     }
     const gates = t.gates.slice(0, MAX_GATES);
     for (let i = 0; i < gates.length; i++) this.computeEnds(gates[i], i);
     this.buildStrip(gates);
+    this.buildRings();
     this.buildInstances();
+  }
+
+  /** (Re)allocate the ribbon geometry for n tapes. */
+  private allocRings(n: number): void {
+    const nv = Math.max(1, n) * RING_SEG * 2;
+    const geo = this.ringGeo;
+    geo.dispose();
+    for (const k of Object.keys(geo.attributes)) geo.deleteAttribute(k);
+    this.ringGlow = new Float32Array(nv);
+    this.ringColor = new Float32Array(nv * 3);
+    geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(nv * 3), 3));
+    geo.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(nv * 3), 3));
+    geo.setAttribute('aGlow', new THREE.BufferAttribute(this.ringGlow, 1));
+    geo.setAttribute('aTint', new THREE.BufferAttribute(this.ringColor, 3));
+    const idx: number[] = [];
+    for (let r = 0; r < Math.max(1, n); r++) {
+      const b = r * RING_SEG * 2;
+      for (let k = 0; k < RING_SEG; k++) {
+        const k1 = (k + 1) % RING_SEG;
+        // bottom row k, top row RING_SEG + k (double sided material: the winding only matters for the normals)
+        idx.push(b + k, b + RING_SEG + k, b + k1, b + k1, b + RING_SEG + k, b + RING_SEG + k1);
+      }
+    }
+    geo.setIndex(idx);
+    geo.setDrawRange(0, n * RING_SEG * 6);
+  }
+
+  /**
+   * Tape outline of a tree / lamp anchor at the tape height, cached per anchor. The bark (or post) mesh is cut with
+   * two horizontal planes across the band; the tape runs round the outermost cut a few millimetres out, centred on
+   * the trunk there (trunks lean and wander a few centimetres off their collision centre).
+   */
+  private ringFit(o: Obstacle): RingFit {
+    const cached = this.ringFits.get(o.id);
+    if (cached) return cached;
+    const g = this.ground;
+    const y = g.sampleField(g.base, o.x, o.z) + RIBBON_H;
+    const gap = o.kind === 'lamp' ? TAPE_GAP_POST : TAPE_GAP_BARK;
+    const r = new Float32Array(RING_SEG);
+    const meshes = this.anchorMeshes(o);
+    const seg: number[] = [];
+    const reach = o.radius * 1.6 + 0.08;
+    const band = RING_BAND * 0.5 + 0.012; // the band edges wobble ~1 cm
+    sectionSegments(meshes, o.x, o.z, reach, y - band, seg);
+    sectionSegments(meshes, o.x, o.z, reach, y + band, seg);
+    let fit: RingFit | null = null;
+    const c = outlineCentre(seg);
+    if (c && radialProfile(seg, c.x, c.z, r)) {
+      let mean = 0;
+      for (let k = 0; k < RING_SEG; k++) mean += r[k] / RING_SEG;
+      // sanity: a section of the trunk / post itself (not of a root, a branch or nothing)
+      if (mean > o.radius * 0.3 && mean < o.radius * 1.4 && Math.hypot(c.x - o.x, c.z - o.z) < o.radius * 0.6) {
+        // a tape pulled tight bridges the grooves of the bark: lift each point to the chord of its neighbours
+        for (let it = 0; it < 2; it++) {
+          for (let k = 0; k < RING_SEG; k++) {
+            const a = r[(k + RING_SEG - 1) % RING_SEG];
+            const b = r[(k + 1) % RING_SEG];
+            const ch = 0.5 * (a + b) * Math.cos(Math.PI / RING_SEG);
+            if (ch > r[k]) r[k] = ch;
+          }
+        }
+        for (let k = 0; k < RING_SEG; k++) r[k] += gap;
+        fit = { cx: c.x, cz: c.z, y, r, measured: true };
+      }
+    }
+    if (!fit) {
+      // fallback (mesh not found): the lamp post profile / a typical trunk taper at the tape height
+      const rr = o.kind === 'lamp' ? lampPostRadius(RIBBON_H + 0.01) + gap : o.radius * 0.8 + gap;
+      r.fill(rr);
+      fit = { cx: o.x, cz: o.z, y, r, measured: false };
+    }
+    this.ringFits.set(o.id, fit);
+    return fit;
+  }
+
+  /** Meshes that may hold an anchor's trunk / post: the garden's bark meshes and small meshes standing on it. */
+  private anchorMeshes(o: Obstacle): THREE.Mesh[] {
+    const out: THREE.Mesh[] = [];
+    this.scene.updateMatrixWorld();
+    this.scene.traverse((m) => {
+      const mesh = m as THREE.Mesh;
+      if (!mesh.isMesh || (m as THREE.InstancedMesh).isInstancedMesh || (m as THREE.SkinnedMesh).isSkinnedMesh) return;
+      if (m === this.strip || m === this.rings || m.parent === this.root) return;
+      if (o.kind === 'tree') {
+        if (m.name === 'bark' || m.name === 'birchBark') out.push(mesh);
+        return;
+      }
+      // a lamp post: a small mesh placed on the lamp (the lantern head / glass do not reach down to the tape)
+      const e = m.matrixWorld.elements;
+      const geo = mesh.geometry;
+      if (Math.hypot(e[12] - o.x, e[14] - o.z) > 0.05) return;
+      if (!geo.boundingSphere) geo.computeBoundingSphere();
+      if (geo.boundingSphere && geo.boundingSphere.radius < 2) out.push(mesh);
+    });
+    return out;
+  }
+
+  /** Build the merged ribbon geometry for the current ring ends. */
+  private buildRings(): void {
+    let n = 0;
+    for (const e of this.ends) if (e.ring) n++;
+    this.allocRings(n);
+    if (!n) return;
+    const pos = (this.ringGeo.getAttribute('position') as THREE.BufferAttribute).array as Float32Array;
+    const nor = (this.ringGeo.getAttribute('normal') as THREE.BufferAttribute).array as Float32Array;
+    let ri = 0;
+    for (const e of this.ends) {
+      const f = e.fit;
+      if (!e.ring || !f) continue;
+      const b = ri * RING_SEG * 2;
+      // a different twist of the fabric per tape
+      const ph = (e.gate * 1.7 + (e.dx > 0 ? 0.6 : 0)) % (Math.PI * 2);
+      for (let k = 0; k < RING_SEG; k++) {
+        const a = (k / RING_SEG) * Math.PI * 2;
+        const ca = Math.cos(a);
+        const sa = Math.sin(a);
+        const rk = f.r[k];
+        const x = f.cx + ca * rk;
+        const z = f.cz + sa * rk;
+        // normal of the outline (perpendicular to the chord of the neighbours)
+        const kp = (k + RING_SEG - 1) % RING_SEG;
+        const kn = (k + 1) % RING_SEG;
+        const ap = (kp / RING_SEG) * Math.PI * 2;
+        const an = (kn / RING_SEG) * Math.PI * 2;
+        const tx = Math.cos(an) * f.r[kn] - Math.cos(ap) * f.r[kp];
+        const tz = Math.sin(an) * f.r[kn] - Math.sin(ap) * f.r[kp];
+        const tl = Math.hypot(tx, tz) || 1;
+        const nx = tz / tl;
+        const nz = -tx / tl;
+        // slightly irregular fabric: the band height wobbles round the trunk
+        const wob = 0.006 * Math.sin(a * 3 + 0.7 + ph) + 0.003 * Math.sin(a * 7 + ph * 2);
+        for (let row = 0; row < 2; row++) {
+          const v = b + row * RING_SEG + k;
+          pos[v * 3] = x;
+          pos[v * 3 + 1] = f.y + wob + (row ? 0.5 : -0.5) * RING_BAND;
+          pos[v * 3 + 2] = z;
+          nor[v * 3] = nx;
+          nor[v * 3 + 1] = 0;
+          nor[v * 3 + 2] = nz;
+        }
+      }
+      ri++;
+    }
+    this.ringGeo.getAttribute('position').needsUpdate = true;
+    this.ringGeo.getAttribute('normal').needsUpdate = true;
+    this.ringGeo.computeBoundingSphere();
   }
 
   private computeEnds(g: Gate, gi: number): void {
@@ -482,12 +656,15 @@ export class GateMarkers {
       const sz = az + (bz - az) * tt;
       const o = isA ? oa : ob;
       if (o && (o.kind === 'tree' || o.kind === 'lamp')) {
-        // a little looser than the collision radius: bark / paint is never exactly the collision cylinder
-        const r = o.radius + (o.kind === 'lamp' ? 0.012 : 0.022);
+        // the tape hugs the trunk / post (fitted outline); the pennant hangs where the tape faces the gap
+        const fit = this.ringFit(o);
+        const r = profileAt(fit.r, Math.atan2(dz, dx));
+        // the ground line starts just outside the collision body (the tape can sit inside it at a flared trunk base)
+        const rl = Math.max(r, o.radius) + 0.05;
         return {
-          gate: gi, ring: true, x: o.x, z: o.z, ringR: r,
-          hx: o.x + dx * r, hz: o.z + dz * r, dx, dz,
-          lx: o.x + dx * (r + 0.05), lz: o.z + dz * (r + 0.05),
+          gate: gi, ring: true, x: fit.cx, z: fit.cz, ringR: r, fit,
+          hx: fit.cx + dx * r, hz: fit.cz + dz * r, dx, dz,
+          lx: o.x + dx * rl, lz: o.z + dz * rl,
           bx: 0, bz: 0, vx: 0, vz: 0, h: 0, cane: -1, flag: -1, fs: 1, hf: 0,
         };
       }
@@ -495,7 +672,7 @@ export class GateMarkers {
       const px = sx + dx * off;
       const pz = sz + dz * off;
       return {
-        gate: gi, ring: false, x: px, z: pz, ringR: 0, hx: px, hz: pz, dx, dz, lx: px, lz: pz,
+        gate: gi, ring: false, x: px, z: pz, ringR: 0, fit: null, hx: px, hz: pz, dx, dz, lx: px, lz: pz,
         bx: 0, bz: 0, vx: 0, vz: 0, h: 0, cane: -1, flag: -1, fs: 1, hf: 0,
       };
     };
@@ -589,7 +766,6 @@ export class GateMarkers {
     const m = this.m4;
     let nc = 0;
     let nf = 0;
-    let nr = 0;
     for (let e = 0; e < this.ends.length; e++) {
       const end = this.ends[e];
       const sf = end.gate === 0;
@@ -597,11 +773,8 @@ export class GateMarkers {
       const gy = this.ground.heightAt(end.x, end.z);
       let hoistY: number;
       if (end.ring) {
-        const y = gy + RIBBON_H;
-        m.makeScale(end.ringR, 1, end.ringR);
-        m.setPosition(end.x, y, end.z);
-        this.rings.setMatrixAt(nr++, m);
-        hoistY = y + 0.025;
+        // the tape is tied at a fixed height on the trunk (buildRings); the pennant hangs from its top edge
+        hoistY = (end.fit ? end.fit.y : gy + RIBBON_H) + RING_BAND * 0.5;
         end.cane = -1;
       } else {
         const h = sf ? CANE_H_SF : CANE_H;
@@ -637,10 +810,8 @@ export class GateMarkers {
     }
     this.canes.count = nc;
     this.flags.count = nf;
-    this.rings.count = nr;
     this.canes.instanceMatrix.needsUpdate = true;
     this.flags.instanceMatrix.needsUpdate = true;
-    this.rings.instanceMatrix.needsUpdate = true;
     this.flagInfo.needsUpdate = true;
     this.caneBend.needsUpdate = true;
     this.flagBend.needsUpdate = true;
@@ -677,15 +848,21 @@ export class GateMarkers {
       nf++;
       if (end.ring) {
         const rc = sf ? COL_SF : col;
-        this.ringColor.setXYZ(nr, rc.r, rc.g, rc.b);
-        this.ringGlow.setX(nr, glow);
+        const v0 = nr * RING_SEG * 2;
+        const rcol = this.ringColor;
+        for (let v = v0; v < v0 + RING_SEG * 2; v++) {
+          rcol[v * 3] = rc.r;
+          rcol[v * 3 + 1] = rc.g;
+          rcol[v * 3 + 2] = rc.b;
+          this.ringGlow[v] = glow;
+        }
         nr++;
       }
     }
     this.flagColor.needsUpdate = true;
     this.flagGlow.needsUpdate = true;
-    this.ringColor.needsUpdate = true;
-    this.ringGlow.needsUpdate = true;
+    this.ringGeo.getAttribute('aTint').needsUpdate = true;
+    this.ringGeo.getAttribute('aGlow').needsUpdate = true;
     // pennant size / height depend on the state (passed = smaller, lower)
     this.buildInstances();
     let next = -1;
@@ -751,6 +928,158 @@ export class GateMarkers {
   }
 }
 
+// ---- helpers ------------------------------------------------------------------------------------------
+
+/**
+ * Day self-glow factor for the current exposure: 1 at noon; as the eye adapts to dusk / dawn (exposure up to ~4.2,
+ * night factor still ~0) the glow is divided down (a bit more than 1 / exposure), so the lines and tapes stay at or a
+ * little under their noon screen brightness instead of shining 3x brighter in a dim scene. The shaders blend from
+ * this towards their fixed night glow with the night factor.
+ */
+function dayGlow(exposure: number): number {
+  const r = NOON_EXPOSURE / Math.max(exposure, 0.05);
+  return Math.min(1.15, Math.pow(r, GLOW_EXPOSURE_POW));
+}
+
+/** Radius of the garden lamp post (Lamps.ts: 0.038 m at 0.11 m tapering to 0.0325 m at 1.10 m) at a height. */
+function lampPostRadius(h: number): number {
+  const t = Math.min(1, Math.max(0, (h - 0.11) / 0.99));
+  return 0.038 + (0.0325 - 0.038) * t;
+}
+
+/** Outline radius at angle a (rad, from +x towards +z), linear between the RING_SEG samples. */
+function profileAt(r: Float32Array, a: number): number {
+  const n = r.length;
+  let f = (a / (Math.PI * 2)) * n;
+  f -= Math.floor(f / n) * n;
+  const i = Math.floor(f) % n;
+  const t = f - Math.floor(f);
+  return r[i] + (r[(i + 1) % n] - r[i]) * t;
+}
+
+const _sphere = new THREE.Sphere();
+
+/**
+ * Cut the meshes with the horizontal plane y = yc near (cx, cz) (within `reach`): appends the outline segments
+ * (x0, z0, x1, z1) of every triangle crossing the plane. World space (matrixWorld applied). One-off per anchor.
+ */
+function sectionSegments(meshes: THREE.Mesh[], cx: number, cz: number, reach: number, yc: number, out: number[]): void {
+  const r2 = reach * reach;
+  for (const m of meshes) {
+    const geo = m.geometry;
+    const pa = geo.getAttribute('position') as THREE.BufferAttribute | undefined;
+    if (!pa || !(pa as THREE.BufferAttribute).isBufferAttribute || pa.itemSize !== 3) continue;
+    if (!geo.boundingSphere) geo.computeBoundingSphere();
+    if (geo.boundingSphere) {
+      _sphere.copy(geo.boundingSphere).applyMatrix4(m.matrixWorld);
+      const dx = _sphere.center.x - cx;
+      const dz = _sphere.center.z - cz;
+      if (dx * dx + dz * dz > (_sphere.radius + reach) ** 2 || Math.abs(_sphere.center.y - yc) > _sphere.radius) continue;
+    }
+    const p = pa.array as ArrayLike<number>;
+    const e = m.matrixWorld.elements;
+    const index = geo.index ? (geo.index.array as ArrayLike<number>) : null;
+    const nTri = index ? Math.floor(index.length / 3) : Math.floor(pa.count / 3);
+    const ys = [0, 0, 0];
+    const xs = [0, 0, 0];
+    const zs = [0, 0, 0];
+    for (let t = 0; t < nTri; t++) {
+      let near = false;
+      let above = 0;
+      for (let c = 0; c < 3; c++) {
+        const vi = index ? index[t * 3 + c] : t * 3 + c;
+        const lx = p[vi * 3];
+        const ly = p[vi * 3 + 1];
+        const lz = p[vi * 3 + 2];
+        const wx = e[0] * lx + e[4] * ly + e[8] * lz + e[12];
+        const wy = e[1] * lx + e[5] * ly + e[9] * lz + e[13];
+        const wz = e[2] * lx + e[6] * ly + e[10] * lz + e[14];
+        xs[c] = wx;
+        ys[c] = wy;
+        zs[c] = wz;
+        if (wy > yc) above++;
+        const ddx = wx - cx;
+        const ddz = wz - cz;
+        if (ddx * ddx + ddz * ddz < r2) near = true;
+      }
+      if (!near || above === 0 || above === 3) continue;
+      // the two edges that cross the plane
+      let n = 0;
+      let x0 = 0;
+      let z0 = 0;
+      for (let c = 0; c < 3; c++) {
+        const d = (c + 1) % 3;
+        if (ys[c] > yc === ys[d] > yc) continue;
+        const f = (yc - ys[c]) / (ys[d] - ys[c]);
+        const ix = xs[c] + (xs[d] - xs[c]) * f;
+        const iz = zs[c] + (zs[d] - zs[c]) * f;
+        if (n === 0) {
+          x0 = ix;
+          z0 = iz;
+        } else out.push(x0, z0, ix, iz);
+        n++;
+      }
+    }
+  }
+}
+
+/** Length-weighted centre of an outline made of segments (x0, z0, x1, z1)*. */
+function outlineCentre(seg: number[]): { x: number; z: number } | null {
+  let sx = 0;
+  let sz = 0;
+  let sw = 0;
+  for (let i = 0; i < seg.length; i += 4) {
+    const w = Math.hypot(seg[i + 2] - seg[i], seg[i + 3] - seg[i + 1]);
+    sx += (seg[i] + seg[i + 2]) * 0.5 * w;
+    sz += (seg[i + 1] + seg[i + 3]) * 0.5 * w;
+    sw += w;
+  }
+  return sw > 1e-4 ? { x: sx / sw, z: sz / sw } : null;
+}
+
+/**
+ * Outermost outline radius seen from (cx, cz) at RING_SEG angles (rays against the segments). Angles without a hit
+ * are filled from their neighbours; false when the outline covers too little of the circle to be a trunk.
+ */
+function radialProfile(seg: number[], cx: number, cz: number, out: Float32Array): boolean {
+  const n = out.length;
+  let hits = 0;
+  for (let k = 0; k < n; k++) {
+    const a = (k / n) * Math.PI * 2;
+    const dx = Math.cos(a);
+    const dz = Math.sin(a);
+    let best = 0;
+    for (let i = 0; i < seg.length; i += 4) {
+      const px = seg[i];
+      const pz = seg[i + 1];
+      const ex = seg[i + 2] - px;
+      const ez = seg[i + 3] - pz;
+      const den = dx * ez - dz * ex;
+      if (Math.abs(den) < 1e-12) continue;
+      const wx = px - cx;
+      const wz = pz - cz;
+      const t = (wx * ez - wz * ex) / den;
+      const s = (dz * wx - dx * wz) / den;
+      if (s >= -1e-6 && s <= 1 + 1e-6 && t > best) best = t;
+    }
+    out[k] = best;
+    if (best > 0) hits++;
+  }
+  if (hits < n * 0.8) return false;
+  // fill gaps (a missed sliver between two segments) from the nearest hits on both sides
+  for (let k = 0; k < n; k++) {
+    if (out[k] > 0) continue;
+    let a = 1;
+    while (out[(k - a + n) % n] <= 0 && a < n) a++;
+    let b = 1;
+    while (out[(k + b) % n] <= 0 && b < n) b++;
+    const ra = out[(k - a + n) % n];
+    const rb = out[(k + b) % n];
+    out[k] = ra + (rb - ra) * (a / (a + b));
+  }
+  return true;
+}
+
 // ---- number atlas -------------------------------------------------------------------------------------
 
 /** 8x8 cells of 64x44 px with the numbers 0..63 (white on black), sampled as a mask. */
@@ -785,14 +1114,15 @@ function makeNumberAtlas(): THREE.Texture {
 
 // ---- shaders -----------------------------------------------------------------------------------------
 
-// Self-glow of pennants and ribbons. By day a touch keeps the colours saturated in shade. At night the scene exposure
-// already rises ~3.3x, so the glow only goes up a little: the next gate's pennant ends up ~1 in exposed units (bright,
-// but under the night bloom threshold of 1.5), upcoming ones dim, passed ones unlit fabric.
+// Self-glow of pennants and ribbons. By day a touch keeps the colours saturated in shade; it is divided down as the
+// exposure rises at dusk / dawn (uDayGlow), so a white tape does not light up in the blue hour. At night the scene
+// exposure is ~3.3x the noon one, so the glow only goes up a little: the next gate's pennant ends up ~1 in exposed
+// units (bright, but under the night bloom threshold of 1.5), upcoming ones dim, passed ones unlit fabric.
 const GLOW_FS = /* glsl */ `
 {
   float isNext = step(0.9, vGlow);
   float pulse = 0.5 + 0.5 * sin(uTime * 5.0);
-  float k = mix(0.16, 0.24, uNight) * vGlow * (1.0 + isNext * mix(0.55, 0.4, uNight) * pulse);
+  float k = mix(0.16 * uDayGlow, 0.24, uNight) * vGlow * (1.0 + isNext * mix(0.55, 0.4, uNight) * pulse);
   totalEmissiveRadiance += diffuseColor.rgb * k;
 }
 `;
@@ -863,6 +1193,7 @@ vTint = aTint;
 const FLAG_FS_DECL = /* glsl */ `
 uniform float uTime;
 uniform float uNight;
+uniform float uDayGlow;
 uniform sampler2D uAtlas;
 varying vec2 vFlagUv;
 varying vec4 vFlagInfo;
@@ -913,6 +1244,7 @@ varying vec3 vTint;
 const RING_FS_DECL = /* glsl */ `
 uniform float uTime;
 uniform float uNight;
+uniform float uDayGlow;
 varying float vGlow;
 varying vec3 vTint;
 `;
@@ -942,9 +1274,16 @@ const STRIP_FS = /* glsl */ `
 #include <fog_pars_fragment>
 uniform float uTime;
 uniform float uNight;
+uniform float uDayGlow;
 varying vec2 vUv2;
 varying vec4 vInfo;
 varying float vState;
+// Box-filtered checkerboard (p in squares, w = pixel footprint in squares): the exact average of the pattern over the
+// footprint, so the squares fade to an even grey as they shrink below a pixel instead of breaking into a barcode.
+float checkerBox(vec2 p, vec2 w) {
+  vec2 i = 2.0 * (abs(fract((p - 0.5 * w) * 0.5) - 0.5) - abs(fract((p + 0.5 * w) * 0.5) - 0.5)) / w;
+  return 0.5 - 0.5 * i.x * i.y;
+}
 void main() {
   float s = vUv2.x;          // metres along the gate
   float n = vUv2.y;          // metres across (+ = crossing direction)
@@ -952,25 +1291,31 @@ void main() {
   float isNext = step(0.5, vState) * step(vState, 1.5);
   float passed = step(1.5, vState);
   float sf = vInfo.x;
-  float fw = fwidth(n) + 1e-4;
+  vec2 fwp = fwidth(vUv2) + 1e-4; // metres per pixel along / across the gate
+  float fw = fwp.y;
   // fade in/out at the ends of the line
   float endFade = smoothstep(0.0, 0.12, s) * smoothstep(0.0, 0.12, len - s);
   vec3 col = vec3(0.0);
   float a = 0.0;
   float pulse = 0.5 + 0.5 * sin(uTime * 5.0);
   if (sf > 0.5) {
-    // chequered band, 2 rows of 7 cm squares
+    // chequered band, 2 rows of 7 cm squares. Far away (seen almost edge-on the band is only a pixel or two tall) it
+    // keeps at least ~2 px and fades in proportion instead of dropping out between pixel rows.
     float hb = 0.07;
-    float inBand = 1.0 - smoothstep(hb - fw, hb + fw, abs(n));
-    vec2 q = floor(vec2(s / 0.07, (n + hb) / 0.07));
-    float chk = mod(q.x + q.y, 2.0);
+    float hbE = max(hb, fw);
+    float inBand = 1.0 - smoothstep(hbE - fw, hbE + fw, abs(n));
+    float chk = checkerBox(vec2(s, n + hb) / 0.07, fwp * (1.3 / 0.07));
     col = mix(vec3(0.015), vec3(0.85), chk);
-    a = inBand * 0.92;
+    a = inBand * 0.92 * sqrt(hb / hbE);
   } else {
-    // dashed centre line, flowing along the gate
+    // dashed centre line, flowing along the gate; the same minimum width far away
     float w = mix(0.018, 0.026, isNext);
-    float line = 1.0 - smoothstep(w - fw, w + fw, abs(n));
-    float dash = smoothstep(0.42, 0.5, fract(s / 0.22 - uTime * 0.35)) * (1.0 - smoothstep(0.92, 1.0, fract(s / 0.22 - uTime * 0.35)));
+    float wE = max(w, fw * 0.75);
+    float line = (1.0 - smoothstep(wE - fw, wE + fw, abs(n))) * sqrt(w / wE);
+    float f = fract(s / 0.22 - uTime * 0.35);
+    float aw = min(fwp.x / 0.22, 1.0); // dash periods per pixel
+    float dash = smoothstep(0.42 - aw, 0.5 + aw, f) * (1.0 - smoothstep(0.92 - aw, 1.0 + aw, f));
+    dash = mix(dash, 0.5, smoothstep(0.15, 0.4, aw)); // dashes under ~3 px: their average
     dash = mix(dash, 1.0, 0.35);
     col = mix(vec3(1.0, 0.72, 0.25), vec3(1.0, 0.93, 0.55), isNext);
     a = line * dash * mix(0.75, 1.0, isNext);
@@ -982,8 +1327,12 @@ void main() {
     float q = (fract(s / period) - 0.5) * period;          // -period/2..period/2 along the gate
     float armLen = 1.0 - smoothstep(0.1, 0.13, abs(q));    // gap between neighbouring chevrons
     float c = n + abs(q) * 0.85 - uTime * 0.4;              // apex at the most +n point
-    float band = fract(c / 0.26);
-    float chev = smoothstep(0.0, 0.05, band) * (1.0 - smoothstep(0.13, 0.19, band)) * armLen;
+    float cu = c / 0.26;
+    float band = fract(cu);
+    float cw = min(fwidth(cu), 1.0);                        // chevron periods per pixel
+    float chev = smoothstep(-0.5 * cw, 0.05 + 0.5 * cw, band) * (1.0 - smoothstep(0.13 - 0.5 * cw, 0.19 + 0.5 * cw, band)) * armLen;
+    // too fine to resolve (far away, edge-on): no chevrons rather than moire; the line and the beacons remain
+    chev *= 1.0 - smoothstep(0.25, 0.5, cw);
     float acrossFade = 1.0 - smoothstep(0.14, 0.34, abs(n));
     float keepOut = smoothstep(0.05 + sf * 0.05, 0.08 + sf * 0.05, abs(n));
     float ca = chev * acrossFade * keepOut * 0.8;
@@ -993,10 +1342,11 @@ void main() {
   a *= endFade;
   a *= mix(1.0, 0.18, passed);
   if (a < 0.003) discard;
-  // emissive (unlit) line, pulsing when next. At night the scene exposure is ~3.3x the noon one: scale the glow down
-  // so the line reads as bright tape (~1 exposed) instead of a neon tube blooming like the lamp bulbs
-  float glow = mix(0.9, 0.3, uNight) * (1.0 + isNext * mix(0.6, 0.35, uNight) * pulse);
-  if (sf > 0.5) glow = mix(0.85, 0.26, uNight);
+  // emissive (unlit) line, pulsing when next. The day glow is divided down as the exposure rises (uDayGlow: dusk and
+  // dawn run at 2-3x the noon exposure while the night factor is still 0); at night the scene exposure is ~3.3x the
+  // noon one: the line reads as bright tape (~1 exposed) instead of a neon tube blooming like the lamp bulbs
+  float glow = mix(0.9 * uDayGlow, 0.3, uNight) * (1.0 + isNext * mix(0.6, 0.35, uNight) * pulse);
+  if (sf > 0.5) glow = mix(0.85 * uDayGlow, 0.26, uNight);
   col *= glow * mix(1.0, 0.5, passed);
   gl_FragColor = vec4(col, a);
   #include <tonemapping_fragment>
@@ -1030,6 +1380,7 @@ void main() {
 const BEACON_FS = /* glsl */ `
 uniform float uTime;
 uniform float uNight;
+uniform float uDayGlow;
 varying vec2 vC;
 varying vec3 vTint;
 varying float vDist;
@@ -1044,10 +1395,11 @@ void main() {
   float pulse = 0.85 + 0.15 * sin(uTime * 5.0);
   // fade out as the camera gets close: up close the pennants mark the gate, the beacon is for finding it from afar
   float near = smoothstep(1.8, 4.5, vDist) * (1.0 + 0.5 * smoothstep(6.0, 14.0, vDist));
-  // additive: what reaches the screen is col * a. Day: a faint tinted shimmer. Night: about the day value divided by
-  // the night exposure rise (~3.3x), so the column glows softly instead of blooming like a lamp
+  // additive: what reaches the screen is col * a. Day: a faint tinted shimmer, divided down as the exposure rises at
+  // dusk / dawn (uDayGlow). Night: about the day value divided by the night exposure rise (~3.3x), so the column
+  // glows softly instead of blooming like a lamp
   float a = (across * 0.5 + core * 0.5) * fade * shimmer * pulse * near * 0.3;
-  vec3 col = vTint * mix(1.0, 0.45, uNight);
+  vec3 col = vTint * mix(uDayGlow, 0.45, uNight);
   gl_FragColor = vec4(col, a);
   #include <tonemapping_fragment>
   #include <colorspace_fragment>
