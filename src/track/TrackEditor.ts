@@ -24,7 +24,7 @@ import {
 } from './mapDraw';
 import { clearRecord, decodeGhost, getRecord } from './records';
 import {
-  CAR_WIDTH, clampToGarden, cloneTrack, FENCE_ANCHOR, FENCE_INSET, gateLabel, gateName, gateOpening, inferDir, obstacleSurfaceDist, projectToFence,
+  clampToGarden, cloneTrack, FENCE_ANCHOR, FENCE_INSET, gapClass, gateLabel, gateName, gateOpening, inferDir, obstacleSurfaceDist, projectToFence,
   refreshAutoDirs, snapPoint, validateTrack, type GateOpening, type SnapResult, type TrackGate, type TrackIssue,
 } from './trackGeom';
 import type { TrackStore } from './TrackStore';
@@ -54,6 +54,14 @@ const fmtTime = (t: number | null | undefined) => {
   return m > 0 ? `${m}:${s.toFixed(3).padStart(6, '0')}` : `${s.toFixed(3)}`;
 };
 const fmtM = (m: number) => (m < 10 ? `${m.toFixed(2)} m` : `${m.toFixed(1)} m`);
+/** Colour class of a gate row's gap: red when blocked / far too wide (or the gate has an error), amber tight / wide. */
+const gapCss = (lv: 'ok' | 'warn' | 'error' | undefined, width: number): string => {
+  const gc = gapClass(width);
+  if (lv === 'error' || gc === 'blocked' || gc === 'toowide') return 'bad';
+  return gc === 'tight' || gc === 'wide' ? 'warn' : '';
+};
+/** Gap text colour in the map tooltip (light background). */
+const GAP_TIP_COLOR = { blocked: '#c0271b', toowide: '#c0271b', wide: '#a35d00', tight: '#a35d00', ok: '#2f6d3a' } as const;
 
 let cssInjected = false;
 
@@ -483,7 +491,9 @@ export class TrackEditor {
     this.pending = null;
     this.commit(before);
     const op = this.openings[at];
-    if (op && op.width < CAR_WIDTH + 0.04) this.toast(`Gate ${gateName(at)} is too narrow for the car`, true);
+    const gc = op ? gapClass(op.width) : 'ok';
+    if (gc === 'blocked') this.toast(`Gate ${gateName(at)} is too narrow for the car`, true);
+    else if (gc === 'wide' || gc === 'toowide') this.toast(`Gate ${gateName(at)} is ${fmtM(op.width)} wide — pick two objects closer together`, true);
     else this.toast(at === 0 ? 'Start/finish line set — now add the next gate' : `Gate ${gateName(at)} added`);
     return at;
   }
@@ -951,7 +961,7 @@ export class TrackEditor {
       rows.push(`<div class="tp-gate${i === this.sel ? ' sel' : ''}" data-gate="${i}" draggable="true">
         <div class="tp-gnum${sf ? ' sf' : ''}${lv === 'error' ? ' bad' : lv === 'warn' ? ' warn' : ''}" title="${sf ? 'Start / finish' : `Gate ${i}`} · drag to reorder">${sf ? 'S' : i}</div>
         <div class="tp-glabel"><div>${esc(gateLabel(g))}</div>
-          <div class="tp-gsub">gap <span class="${lv === 'error' ? 'bad' : op.width < CAR_WIDTH * 1.7 ? 'warn' : ''}">${fmtM(Math.max(0, op.width))}</span>
+          <div class="tp-gsub">gap <span class="${gapCss(lv, op.width)}">${fmtM(Math.max(0, op.width))}</span>
           · <span class="tp-gdir" style="transform:rotate(${ang.toFixed(0)}deg)">${dirIcon}</span>${g.dir === 0 ? ' either way' : ''}${sf ? ' · start / finish' : ''}</div></div>
         <div class="tp-gact">
           <button class="tp-btn tp-dir" data-gact="dir" title="${dirTitle}"><span style="display:inline-flex;transform:rotate(${ang.toFixed(0)}deg)">${dirIcon}</span></button>
@@ -1324,7 +1334,9 @@ export class TrackEditor {
         }
         this.commit(d.before);
         const op = this.openings[d.gate];
-        if (op && op.width < CAR_WIDTH + 0.04) this.toast('Too narrow for the car here', true);
+        const gc = op ? gapClass(op.width) : 'ok';
+        if (gc === 'blocked') this.toast('Too narrow for the car here', true);
+        else if (gc === 'wide' || gc === 'toowide') this.toast(`${fmtM(op.width)} wide — pick two objects closer together`, true);
       }
     } else if (d.kind === 'create') {
       if (d.moved) {
@@ -1363,8 +1375,9 @@ export class TrackEditor {
       const from = this.pending ?? (this.drag?.kind === 'end' && t ? t.gates[this.drag.gate][this.drag.end === 'a' ? 'b' : 'a'] : null);
       if (from) {
         const op = gateOpening({ a: from, b: s, dir: 0 });
-        const bad = op.width < CAR_WIDTH + 0.04;
-        html += `<small style="color:${bad ? '#c0271b' : '#2f6d3a'}">gap ${fmtM(Math.max(0, op.width))}</small>`;
+        const gc = gapClass(op.width);
+        const note = gc === 'toowide' ? ' · far too wide' : gc === 'wide' ? ' · wide' : '';
+        html += `<small style="color:${GAP_TIP_COLOR[gc]}">gap ${fmtM(Math.max(0, op.width))}${note}</small>`;
       }
     } else if (this.hover.kind === 'obstacle') {
       html = `${esc(this.hover.o.name)}<small>${KIND_LABEL[this.hover.o.kind] ?? ''}</small>`;
@@ -1574,7 +1587,7 @@ export class TrackEditor {
       const s = this.snapAt(this.cursor.x, this.cursor.z, this.altDown, this.pending?.anchor ?? null, this.snap);
       if (this.pending && t) {
         const op = gateOpening({ a: this.pending, b: s, dir: 0 });
-        const bad = op.width < CAR_WIDTH + 0.04;
+        const gc = gapClass(op.width);
         ctx.save();
         ctx.lineCap = 'round';
         ctx.setLineDash([7, 6]);
@@ -1585,7 +1598,7 @@ export class TrackEditor {
         ctx.moveTo(toSX(v, this.pending.x), toSY(v, this.pending.z));
         ctx.lineTo(toSX(v, s.x), toSY(v, s.z));
         ctx.stroke();
-        ctx.strokeStyle = bad ? COLORS.error : COLORS.gate;
+        ctx.strokeStyle = gc === 'blocked' || gc === 'toowide' ? COLORS.error : gc === 'wide' ? COLORS.warn : COLORS.gate;
         ctx.lineWidth = 3;
         ctx.stroke();
         ctx.restore();
