@@ -133,6 +133,14 @@ const SOLAR_NOON = 13.35;
 const MOON_LAG_H = 11.2;
 const MOON_DEC = 0 * DEG;
 
+/** samples of the pacing table of a time-of-day transition */
+const ANIM_STEPS = 96;
+
+/** how setTimeOfDay animates: the shorter way round the clock (may run backwards) or always forward */
+export type TimePath = 'shortest' | 'forward';
+
+const wrapHours = (h: number): number => ((h % 24) + 24) % 24;
+
 function celestialDir(hours: number, noon: number, dec: number, out: THREE.Vector3): THREE.Vector3 {
   const H = (hours - noon) * 15 * DEG;
   const sl = Math.sin(LAT), cl = Math.cos(LAT), sd = Math.sin(dec), cd = Math.cos(dec);
@@ -140,6 +148,12 @@ function celestialDir(hours: number, noon: number, dec: number, out: THREE.Vecto
   const north = cl * sd - sl * cd * Math.cos(H);
   const up = sl * sd + cl * cd * Math.cos(H);
   return out.set(east, up, -north).normalize();
+}
+
+const _el = new THREE.Vector3();
+/** sun elevation (radians) at a time of day */
+function sunElevationAt(hours: number): number {
+  return Math.asin(celestialDir(hours, SOLAR_NOON, SUN_DEC, _el).y);
 }
 
 // ---- garden volume for shadow fitting ------------------------------------------------------------
@@ -204,8 +218,10 @@ export class Lighting {
   timeOfDay = 13;
   /** automatic time progression in game-hours per real second (0 = frozen) */
   timeScale = 0;
-  /** transition duration of setTimeOfDay(…, false) in seconds */
+  /** transition duration of setTimeOfDay(…, false) in seconds (paths through the twilight take up to 35 % longer) */
   transitionSeconds = 3;
+  /** pacing weight of a transition: an hour of twilight takes (1 + this) times the real time of an hour of day */
+  transitionDwell = 7;
   readonly tuning: LightingTuning = structuredClone(DEFAULT_TUNING);
   readonly fog: THREE.FogExp2;
   readonly skyUniforms: SkyUniforms;
@@ -222,7 +238,13 @@ export class Lighting {
   private readonly pmrem: THREE.PMREMGenerator;
   private pmremTarget: THREE.WebGLCubeRenderTarget | null = null;
 
-  private anim: { from: number; delta: number; t: number } | null = null;
+  /** running transition: start hour, signed length (h), progress 0..1, duration (s) */
+  private anim: { from: number; delta: number; t: number; dur: number } | null = null;
+  /**
+   * cumulative share of the transition's real time spent up to sample i of the path (0..1, ANIM_STEPS + 1 entries):
+   * time-lapse pacing that lingers in the twilight (see startAnim)
+   */
+  private readonly animCost = new Float32Array(ANIM_STEPS + 1);
   /** day-cycle time (hours) accumulated but not yet applied (see update) */
   private pendingHours = 0;
   private skyDirty = true;
@@ -307,8 +329,13 @@ export class Lighting {
 
   // ---- public API ---------------------------------------------------------------------------------
 
-  /** hours 0..24. instant=false animates smoothly (forward in time) over `transitionSeconds`. */
-  setTimeOfDay(hours: number, instant = false): void {
+  /**
+   * hours 0..24. instant=false animates smoothly over about `transitionSeconds` (a little longer, lingering in the
+   * twilight, when the path crosses sunset / sunrise). `path` 'shortest' (default: the settings presets) runs the
+   * clock backwards when that is shorter, so Day -> Morning never passes through a night; 'forward' always runs it
+   * forward (the N day/night toggle: a real sunset / sunrise).
+   */
+  setTimeOfDay(hours: number, instant = false, path: TimePath = 'shortest'): void {
     const h = ((hours % 24) + 24) % 24;
     this.pendingHours = 0;
     if (instant) {
@@ -322,15 +349,21 @@ export class Lighting {
       this.emitNight(true);
       return;
     }
-    const delta = (((h - this.timeOfDay) % 24) + 24) % 24;
-    if (delta < 1e-4) return;
-    this.anim = { from: this.timeOfDay, delta, t: 0 };
+    let delta = (((h - this.timeOfDay) % 24) + 24) % 24;
+    if (path === 'shortest' && delta > 12) delta -= 24;
+    if (Math.abs(delta) < 1e-4) return;
+    this.startAnim(this.timeOfDay, delta);
   }
 
   toggleDayNight(): void {
-    const target = this.anim ? (this.anim.from + this.anim.delta) % 24 : this.timeOfDay;
+    const target = this.anim ? wrapHours(this.anim.from + this.anim.delta) : this.timeOfDay;
     const isNightish = this.anim ? this.nightAt(target) > 0.5 : this.night > 0.5;
-    this.setTimeOfDay(isNightish ? 13 : 23, false);
+    this.setTimeOfDay(isNightish ? 13 : 23, false, 'forward');
+  }
+
+  /** true while a setTimeOfDay(…, false) transition runs */
+  get transitioning(): boolean {
+    return this.anim !== null;
   }
 
   /** unit vector towards the active directional light */
@@ -378,9 +411,9 @@ export class Lighting {
     // time of day
     if (this.anim) {
       const a = this.anim;
-      a.t += dt / Math.max(this.transitionSeconds, 0.01);
-      const s = a.t >= 1 ? 1 : smoothstep(0, 1, a.t);
-      this.applyHours((a.from + a.delta * s) % 24);
+      a.t += dt / Math.max(a.dur, 0.01);
+      const s = a.t >= 1 ? 1 : this.animPathAt(smoothstep(0, 1, a.t));
+      this.applyHours(wrapHours(a.from + a.delta * s));
       if (a.t >= 1) {
         this.anim = null;
         this.envAge = 1e9; // force a final env refresh
@@ -448,9 +481,44 @@ export class Lighting {
   // ---- internals ------------------------------------------------------------------------------------
 
   private nightAt(hours: number): number {
-    celestialDir(hours, SOLAR_NOON, SUN_DEC, _v);
-    const el = Math.asin(_v.y);
-    return smoothstep(4 * DEG, -10 * DEG, el);
+    return smoothstep(4 * DEG, -10 * DEG, sunElevationAt(hours));
+  }
+
+  /**
+   * Start a transition of `delta` hours (signed). Time-lapse pacing: the clock slows down while the sun is within a
+   * few degrees of the horizon. There the sky darkens / brightens fast while the garden lamps warm up (and the eye
+   * adapts) in real time; racing through it made the garden go darker than both day and night for a moment before
+   * the lamps caught up (N at noon dipped to a third of the night brightness).
+   */
+  private startAnim(from: number, delta: number): void {
+    const c = this.animCost;
+    const n = ANIM_STEPS;
+    const W = this.transitionDwell;
+    c[0] = 0;
+    let acc = 0;
+    for (let i = 1; i <= n; i++) {
+      const el = sunElevationAt(wrapHours(from + (delta * (i - 0.5)) / n));
+      acc += (1 + W * smoothstep(8 * DEG, 3 * DEG, el) * smoothstep(-10 * DEG, -3 * DEG, el)) / n;
+      c[i] = acc;
+    }
+    for (let i = 1; i <= n; i++) c[i] /= acc;
+    // a path through the twilight takes a little longer (acc = mean pacing weight; 1 without twilight)
+    const dur = this.transitionSeconds * Math.min(1 + 0.12 * (acc - 1), 1.35);
+    this.anim = { from, delta, t: 0, dur };
+  }
+
+  /** share of the path's hours reached after share `s` of the transition time (inverse of animCost) */
+  private animPathAt(s: number): number {
+    const c = this.animCost;
+    const n = ANIM_STEPS;
+    let lo = 0, hi = n;
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1;
+      if (c[mid] <= s) lo = mid;
+      else hi = mid;
+    }
+    const span = c[hi] - c[lo];
+    return (lo + (span > 1e-9 ? (s - c[lo]) / span : 0)) / n;
   }
 
   private emitNight(force: boolean): void {
