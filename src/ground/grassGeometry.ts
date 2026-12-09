@@ -7,9 +7,12 @@
 // (coarser LODs) still gives an evenly spread subset.
 //
 // Vertex layout:
-//   position = (t, side, bladeIndex)
+//   position = (t, side, bladeIndex + (segments + 16 * row) / 256)
 //     t     0 at the root .. 1 at the tip
 //     side  -1 / +1 for the two edges of a segment row, 0 for the tip vertex
+//     z     integer part: blade index; fractional part: the patch's segment count and this vertex's row
+//           (row = segments for the tip). Exact in float32 for indices < 32768. Lets the shader shape
+//           clover leaflets and daisy heads per row whatever the LOD.
 //   normal   = (r2x, r2y, rank)   (NOT a normal: three would switch MeshStandardMaterial to flat shading
 //              without a `normal` attribute, so the slot carries the blade's R2 sequence position in the
 //              tile, computed in double precision, and its LOD rank (index / maxBladesPerTile))
@@ -31,6 +34,7 @@ export const bladeIndices = (segments: number): number => (segments - 1) * 6 + 3
  * Rows are spaced slightly denser toward the tip where blades curve most.
  */
 export function buildBladePatch(count: number, segments: number, maxBlades: number): THREE.InstancedBufferGeometry {
+  if (segments < 1 || segments > 15 || count > 32767) throw new Error('grass: unsupported blade patch layout');
   const vpb = bladeVerts(segments);
   const ipb = bladeIndices(segments);
   const pos = new Float32Array(count * vpb * 3);
@@ -58,16 +62,17 @@ export function buildBladePatch(count: number, segments: number, maxBlades: numb
   for (let b = 0; b < count; b++) {
     const base = b * vpb;
     for (let k = 0; k < segments; k++) {
+      const z = b + (segments + 16 * k) / 256;
       pos[pv++] = rowT[k];
       pos[pv++] = -1;
-      pos[pv++] = b;
+      pos[pv++] = z;
       pos[pv++] = rowT[k];
       pos[pv++] = 1;
-      pos[pv++] = b;
+      pos[pv++] = z;
     }
     pos[pv++] = 1;
     pos[pv++] = 0;
-    pos[pv++] = b;
+    pos[pv++] = b + (segments + 16 * segments) / 256;
     for (let k = 0; k < segments - 1; k++) {
       const a = base + k * 2;
       idx[pi++] = a;

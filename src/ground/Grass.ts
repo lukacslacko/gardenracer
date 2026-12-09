@@ -95,6 +95,7 @@ export class Grass {
   private readonly box = new THREE.Box3();
   private readonly tmpV = new THREE.Vector3();
   private readonly one = new THREE.Vector3(1, 1, 1);
+  private readonly hullPos = new THREE.Vector3();
   /** debug counters of the last update */
   readonly info = { tiles: 0, bucketTiles: [0, 0, 0, 0, 0, 0, 0, 0], blades: 0, verts: 0, cpuMs: 0 };
 
@@ -205,7 +206,7 @@ export class Grass {
     u.uLod.value.set(s.fullDensityRadius, s.falloff, s.range, 0);
     this.terrainUniforms.uGrassLod.value.set(s.fullDensityRadius, s.falloff, s.range, this.object.visible ? 1 : 0);
     const spacing = 1 / Math.sqrt(this.bladesPerTile / (GRASS_TILE * GRASS_TILE));
-    u.uBlade.value.set(s.minHeight, s.maxHeight, s.width, spacing * 1.1);
+    u.uBlade.value.set(s.minHeight, s.maxHeight, s.width, spacing * 0.55);
     u.uLook.value.set(s.translucency, s.stripes, s.ao, 0);
     const w = this.wind;
     if (w.auto) {
@@ -214,10 +215,11 @@ export class Grass {
       w.z = Math.sin(a);
       w.strength = 0.45 + 0.15 * Math.sin(time * 0.11 + 0.4);
     }
-    // gust bands travel downwind at roughly the wind speed
+    // gust bands travel downwind at roughly the wind speed. (Wrapping the offset makes the gust pattern jump,
+    // so it only wraps after ~10 h of play; float32 keeps ~1 cm precision at that magnitude.)
     const gustSpeed = 2.5 + 2.5 * w.strength;
-    this.windOfsX = (this.windOfsX + w.x * gustSpeed * dt) % 4096;
-    this.windOfsZ = (this.windOfsZ + w.z * gustSpeed * dt) % 4096;
+    this.windOfsX = (this.windOfsX + w.x * gustSpeed * dt) % 131072;
+    this.windOfsZ = (this.windOfsZ + w.z * gustSpeed * dt) % 131072;
     u.uWind.value.set(w.x, w.z, 0.24 * w.strength, 0);
     u.uWindOfs.value.set(this.windOfsX, this.windOfsZ);
     this.updateCarUniforms();
@@ -254,8 +256,9 @@ export class Grass {
       const dz = cz < z0 ? z0 - cz : cz > z0 + T ? cz - z0 - T : 0;
       const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
       if (d > range) continue;
-      this.box.min.set(x0, y0, z0);
-      this.box.max.set(x0 + T, y1, z0 + T);
+      // (blades lean up to ~their height out of their tile)
+      this.box.min.set(x0 - 0.12, y0, z0 - 0.12);
+      this.box.max.set(x0 + T + 0.12, y1, z0 + T + 0.12);
       if (!this.frustum.intersectsBox(this.box)) continue;
       let b = 0;
       while (d >= B[b].maxDist) b++;
@@ -306,7 +309,9 @@ export class Grass {
       return;
     }
     const sp = this.spec;
-    u.uCarMat.value.compose(c.position, c.quaternion, this.one);
+    // frame centred on the collision hull's footprint (its centre may be offset from the COM)
+    const hp = this.hullPos.set(sp.hull.center[0], 0, sp.hull.center[2]).applyQuaternion(c.quaternion).add(c.position);
+    u.uCarMat.value.compose(hp, c.quaternion, this.one);
     const hullHalfX = Math.max(sp.hull.half[0], 0.05) + 0.012;
     const hullHalfZ = Math.max(sp.hull.half[2], 0.1) + 0.012;
     const bottom = Math.min(sp.body.bottomY, sp.hull.center[1] - sp.hull.half[1]);

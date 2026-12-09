@@ -28,7 +28,7 @@ export interface GrassUniforms {
   uPixelAngle: THREE.IUniform<number>;
   /** x full-density radius D0, y density falloff exponent, z max range, w unused */
   uLod: THREE.IUniform<THREE.Vector4>;
-  /** x min height, y max height, z base width, w jitter (fraction of blade spacing, in m) */
+  /** x min height, y max height, z base width, w root jitter amplitude (m) */
   uBlade: THREE.IUniform<THREE.Vector4>;
   /** xy wind direction, z strength (rad of lean), w unused */
   uWind: THREE.IUniform<THREE.Vector4>;
@@ -82,7 +82,7 @@ export function createGrassUniforms(mask: THREE.Texture, maskXform: THREE.Vector
     uColDry: { value: lin(0x9d9550) },
     uColTip: { value: lin(0xb8b06a) },
     uColWorn: { value: lin(0x8a7d45) },
-    uColClover: { value: lin(0x356f36) },
+    uColClover: { value: lin(0x3a6e31) },
     uColSoil: { value: lin(0x5a4430) },
     uLook: { value: new THREE.Vector4(1, 1, 1, 0) },
   };
@@ -93,6 +93,8 @@ ${GROUND_GLSL}
 #define GRASS_TILE ${GRASS_TILE.toFixed(4)}
 #define GRAVEL_REF ${SURFACE_REF.gravel.toFixed(4)}
 #define LOOSE_REF ${SURFACE_REF.loose.toFixed(4)}
+// white clover plants: leaflets whose roots fall into one cell of this size (m) share a root
+#define CLOVER_CELL 0.035
 attribute vec2 aTile;
 uniform float uTime;
 uniform vec3 uCamPos;
@@ -143,7 +145,12 @@ float gGust(vec2 p) {
 const VERT_MAIN = /* glsl */ `
   float gT = position.x;
   float gSide = position.y;
-  uint gIdx = uint(position.z + 0.5);
+  // z = blade index + (segments + 16 * row) / 256 (see grassGeometry.ts)
+  float gIdxF = floor(position.z);
+  uint gIdx = uint(gIdxF);
+  float gCode = floor((position.z - gIdxF) * 256.0 + 0.5);
+  float gSegs = mod(gCode, 16.0);
+  float gRow = floor(gCode * (1.0 / 16.0));
   ivec2 gTile = ivec2(floor(aTile + 0.5));
   uint gTh = gHash(uint(gTile.x + 4096) * 73856093u ^ uint(gTile.y + 4096) * 19349663u);
   uint gH0 = gHash(gIdx * 0x9E3779B9u ^ gTh);
@@ -151,13 +158,17 @@ const VERT_MAIN = /* glsl */ `
 
   // stable world position: R2 point (precomputed in 'normal'), rotated per tile, jittered per blade
   vec2 gOff = fract(normal.xy + vec2(gU(gTh), gU(gHash(gTh ^ 0x5bd1e995u))));
-  gOff += (vec2(gB(gH2, 0), gB(gH2, 1)) - 0.5) * uBlade.w;
+  gOff += (vec2(gB(gH2, 0), gB(gH2, 1)) - 0.5) * (uBlade.w * (1.0 / GRASS_TILE));
   vec2 gRoot = (vec2(gTile) + gOff) * GRASS_TILE;
   float gRank = normal.z;
 
   vec2 gFromCam = gRoot - uCamPos.xz;
   float gDh = length(gFromCam);
-  if (gDh > uLod.z) { gl_Position = vec4(0.0, 0.0, -2.0, 1.0); return; }
+  // the 3D distance below is >= gDh, so blades whose rank is above the density at gDh are gone anyway:
+  // reject them before any texture fetch (the LOD buckets over-provision blades by up to ~40 %)
+  if (gDh > uLod.z || gRank >= min(1.0, pow(uLod.x / max(gDh, 0.01), uLod.y))) {
+    gl_Position = vec4(0.0, 0.0, -2.0, 1.0); return;
+  }
   float gGround = groundHeight(gRoot);
   float gD = length(vec3(gFromCam.x, gGround - uCamPos.y, gFromCam.y));
   // LOD: blades of rank above the local density shrink away smoothly
@@ -180,9 +191,22 @@ const VERT_MAIN = /* glsl */ `
   float gFlower = (1.0 - gClover) * step(0.5, gCover) * step(gRank, 0.14)
                 * step(gB(gH4, 0) + gB(gH4, 3) * 0.004, (gM.a * 0.045 + 0.0006) * (1.0 - gS2.r));
   float gLeafy = max(gClover, gFlower);
+  // white clover grows as small plants: the leaflets whose roots fall into one CLOVER_CELL share that plant's
+  // root, petiole height and a rosette of three directions (~1-3 leaflets per plant at full density)
+  float gPlantPhi = 0.0;
+  float gPlantH = 0.5;
+  if (gClover > 0.5) {
+    vec2 gCell = floor(gRoot * (1.0 / CLOVER_CELL));
+    uint gPh = gHash(uint(int(gCell.x) + 32768) * 0x27d4eb2du ^ uint(int(gCell.y) + 32768) * 0x165667b1u);
+    gRoot = (gCell + 0.5 + (vec2(gB(gPh, 0), gB(gPh, 1)) - 0.5) * 0.5) * CLOVER_CELL;
+    gGround = groundHeight(gRoot);
+    gPlantPhi = gB(gPh, 2) * 6.2831853 + 2.0943951 * floor(gB(gH0, 3) * 2.999);
+    gPlantH = gB(gPh, 3);
+  }
   float gBladeH = mix(uBlade.x, uBlade.y, pow(gB(gH0, 1), 0.85)) * gM.g * 2.0;
-  gBladeH = mix(gBladeH * (1.0 - 0.3 * gM.a), mix(0.026, 0.042, gB(gH3, 1)) * min(gM.g * 2.0, 1.2), gClover);
-  gBladeH = mix(gBladeH, mix(0.075, 0.11, gB(gH4, 1)) * min(gM.g * 2.0, 1.3), gFlower);
+  gBladeH = mix(gBladeH * (1.0 - 0.3 * gM.a), mix(0.024, 0.04, gPlantH) * (0.92 + 0.16 * gB(gH3, 1)) * min(gM.g * 2.0, 1.2), gClover);
+  // daisies: heads just above the mown grass
+  gBladeH = mix(gBladeH, mix(0.042, 0.07, gB(gH4, 1)) * min(gM.g * 2.0, 1.3), gFlower);
   gBladeH *= mix(0.3, 1.0, smoothstep(0.12, 0.9, gCover));
   // material thrown onto the lawn buries the lower part of the blades
   float gBury = max(0.0, gS1.b * LOOSE_REF - 0.0015) + max(0.0, gS1.g * GRAVEL_REF - 0.0015);
@@ -191,11 +215,11 @@ const VERT_MAIN = /* glsl */ `
 
   float gW = mix(0.55, 1.0, gB(gH0, 2)) * uBlade.z;
   gW = mix(gW, mix(0.012, 0.017, gB(gH3, 1)), gClover);
-  gW = mix(gW, mix(0.02, 0.026, gB(gH4, 2)), gFlower);
+  gW = mix(gW, mix(0.016, 0.022, gB(gH4, 2)), gFlower);
   gW = max(gW, gD * uPixelAngle * 1.15) * mix(0.25, 1.0, gFade);
 
   // facing; distant blades turn toward the camera so they keep their coverage
-  float gPhi = gB(gH0, 3) * 6.2831853;
+  float gPhi = mix(gB(gH0, 3) * 6.2831853, gPlantPhi, gClover);
   vec2 gFace = vec2(cos(gPhi), sin(gPhi));
   vec2 gToCam = -gFromCam / max(gDh, 1e-3);
   float gBill = max(smoothstep(1.0, 7.0, gD) * 0.75 * (1.0 - gClover), gFlower);
@@ -285,13 +309,20 @@ const VERT_MAIN = /* glsl */ `
   vec2 gCd = normalize(gFace + gDir * gSt + 1e-5);
   float gCs = clamp(min(gMaxH / gBladeH, 1.0 - 0.6 * gFlat), 0.08, 1.0); // squashed by tyres / flattening
   gQ1 = mix(gQ1, gP0 + vec3(0.0, gBladeH * gCs, 0.0), gClover);
-  gQ2 = mix(gQ2, gP0 + vec3(gCd.x * 0.62 * gBladeH, 0.78 * gBladeH * gCs, gCd.y * 0.62 * gBladeH), gClover);
+  gQ2 = mix(gQ2, gP0 + vec3(gCd.x * 0.66 * gBladeH, 0.72 * gBladeH * gCs, gCd.y * 0.66 * gBladeH), gClover);
   // strongly bent blades rest on a mat of other blades instead of sinking into the soil
   float gMat = min(mix(0.003, 0.011, gB(gH3, 1)) * smoothstep(0.6, 1.35, gTheta), max(gMaxH, 0.0));
   gQ1.y = max(gQ1.y, gP0.y + 0.003 + gMat * 0.9);
   gQ2.y = max(gQ2.y, gP0.y + 0.003 + gMat);
-  // daisies: compress the head into the top ~20 % of the stalk whatever the LOD's row spacing
-  float gTs = mix(gT, gT < 0.55 ? gT * (0.8 / 0.55) : 0.8 + (gT - 0.55) * (0.2 / 0.45), gFlower);
+  // row layout of this LOD: t of the last row, first daisy-head row (t >= 0.55) and the stalk's top row
+  float gTLast = 1.0 - pow(1.0 / max(gSegs, 1.0), 1.25);
+  float gHeadK = ceil(0.472 * gSegs - 1e-3);
+  float gTTop = 1.0 - pow(max(1.0 - (gHeadK - 1.0) / max(gSegs, 1.0), 0.0), 1.25);
+  float gTs = gT;
+  // clover: pull the tip vertex in so the leaflet ends bluntly (obovate) instead of in a point
+  if (gClover > 0.5 && gSide == 0.0 && gSegs > 1.5) gTs = gTLast + 0.2 * (1.0 - gTLast);
+  // daisy: the stalk rows span the whole spine (top row just below the head); the head is placed below
+  if (gFlower > 0.5 && gT < 0.55) gTs = 0.94 * gT / max(gTTop, 1e-3);
   vec3 gA = mix(gP0, gQ1, gTs);
   vec3 gBz = mix(gQ1, gQ2, gTs);
   vec3 gSpine = mix(gA, gBz, gTs);
@@ -304,14 +335,42 @@ const VERT_MAIN = /* glsl */ `
   gSb *= dot(gSb, gS0) >= 0.0 ? 1.0 : -1.0;
   vec3 gSv = normalize(mix(gS0, gSb, smoothstep(0.35, 1.2, gTheta)) + 1e-5);
   float gWp = pow(max(1.0 - gT, 0.0), 0.6);
-  float gLeafT = clamp((gT - 0.42) / 0.58, 0.0, 1.0);
-  gWp = mix(gWp, gT < 0.42 ? 0.1 : pow(sin(3.14159265 * gLeafT), 0.55), gClover);
-  // daisy: thin stalk, camera-facing head on the top segments
-  gWp = mix(gWp, gT < 0.55 ? 0.1 : 1.0, gFlower);
+  // clover leaflet: thin petiole, then a wedge widening to a blunt end (obovate), whatever the LOD
+  // (no pow of a possibly negative sin here: pow(<0) is NaN and mix(x, NaN, 0) stays NaN)
+  float gLeafT = clamp((gT - 0.42) / max(gTLast - 0.42, 0.05), 0.0, 1.0);
+  gWp = mix(gWp, gT < 0.42 ? 0.1 : 0.12 + 0.88 * sqrt(gLeafT), gClover);
+  // daisy stalk
+  gWp = mix(gWp, 0.1, gFlower);
   // pressed blades form a mat: our blade count is ~10x below a real lawn's, so widen them to hide the soil
   float gMatW = 1.0 + 1.2 * gFlat * smoothstep(0.5, 1.2, gTheta) * (1.0 - gLeafy);
   vec3 gPos = gSpine + gSv * (gSide * 0.5 * gW * gWp * gMatW);
   vec3 objectNormal = normalize(cross(gTan, gSv));
+  // daisy head: a disc on top of the stalk facing up, tilted toward the viewer by 15-40 degrees (a camera-
+  // facing disc reads as a lollipop from the low cameras). Its rows form a hexagon: back row, front row,
+  // front point (fewer rows at coarse LODs). vec2(gDiscV, gDiscU) are disc coordinates for the fragment stage.
+  float gHn = gSegs - gHeadK;
+  // with a single head row (coarse LODs) the stalk's top row becomes the disc's back point -> a rhombus
+  // instead of a triangle
+  float gHeadBack = gFlower * step(gHn, 1.5) * step(1.5, gHeadK) * step(abs(gRow - (gHeadK - 1.0)), 0.5);
+  float gHead = max(gFlower * step(0.55, gT), gHeadBack);
+  float gDiscV = 0.0;
+  float gDiscU = 0.0;
+  if (gHead > 0.5) {
+    float gJ = gRow - gHeadK;
+    gDiscV = gSide == 0.0 ? 1.0 : (gHn < 1.5 ? -0.1 : mix(-0.72, 0.3, gJ / (gHn - 1.0)));
+    gDiscU = gSide * 1.08 * sqrt(max(1.0 - gDiscV * gDiscV, 0.0));
+    if (gHeadBack > 0.5) {
+      gDiscV = -1.0;
+      gDiscU = gSide * 0.08;
+    }
+    float gTilt = mix(0.26, 0.7, gB(gH4, 2));
+    vec3 gN = normalize(vec3(gToCam.x * sin(gTilt), cos(gTilt), gToCam.y * sin(gTilt)));
+    vec3 gR = vec3(-gToCam.y, 0.0, gToCam.x);
+    vec3 gBack = cross(gR, gN);
+    float gRad = 0.5 * gW;
+    gPos = gQ2 + vec3(0.0, 0.002, 0.0) + gRad * (gR * gDiscU - gBack * gDiscV);
+    objectNormal = gN;
+  }
 
   // ---- appearance ----
   float gFar = 0.22 + 0.6 * smoothstep(2.0, 14.0, gD);
@@ -323,6 +382,8 @@ const VERT_MAIN = /* glsl */ `
   gCol *= 1.0 - 0.12 * gLushV;
   gCol = mix(gCol, uColDry, smoothstep(0.1, 0.8, gDry) * (0.3 + 0.7 * gB(gH3, 3)) * 0.9);
   float gTipK = gB(gH1, 2) < 0.22 + 0.5 * gDry ? 0.8 : 0.15;
+  // pressed blades show their paler, glossier undersides rather than sun-bleached tips
+  gTipK *= 1.0 - 0.6 * gFlat;
   gCol = mix(gCol, uColTip, smoothstep(0.5, 1.0, gT) * gTipK);
   float gWear = 1.0 - smoothstep(0.35, 0.95, gS1.r);
   gCol = mix(gCol, uColWorn, gWear * 0.7);
@@ -335,15 +396,23 @@ const VERT_MAIN = /* glsl */ `
   // flattened lawn: lighter, and a view-dependent sheen (blades lying away from the viewer look lighter)
   float gAway = dot(gFdir, -gToCam);
   float gSheen = gFlat * uLook.y;
-  gCol = gCol * (1.0 + gSheen * (0.08 + 0.2 * gAway)) + gSheen * (0.3 + 0.7 * max(gAway, 0.0)) * vec3(0.022, 0.03, 0.034);
+  float gLie = gSheen * smoothstep(0.5, 1.2, gTheta);
+  gCol = gCol * (1.0 + gSheen * (0.02 + 0.14 * gAway)) + gSheen * (0.3 + 0.7 * max(gAway, 0.0)) * vec3(0.024, 0.03, 0.032);
+  gCol = mix(gCol, vec3(dot(gCol, vec3(0.3, 0.55, 0.15))), 0.22 * gLie);
   float gAoMin = mix(0.3, 0.75, max(gFlat, 1.0 - smoothstep(0.2, 0.9, gCover)));
   gAoMin = mix(gAoMin, 0.65, gLeafy);
   float gAo = mix(mix(1.0, gAoMin, uLook.z), 1.0, pow(gT, 0.75));
 
-  vGrassA = vec4(gT, gSide, gAo, gClover + 2.0 * gFlower);
+  // daisy heads pass disc coordinates: x = 0.775 + 0.2 * v (> 0.55 marks the head), y = u
+  vGrassA = vec4(mix(gT, 0.775 + 0.2 * gDiscV, gHead), mix(gSide, gDiscU, gHead), gAo, gClover + 2.0 * gFlower);
   vGrassCol = gCol;
-  vGrassB = vec4(mix(mix(0.5, 0.28, gWet), 0.42, gLeafy), uLook.x * mix(0.45, 1.0, gT) * mix(1.0, 0.6, gLeafy) * (1.0 - gDust), mix(gFar, 0.8 * smoothstep(0.5, 0.65, gT), gFlower), 0.0);
-  vGrassRound = normalMatrix * (gSv * (gSide * 0.6 * (1.0 - gFar) * (1.0 - 0.7 * gLeafy)));
+  // roughness: blades 0.5 (wet 0.28; pressed blades show a glossier sheen when seen along their lay),
+  // clover 0.66 (a lower value mirrors the blue sky and turns the leaves teal), daisies 0.55
+  float gRough = mix(0.5, 0.28, gWet) - 0.12 * gLie * max(gAway, 0.0);
+  gRough = mix(gRough, 0.66, gClover);
+  gRough = mix(gRough, 0.55, gFlower);
+  vGrassB = vec4(gRough, uLook.x * mix(0.45, 1.0, gT) * mix(1.0, 0.6, gLeafy) * (1.0 - gDust), mix(gFar, 0.25 * gHead, gFlower), 0.0);
+  vGrassRound = normalMatrix * (gSv * (gSide * 0.6 * (1.0 - gFar) * (1.0 - 0.7 * gLeafy) * (1.0 - gHead)));
 `;
 
 const FRAG_PARS = /* glsl */ `
@@ -375,15 +444,19 @@ const FRAG_COLOR = /* glsl */ `
   if ( vGrassA.w > 1.5 ) {
     // daisy head: white rays (some pink-tipped), golden disc in the middle
     if ( vGrassA.x > 0.55 ) {
-      float gR = length( vec2( ( vGrassA.x - 0.77 ) * 5.0, vGrassA.y ) );
+      // disc coordinates (v, u): golden centre, white rays (some pink-tipped), a hint of the gaps between rays
+      vec2 gDc = vec2( ( vGrassA.x - 0.775 ) * 5.0, vGrassA.y );
+      float gR = length( gDc );
+      float gRay = 0.5 + 0.5 * cos( atan( gDc.y, gDc.x ) * 15.0 );
       vec3 gPetal = mix( vec3( 0.86, 0.86, 0.8 ), vec3( 0.85, 0.45, 0.55 ), smoothstep( 0.75, 1.0, gR ) * step( 0.5, fract( vGrassCol.r * 97.0 ) ) * 0.6 );
-      gAlb = mix( vec3( 0.95, 0.62, 0.04 ), gPetal, smoothstep( 0.28, 0.4, gR ) );
+      gPetal *= 1.0 - 0.22 * ( 1.0 - gRay ) * smoothstep( 0.45, 0.75, gR );
+      gAlb = mix( vec3( 0.95, 0.62, 0.04 ), gPetal, smoothstep( 0.26, 0.36, gR ) );
     }
   } else if ( vGrassA.w > 0.5 ) {
     // white clover: pale chevron across the leaf
     float gCh = 0.62 + 0.16 * abs( vGrassA.y );
     float gBand = ( 1.0 - smoothstep( 0.02, 0.06, abs( vGrassA.x - gCh ) ) ) * step( 0.5, vGrassA.x );
-    gAlb = mix( gAlb, vec3( 0.16, 0.22, 0.14 ), gBand * 0.6 );
+    gAlb = mix( gAlb, vec3( 0.15, 0.21, 0.13 ), gBand * 0.45 );
   }
   diffuseColor.rgb = gAlb * vGrassA.z;
 `;
@@ -419,6 +492,6 @@ export function createGrassMaterial(uniforms: GrassUniforms, ground: GroundUnifo
         '#include <lights_fragment_end>\nreflectedLight.indirectSpecular *= vGrassA.z;',
       );
   };
-  mat.customProgramCacheKey = () => 'grass-blades-v1';
+  mat.customProgramCacheKey = () => 'grass-blades-v2';
   return mat;
 }
