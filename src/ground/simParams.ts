@@ -124,8 +124,13 @@ export const DEFAULT_SIM_PARAMS = {
   trampleDamageBoost: 1.0,
   /** turf tearing per unit slip work (cover fraction per J/m^2) */
   kTear: 1 / 1100,
-  /** recovery time constant (s) of flattened, healthy grass (damaged grass recovers slower) */
-  flatTau: 150,
+  /**
+   * recovery time constant (s) of flattened, healthy grass (damaged grass recovers slower): blades pressed down by
+   * a single lap stay visibly matted for a quarter of an hour and are gone after ~1 h
+   */
+  flatTau: 900,
+  /** a dense mat of flattened blades holds itself down: recovery rate * (1 - flatMatHold * grassFlat) */
+  flatMatHold: 0.6,
   /**
    * damage memory: a regularly used line stays matted. Recovery time = flatTau * (1 + flatDamageSlow * damage +
    * flatCompactSlow * smoothstep(0.5, 0.85, compaction)), damage = 1 - grass / grass0.

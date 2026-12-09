@@ -213,6 +213,7 @@ export class SlowProcesses {
     const CV = g.compaction;
     const kDmg = P.flatDamageSlow;
     const kCmp = P.flatCompactSlow;
+    const kMat = Math.min(0.95, Math.max(0, P.flatMatHold));
     const W = g.wetness;
     const W0 = g.wetness0;
     let pending = false;
@@ -230,7 +231,7 @@ export class SlowProcesses {
             const g0 = GR0[k];
             let dmg = g0 > 0.05 ? 1 - gr / g0 : 1 - gr;
             dmg = dmg < 0 ? 0 : dmg > 1 ? 1 : dmg;
-            let f = kf / (1 + kDmg * dmg + kCmp * sstep(0.5, 0.85, CV[k]));
+            let f = (kf * (1 - kMat * gf)) / (1 + kDmg * dmg + kCmp * sstep(0.5, 0.85, CV[k]));
             if (f > 1) f = 1;
             gf -= gf * f;
             if (gf < 0.004) gf = 0;

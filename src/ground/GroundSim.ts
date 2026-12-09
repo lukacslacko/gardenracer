@@ -13,11 +13,16 @@
 //
 // `height - base` is the net deformation. Volume (m^3 = height change * cell area) is conserved by every process
 // except compaction (loose -> firm, firm compaction), which is counted in `stats.compactedVolume`. Material that
-// leaves the ground is handed out through `onEjecta` (volume > 0) and comes back through `deposit()`.
+// leaves the ground is handed out through `onEjecta` (volume > 0) and comes back through `deposit()` (a single
+// crumb / clod lands as a speck in its cell, so thrown dirt peppers the ground beside the lines).
 //
 // applyWheel(c) — one tyre for one physics (sub)step:
-//   Contact patch: tyre width W x length Lp, Lp = 2 sqrt(2 R (load/k_tyre + softness * softSink)), crowned lateral
-//   pressure profile (1 - (2v/W)^4) so ruts get round bottoms. The patch rectangle is swept exactly from
+//   Contact patch: tyre width W x length Lp, Lp = 2 sqrt(2 R (load/k_tyre + softness * softSink)). Lateral
+//   pressure profile: crowned (1 - (2v/W)^4) on flat ground; on uneven ground the tread rests on the high spots
+//   (Winkler foundation with the tyre + soil penetration, mean cross slope removed), so a tyre riding a rut wall or
+//   the ridge between two grooves loads it and wears it down instead of carving another groove beside it:
+//   wandering laps dig one flat-bottomed trough with walls at the edges of the used band, which holds the car
+//   (scripts/ground-rut-guidance.js). The patch rectangle is swept exactly from
 //   (x0,z0) to (x1,z1): for every cell we solve for the time interval [t0,t1] the cell spends under the moving
 //   patch, which yields (a) the fraction of a rolling pass the cell received (compaction, flattening, bulldozing
 //   — sums to exactly 1 per pass, independent of the step size, no gaps, no double counting) and (b) the time
@@ -34,8 +39,12 @@
 //    4. Bearing failure: capacity q_b = qBear (0.2 + 0.8 c_eff^1.5)(1 - 0.8 wet)(1 + depth/hardDepth)^2. Where the
 //       local pressure exceeds it, the tyre sinks plastically and pushes the soil aside (berms) and ahead (bow
 //       wave). Below failure every load cycle still leaves a little permanent shear deformation (cyclic creep,
-//       zCyclic (p/q_b)^2, suppressed by turf): ruts keep deepening and berms keep growing lap after lap.
-//       Depth hardening makes both saturate (~1-1.5 cm on the dry dirt patch, 3-4 cm in the mud).
+//       zCyclic (p/q_c)^2 with a creep capacity q_c that packing and depth raise only gently, suppressed by turf):
+//       a used line keeps deepening lap after lap and its loose berms grow (dry dirt-patch wheel lines ~1.5 cm
+//       after 100 passes, ~2 cm after 200; lawn lanes ~1 cm once the turf is gone). Creep fades out towards the
+//       subsoil floor (digFloor); failure saturates with depth hardening (3-4 cm in the mud). Soil squeezed from
+//       under the right half of the tread leaves over its right edge (and vice versa; to the slide side when the
+//       tyre slips sideways).
 //    5. Gravel is shoved aside into windrows just beyond the tyre edges (kGravelPush per pass, much more with slip
 //       or lateral slide): grooves after a few passes, soil showing in the wheel lines after ~20.
 //    6. Slip digging: slip work E = mu p tanh(v_slip / slipSat) v_slip * t_under (J/m^2) tears the turf (kTear)
@@ -50,8 +59,9 @@
 //   (creepTime); trampling, bulldozing, cyclic creep, gravel push and mud pickup need rolling passes, so a parked
 //   car leaves a shallow, bounded imprint (~5 mm on the dirt patch) without berms, and the ground then settles
 //   (no further changes, no version bumps).
-//   Patch length grows with the local sinkage (a tyre spinning in its own hole touches a longer arc), so holes
-//   dug by wheelspin lengthen as they deepen. Segments much longer than the reported speed allows (respawn,
+//   Patch length grows with the local hollow along the rolling direction (a tyre spinning in its own hole touches a
+//   longer arc), so holes dug by wheelspin lengthen as they deepen; a long rut of even depth does not (the tyre
+//   rolls on its floor as on the surface, so the pressure in a used line stays up). Segments much longer than the reported speed allows (respawn,
 //   landing after a jump) are not rolled over — only the end point is loaded.
 //   Water & mud: tyres that went through the puddle are wet and print darker wet tracks that dry within ~1-2 min;
 //   sticky mud clings to the tyres (`tyreMud`, counted in the volume balance) and is shed over the next metre or
@@ -63,8 +73,8 @@
 // tick(dt) — slow processes on ACTIVE 16x16-cell tiles only (budgeted, round robin):
 //   * angle of repose: loose soil (~34 deg), gravel (~38 deg) and mud (~20 deg) slide downhill; firm soil only
 //     crumbles beyond ~55 deg (dry) — ruts keep crisp walls in packed soil, berms slump into rounded heaps.
-//   * flattened grass stands back up (flatTau ~2.5 min; much slower on worn turf and packed soil, so a regularly
-//     used line stays matted); wet tracks dry out.
+//   * flattened grass stands back up (flatTau ~15 min, slower while the blades still form a dense mat; much slower
+//     on worn turf and packed soil, so a regularly used line stays matted); wet tracks dry out.
 //
 // Surface → tyre parameters: see simSurface.ts.
 // ------------------------------------------------------------------------------------------------------------
@@ -483,6 +493,51 @@ export class GroundSim {
     return this.sampleField(this.base, x, z) - this.heightAt(x, z);
   }
 
+  /**
+   * Where the worn groove is: lateral offset (m, + = towards the unit vector (rx, rz)) of the deepest pair of wheel
+   * lines `halfTrack` either side of the centre line through (x, z), searched within ±`range`; 0 when the ground
+   * there has no groove at least `minDepth` deeper than the mean of the scanned band (fresh or evenly worn ground).
+   * Uses the deformation (height - pristine), so slopes, the jump and other authored relief do not count. ~2 µs.
+   * Meant for drivers that settle into an existing line the way people do (Autopilot): holding the line at
+   * `offset` instead of fighting the ruts lets repeated laps deepen one groove instead of smearing several.
+   */
+  grooveOffset(x: number, z: number, rx: number, rz: number, halfTrack: number, range = 0.08, minDepth = 0.0015): number {
+    if (!Number.isFinite(x + z + rx + rz + halfTrack) || !(range > 0)) return 0;
+    const step = this.cell * 0.5;
+    const n = Math.min(64, Math.max(1, Math.round(range / step)));
+    let best = 0;
+    let bestV = Infinity;
+    let sum = 0;
+    let vPrev = 0;
+    let vNext = 0;
+    let prev = 0;
+    for (let q = -n; q <= n; q++) {
+      const o = q * step;
+      const ax = x + rx * (o - halfTrack);
+      const az = z + rz * (o - halfTrack);
+      const bx = x + rx * (o + halfTrack);
+      const bz = z + rz * (o + halfTrack);
+      const v = this.heightAt(ax, az) - this.sampleField(this.base, ax, az) + this.heightAt(bx, bz) - this.sampleField(this.base, bx, bz);
+      sum += v;
+      if (v < bestV) {
+        bestV = v;
+        best = q;
+        vPrev = q > -n ? prev : v;
+        vNext = NaN;
+      } else if (q === best + 1) vNext = v;
+      prev = v;
+    }
+    const mean = sum / (2 * n + 1);
+    if (!(mean - bestV >= 2 * minDepth)) return 0;
+    // parabolic refinement between the neighbouring samples
+    let frac = 0;
+    if (best > -n && best < n && Number.isFinite(vNext)) {
+      const den = vPrev - 2 * bestV + vNext;
+      if (den > 1e-9) frac = Math.max(-0.5, Math.min(0.5, (0.5 * (vPrev - vNext)) / den));
+    }
+    return (best + frac) * step;
+  }
+
   /** Full surface sample incl. derived tyre parameters (see simSurface.ts). */
   sample(x: number, z: number, out: SurfaceSample): SurfaceSample {
     this.sampleComposition(x, z, out);
@@ -531,7 +586,8 @@ export class GroundSim {
   }
 
   /**
-   * Material landing (from particles). Adds `volume` m^3 spread with a gaussian kernel of ~`radius`.
+   * Material landing (from particles). Adds `volume` m^3: a single piece (`radius` <= one cell) lands as a speck in
+   * the 4 nearest cells, larger radii spread with a gaussian kernel of ~`radius`.
    * 'dirt' → loose soil, 'gravel' → gravel layer; 'grass', 'dust' and 'water' add nothing.
    */
   deposit(x: number, z: number, volume: number, kind: MaterialKind, radius: number = this.cell): void {
@@ -549,9 +605,42 @@ export class GroundSim {
     else if (x > this.maxX - cell * 0.5) x = this.maxX - cell * 0.5;
     if (z < this.minZ + cell * 0.5) z = this.minZ + cell * 0.5;
     else if (z > this.maxZ - cell * 0.5) z = this.maxZ - cell * 0.5;
+    const layer = kind === 'gravel' ? this.gravel : this.loose;
+    const H = this.height;
+    if (!(radius > cell)) {
+      // a crumb / clod / stone (Particles land single pieces): it stays where it fell, as a visible speck
+      // (bilinear into the 4 nearest cells) instead of being smeared into a sub-millimetre film
+      let fx = (x - this.minX) / cell - 0.5;
+      let fz = (z - this.minZ) / cell - 0.5;
+      if (!(fx > 0)) fx = 0;
+      else if (fx > this.nx - 1.001) fx = this.nx - 1.001;
+      if (!(fz > 0)) fz = 0;
+      else if (fz > this.nz - 1.001) fz = this.nz - 1.001;
+      const i = fx | 0;
+      const j = fz | 0;
+      const tx = fx - i;
+      const tz = fz - j;
+      const h = volume / (cell * cell);
+      const k = j * this.nx + i;
+      const a = h * (1 - tx) * (1 - tz);
+      const b = h * tx * (1 - tz);
+      const c = h * (1 - tx) * tz;
+      const d = h * tx * tz;
+      layer[k] += a;
+      H[k] += a;
+      layer[k + 1] += b;
+      H[k + 1] += b;
+      layer[k + this.nx] += c;
+      H[k + this.nx] += c;
+      layer[k + this.nx + 1] += d;
+      H[k + this.nx + 1] += d;
+      this.tiles.mark(i, j, i + 2, j + 2, true);
+      this.tiles.activateRelax(i, j, i + 2, j + 2, this.time + 1);
+      this.version++;
+      return;
+    }
     let r = radius;
-    if (!(r > cell * 0.5)) r = cell * 0.5;
-    else if (r > 0.3) r = 0.3;
+    if (r > 0.3) r = 0.3;
     const sigma = Math.max(cell * 0.6, r * 0.5);
     const ext = Math.min(12, Math.ceil((2 * sigma) / cell));
     const fx = (x - this.minX) / cell - 0.5;
@@ -573,8 +662,6 @@ export class GroundSim {
     }
     if (!(sum > 0)) sum = 1;
     const h0 = volume / (cell * cell * sum);
-    const layer = kind === 'gravel' ? this.gravel : this.loose;
-    const H = this.height;
     for (let j = j0; j <= j1; j++) {
       const dz = j - fz;
       const row = j * this.nx;
