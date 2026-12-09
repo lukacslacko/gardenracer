@@ -84,7 +84,7 @@ export const OBSTACLES: Obstacle[] = [
   tree('maple', 'Young maple', 1.5, -2, 0.1, 4.2, 1.5, 5),
 
   lamp(1, -2.8, 7.2),
-  lamp(2, 1.0, 2.8),
+  lamp(2, -2.3, -1.4), // south edge of the dirt patch: lights the start area and the jump for night riding
   lamp(3, 8.2, 0.2),
   lamp(4, -7.0, -0.5),
   lamp(5, -11.5, 4.0),

@@ -6,6 +6,7 @@
 //   node scripts/shot.mjs [--params "cam=chase&time=night&warp=30&autopilot=figure8"]
 //                         [--out shots/foo.png] [--wait 3] [--width 1280] [--height 720]
 //                         [--eval "JS expression evaluated in page after wait; result printed as JSON"]
+//                         [--eval-file probe.js]  (same, expression read from a file; may return a Promise)
 //                         [--shots "cam=chase;cam=cockpit;cam=standing"]  (several screenshots, each applies
 //                                       window.__game.applyParams(<params>) then waits --wait seconds)
 //                         [--timeout 90]
@@ -27,7 +28,8 @@ const out = opt('out', 'shots/shot.png');
 const waitS = parseFloat(opt('wait', '3'));
 const width = parseInt(opt('width', '1280'), 10);
 const height = parseInt(opt('height', '720'), 10);
-const evalExpr = opt('eval', null);
+const evalFile = opt('eval-file', null);
+const evalExpr = evalFile ? fs.readFileSync(path.resolve(process.cwd(), evalFile), 'utf8') : opt('eval', null);
 const shots = opt('shots', null);
 const timeoutS = parseFloat(opt('timeout', '120'));
 
