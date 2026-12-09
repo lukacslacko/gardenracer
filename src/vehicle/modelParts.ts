@@ -71,6 +71,8 @@ export function shellY(z: number, x: number): number {
 export function buildCarParts(rig: CarRig): CarParts {
   const spec = rig.spec;
   const uber = new SkinBatch();
+  // screws, gear teeth, knurls, ball studs...: visible up close but irrelevant for shadow silhouettes
+  uber.autoMinor = 0.0075;
   const tyre = new SkinBatch();
   const shell = new SkinBatch();
   const glass = new SkinBatch();
@@ -436,7 +438,7 @@ export function buildCarParts(rig: CarRig): CarParts {
 
   // camera points: cockpit eye inside the cab, hood cam above the nose
   const cockpitEye = v3(0, 0.094, -0.004);
-  const hoodEye = v3(0, 0.018, -0.277);
+  const hoodEye = v3(0, 0.0065, -0.268);
 
   return {
     uber, tyre, shell, glass, led, shellData,
@@ -702,7 +704,23 @@ function buildWheel(bone: number, sx: number, uber: SkinBatch, tyre: SkinBatch):
     [0.0215, 0.0372], [0.0138, 0.0272], [0.0112, 0.0175], [0.0112, 0.0118], [0.009, 0.0092],
     [0.0045, 0.0092], [0.0045, 0.0128], [0.0072, 0.03], [0.0142, 0.0375], [0.018, 0.0395],
   ];
-  uber.add(latheCrease(rim, 40, 0.5, undefined, true), bone, LOOK.rim, M());
+  const rimG = latheCrease(rim, 40, 0.5, undefined, true);
+  {
+    // baked cavity shading: the dish darkens towards the hub and inside the barrel (no AO pass reaches in there)
+    const p = rimG.getAttribute('position') as THREE.BufferAttribute;
+    const tint = new Float32Array(p.count * 3);
+    const ss = (a: number, b: number, x: number) => {
+      const t = Math.min(Math.max((x - a) / (b - a), 0), 1);
+      return t * t * (3 - 2 * t);
+    };
+    for (let i = 0; i < p.count; i++) {
+      const x = p.getX(i), r = Math.hypot(p.getY(i), p.getZ(i));
+      const k = (0.66 + 0.34 * ss(0.011, 0.041, r)) * (0.78 + 0.22 * ss(0.004, 0.028, x));
+      tint[i * 3] = tint[i * 3 + 1] = tint[i * 3 + 2] = k;
+    }
+    rimG.setAttribute('color', new THREE.BufferAttribute(tint, 3));
+  }
+  uber.add(rimG, bone, LOOK.rim, M());
   // dish spokes (raised ribs)
   for (let i = 0; i < 6; i++) {
     const a = (i / 6) * Math.PI * 2;
@@ -728,8 +746,15 @@ function buildWheel(bone: number, sx: number, uber: SkinBatch, tyre: SkinBatch):
     [0.0328, 0.0612], [0.0334, 0.0572], [0.0312, 0.0512], [0.0272, RIM_R - 0.0004],
   ];
   const vv = carcass.map((_, i) => (i < 11 ? 0.05 : 0.18 + ((i - 11) / 3) * 0.78));
-  tyre.add(latheCrease(carcass, 68, 0.7, vv), bone, null, M());
-  // knobs: 4 staggered centre rows + 2 shoulder rows
+  const tg = latheCrease(carcass, 68, 0.7, vv);
+  if (sx < 0) {
+    // the mirror would print the sidewall lettering backwards on the left wheels: run u the other way round
+    const uv = tg.getAttribute('uv') as THREE.BufferAttribute;
+    for (let i = 0; i < uv.count; i++) uv.setX(i, 1 - uv.getX(i));
+  }
+  tyre.add(tg, bone, null, M());
+  // knobs: 4 staggered centre rows + 2 shoulder rows (not drawn into shadow maps: the carcass is enough there)
+  tyre.minor = true;
   const N = 34;
   const kn = knob(0.0084, 0.0086, 0.0058, 0.8, 0.0011);
   const rows = [-0.0198, -0.0066, 0.0066, 0.0198];
@@ -748,6 +773,7 @@ function buildWheel(bone: number, sx: number, uber: SkinBatch, tyre: SkinBatch):
       tyre.add(sk, bone, null, M(chain(chain(mat(0, 0, 0, 0, 0, -side * 0.75), mat(side * 0.0302, 0.0628, 0)), mat(0, 0, 0, a))));
     }
   }
+  tyre.minor = false;
 }
 
 // keep tree-shakers / linters quiet about helpers used conditionally

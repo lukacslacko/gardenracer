@@ -93,9 +93,15 @@ const DIRT_EVAL = /* glsl */ `
   float dirtRough = mix(0.96, 0.38, wetness * (0.6 + 0.4 * cover));
 `;
 
-/** inside of the lexan shell: the dark backing coat painted behind the colours (cockpit view framing) */
+/**
+ * Inside of the lexan: the shell carries a dark backing coat behind the colours (frames the cockpit view); the wing
+ * (z > 0.16, behind the shell) is painted on its underside, so from below the livery shows directly, matte.
+ */
 const BACKING = `
-  if ( !gl_FrontFacing ) { diffuseColor.rgb = vec3( 0.018, 0.019, 0.022 ); roughnessFactor = 0.75; metalnessFactor = 0.0; }`;
+  if ( !gl_FrontFacing ) {
+    if ( vCarPos.z < 0.16 ) { diffuseColor.rgb = vec3( 0.018, 0.019, 0.022 ); roughnessFactor = 0.75; metalnessFactor = 0.0; }
+    else { diffuseColor.rgb *= 0.86; roughnessFactor = max( roughnessFactor, 0.62 ); metalnessFactor *= 0.4; }
+  }`;
 
 interface MatOpts {
   mode: DirtMode;
@@ -236,10 +242,10 @@ export function makeCarMaterials(
     envMapIntensity: 1.4,
   });
   glass.onBeforeCompile = (shader) => {
-    shader.fragmentShader = shader.fragmentShader.replace(
-      '#include <map_fragment>',
-      `{ vec4 gm = texture2D( map, vMapUv ); if ( gm.r < 0.5 ) discard; }`,
-    );
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <map_fragment>', `{ vec4 gm = texture2D( map, vMapUv ); if ( gm.r < 0.5 ) discard; }`)
+      // seen from inside (cockpit camera) the smoked film is much less dense: keep the driver's view clear
+      .replace('#include <alphamap_fragment>', '#include <alphamap_fragment>\n  if ( !gl_FrontFacing ) diffuseColor.a *= 0.42;');
   };
   glass.customProgramCacheKey = () => 'car-glass';
 

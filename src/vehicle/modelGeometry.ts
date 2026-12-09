@@ -18,6 +18,7 @@ const _m3 = new THREE.Matrix3();
 const _v = new THREE.Vector3();
 const _n = new THREE.Vector3();
 const _c = new THREE.Color();
+const _bb = new THREE.Box3();
 
 const indexedCache = new WeakMap<THREE.BufferGeometry, THREE.BufferGeometry>();
 /** Weld identical vertices of a non-indexed geometry (cuts skinning work ~3x for extrusions). */
@@ -26,7 +27,7 @@ function indexed(g: THREE.BufferGeometry): THREE.BufferGeometry {
   if (!r) {
     if (!g.getAttribute('normal')) g.computeVertexNormals();
     const c = new THREE.BufferGeometry();
-    for (const k of ['position', 'normal', 'uv']) {
+    for (const k of ['position', 'normal', 'uv', 'color']) {
       const a = g.getAttribute(k);
       if (a) c.setAttribute(k, a);
     }
@@ -51,10 +52,16 @@ export class SkinBatch {
   private rm: number[] = [];
   private skin: number[] = [];
   private idx: number[] = [];
+  /** triangles of small detail parts: drawn after the major ones so shadow passes can stop early (drawRange) */
+  private idxMinor: number[] = [];
   private extra: number[] = [];
   private count = 0;
   /** value written to the optional per-vertex `aChan` attribute for subsequently added parts */
   extraValue = 0;
+  /** force subsequently added parts into the "minor detail" set (not drawn into shadow maps) */
+  minor = false;
+  /** parts whose largest extent is below this (m) are minor details automatically (0 = off) */
+  autoMinor = 0;
   /** index ranges of named parts (vertex start, count) — used e.g. for the dynamic springs */
   readonly ranges = new Map<string, [number, number]>();
 
@@ -72,11 +79,14 @@ export class SkinBatch {
     if (!g.getAttribute('normal')) g.computeVertexNormals();
     const nAttr = g.getAttribute('normal') as THREE.BufferAttribute;
     const uvAttr = g.getAttribute('uv') as THREE.BufferAttribute | undefined;
+    /** optional per-vertex tint (e.g. baked cavity darkening), multiplied into the part colour */
+    const tint = g.getAttribute('color') as THREE.BufferAttribute | undefined;
     const base = this.count;
     const flip = matrix ? matrix.determinant() < 0 : false;
     if (matrix) _m3.getNormalMatrix(matrix);
     if (look) _c.set(look.color);
     const rect = look?.uvRect;
+    _bb.makeEmpty();
     for (let i = 0; i < p.count; i++) {
       _v.fromBufferAttribute(p, i);
       _n.fromBufferAttribute(nAttr, i);
@@ -84,6 +94,7 @@ export class SkinBatch {
         _v.applyMatrix4(matrix);
         _n.applyMatrix3(_m3).normalize();
       }
+      _bb.expandByPoint(_v);
       this.pos.push(_v.x, _v.y, _v.z);
       this.nor.push(_n.x, _n.y, _n.z);
       if (rect && uvAttr) {
@@ -94,7 +105,8 @@ export class SkinBatch {
         this.uv.push(WHITE_UV[0], WHITE_UV[1]);
       }
       if (look) {
-        this.col.push(_c.r, _c.g, _c.b);
+        if (tint) this.col.push(_c.r * tint.getX(i), _c.g * tint.getY(i), _c.b * tint.getZ(i));
+        else this.col.push(_c.r, _c.g, _c.b);
         this.rm.push(look.rough, look.metal);
       } else {
         this.col.push(1, 1, 1);
@@ -103,17 +115,20 @@ export class SkinBatch {
       this.skin.push(bone);
       this.extra.push(this.extraValue);
     }
+    _bb.getSize(_n);
+    const small = this.minor || (this.autoMinor > 0 && Math.max(_n.x, _n.y, _n.z) < this.autoMinor);
+    const out = small ? this.idxMinor : this.idx;
     const index = g.getIndex();
     if (index) {
       for (let i = 0; i < index.count; i += 3) {
         const a = index.getX(i), b = index.getX(i + 1), c = index.getX(i + 2);
-        if (flip) this.idx.push(base + a, base + c, base + b);
-        else this.idx.push(base + a, base + b, base + c);
+        if (flip) out.push(base + a, base + c, base + b);
+        else out.push(base + a, base + b, base + c);
       }
     } else {
       for (let i = 0; i < p.count; i += 3) {
-        if (flip) this.idx.push(base + i, base + i + 2, base + i + 1);
-        else this.idx.push(base + i, base + i + 1, base + i + 2);
+        if (flip) out.push(base + i, base + i + 2, base + i + 1);
+        else out.push(base + i, base + i + 1, base + i + 2);
       }
     }
     if (name) this.ranges.set(name, [base, p.count]);
@@ -140,7 +155,10 @@ export class SkinBatch {
     }
     g.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(si, 4));
     g.setAttribute('skinWeight', new THREE.Float32BufferAttribute(sw, 4));
-    g.setIndex(n > 65535 ? new THREE.Uint32BufferAttribute(this.idx, 1) : new THREE.Uint16BufferAttribute(this.idx, 1));
+    const all = this.idx.concat(this.idxMinor);
+    g.setIndex(n > 65535 ? new THREE.Uint32BufferAttribute(all, 1) : new THREE.Uint16BufferAttribute(all, 1));
+    /** index count of the major parts (draw range used for shadow maps) */
+    g.userData.shadowCount = this.idx.length;
     return g;
   }
 }

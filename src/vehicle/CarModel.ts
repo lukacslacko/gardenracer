@@ -49,7 +49,7 @@ function getTextures(quality?: QualitySettings) {
 }
 
 /** Headlight spot intensity (candela) at full power, tail glow point light (candela). */
-const HEAD_CD = 24;
+const HEAD_CD = 10;
 const TAIL_CD = 0.22;
 const IDENTITY = new THREE.Matrix4();
 const G_UP = 9.81;
@@ -189,11 +189,25 @@ export class CarModel {
         this.root.add(s);
         this.headSpots.push(s);
       });
-      const pl = new THREE.PointLight(0xff2412, 0, 1.1, 2);
+      const pl = new THREE.PointLight(0xff2412, 0, 0.42, 2);
       pl.name = 'car-tailglow';
       pl.position.copy(shared.parts.tailLight);
       this.root.add(pl);
       this.tailGlow = pl;
+
+      // shadow LOD: only the major parts go into shadow maps (screws, gear teeth, tread knobs... are skipped via the
+      // draw range), and nothing at all into our own headlight's map (the whole car sits behind that light)
+      const own = this.headSpots[1]?.castShadow ? this.headSpots[1].shadow.camera : null;
+      for (const m of this.meshes) {
+        if (!m.castShadow) continue;
+        const major = (m.geometry.userData.shadowCount as number | undefined) ?? Infinity;
+        m.onBeforeShadow = (_r, _o, _c, shadowCamera, geometry) => {
+          geometry.drawRange.count = shadowCamera === own ? 0 : major;
+        };
+        m.onAfterShadow = (_r, _o, _c, _s, geometry) => {
+          geometry.drawRange.count = Infinity;
+        };
+      }
 
       bus.on('carReset', () => {
         this.hasPrev = false;

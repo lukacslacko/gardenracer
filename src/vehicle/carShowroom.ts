@@ -41,6 +41,10 @@ export interface ShotOpts {
   /** look-at point relative to the car (chassis frame) */
   at?: [number, number, number];
   fov?: number;
+  /** camera near plane */
+  near?: number;
+  /** use the car's cockpit (0) or hood (1) eye, looking straight ahead (like the real cockpit camera) */
+  cockpit?: 0 | 1;
   /** install a studio env map if the scene has none */
   env?: boolean;
   /** freeze the simulation */
@@ -78,6 +82,13 @@ export function shot(game: GameLike, o: ShotOpts = {}): Promise<Record<string, u
     for (let i = 0; i < 12; i++) game.car.update(1 / 60, st, 0);
   }
   const cam = game.cameraRig.camera;
+  if (o.cockpit !== undefined) {
+    const e = o.cockpit === 0 ? game.car.cockpitEye : game.car.hoodEye;
+    o.eye = [e.x, e.y, e.z];
+    o.at = [e.x, e.y - 0.004, e.z - 1];
+    o.fov = o.fov ?? (o.cockpit === 0 ? 77 : 70);
+    o.near = o.near ?? 0.01;
+  }
   if (o.eye) {
     game.cameraRig.update = () => {
       const p = st.position, q = st.quaternion;
@@ -85,10 +96,11 @@ export function shot(game: GameLike, o: ShotOpts = {}): Promise<Record<string, u
       const a = o.at ?? [0, 0.02, 0];
       _t.set(a[0], a[1], a[2]).applyQuaternion(q).add(p);
       cam.position.copy(_v);
-      cam.up.set(0, 1, 0);
+      cam.up.set(0, 1, 0).applyQuaternion(q);
       cam.lookAt(_t);
-      if (o.fov && cam.fov !== o.fov) {
-        cam.fov = o.fov;
+      if ((o.fov && cam.fov !== o.fov) || (o.near && cam.near !== o.near)) {
+        if (o.fov) cam.fov = o.fov;
+        if (o.near) cam.near = o.near;
         cam.updateProjectionMatrix();
       }
     };

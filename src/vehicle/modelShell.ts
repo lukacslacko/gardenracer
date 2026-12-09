@@ -90,10 +90,12 @@ const LOW_M = new Spline([[-0.252, 2.0], [-0.15, 2.2], [-0.09, 3.0], [0.152, 2.8
 const CAB_P = new Spline([[-0.14, 2.4], [-0.08, 3.8], [0.06, 3.8], [0.152, 3.0]]);
 const CAB_Q = 1.35;
 const BLEND_K = 0.016;
+/** first z of the cab greenhouse (there it is still well inside the nose: no seam) */
+const CAB_Z0 = -0.14;
 
 /** front/back edges of the windscreen + side windows (z) */
 export const WINDSCREEN = { z0: -0.114, z1: -0.044, pillar: 0.0068 };
-export const SIDE_WINDOW = { z0: -0.084, z1: 0.064, top: 0.0055, bottom: 0.0045 };
+export const SIDE_WINDOW = { z0: -0.101, z1: 0.064, top: 0.0055, bottom: 0.0045 };
 export const REAR_WINDOW = { z0: 0.062, z1: 0.106, halfX: 0.036 };
 
 function smax(a: number, b: number, k: number): number {
@@ -128,6 +130,9 @@ export function stationAt(z: number, n = PROFILE_N): Station {
   const ln = LOW_N.at(z), lm = LOW_M.at(z);
   const ch = CAB_H.at(z), cw = CAB_W.at(z), cp = CAB_P.at(z);
   const cabBase = yt + (hd - yt) * 0.35;
+  // the greenhouse only exists from the cowl back (its splines clamp outside their keys, which would otherwise leave
+  // a 4 cm arch standing open at the nose tip)
+  const hasCab = z >= CAB_Z0;
   // dense right half: x from 0 to w with sin spacing (dense near the vertical side)
   for (let i = 0; i <= DENSE; i++) {
     const t = i / DENSE;
@@ -135,7 +140,7 @@ export function stationAt(z: number, n = PROFILE_N): Station {
     const u = Math.min(x / w, 1);
     const low = yt + (hd - yt) * Math.pow(Math.max(1 - Math.pow(u, ln), 0), 1 / lm);
     let cab = -1;
-    if (x < cw) {
+    if (hasCab && x < cw) {
       const uc = x / cw;
       cab = cabBase + (ch - cabBase) * Math.pow(Math.max(1 - Math.pow(uc, cp), 0), 1 / CAB_Q);
     }
