@@ -10,6 +10,10 @@
 // Driving feel (QA round 1): driftHold* / driftKeys* (counter-steer holds a power slide, analogue / keyboard driver),
 // launch* (keyboard full lock while pulling away: slide, not spin), handbrake* (handbrake turn), jumpLift (lift-off /
 // throttle / brake at take-off), coast (ESC drag brake on lift-off). *Dirt = the garden's authored dirt patch.
+// QA round 2: the feel suites run with the ground coupled like the game (TEST_OPTIONS.coupled, fresh patch per
+// sub-run; TEST_OPTIONS.fresh = false drives every sub-run over the previous ones' ruts), keyboard drivers get the
+// game's throttle ramp + traction assist (KbThrottle, TEST_OPTIONS.assist), open-ground scenarios move the obstacles
+// away; dirtRoost = wheelspin launch / hard stop on the authored dirt patch must throw dirt (GroundSim ejecta).
 import * as THREE from 'three';
 import { TICK_DT } from '../core/config';
 import { bus } from '../core/events';
@@ -125,20 +129,43 @@ export function paintGround(
   g.version++;
 }
 
+/**
+ * Test options. coupled: the driving-feel suites (accel, brake, corner, powerOver, keyboard*, launch*, donut, drift*,
+ * handbrake*, coast) run with the ground deforming under the tyres exactly like the game (GroundSim.applyWheel +
+ * tick); false = rigid ground (the pre-round-2 numbers). fresh: every sub-run starts on a freshly painted patch;
+ * false = the patch is painted once per scenario and the sub-runs drive over the previous runs' ruts, berms and holes
+ * (rutted-ground check). assist: keyboard drivers (keyboard*, launch*, driftKeys*) get the game's default keyboard
+ * traction assist (see KbThrottle).
+ */
+export const TEST_OPTIONS = { coupled: true, fresh: true, assist: true };
+/** patches painted in the current scenario (fresh = false paints only the first) */
+let painted = 0;
+
+/** ground ticked by drive() while the coupling is on */
+let tickGround: GroundSim | null = null;
+
 function prep(game: GameLike, coupling = false): VehiclePhysics {
   game.paused = true;
   game.autopilot.setMode('off');
   game.physics.groundCoupling = coupling;
+  tickGround = game.ground;
   return game.physics;
+}
+
+/** prep() for the driving-feel suites (coupling per TEST_OPTIONS). */
+function prepFeel(game: GameLike): VehiclePhysics {
+  return prep(game, TEST_OPTIONS.coupled);
 }
 
 const ctl = makeControlInput();
 function drive(p: VehiclePhysics, seconds: number, f: (t: number, c: ControlInput) => void, each?: (t: number) => boolean | void): number {
   const n = Math.round(seconds / TICK_DT);
   let t = 0;
+  const g = p.groundCoupling ? tickGround : null;
   for (let i = 0; i < n; i++) {
     f(t, ctl);
     p.step(TICK_DT, ctl);
+    if (g) g.tick(TICK_DT);
     t += TICK_DT;
     if (each && each(t) === true) break;
   }
@@ -168,10 +195,40 @@ function stripGround(g: GroundSim, s: Surface): void {
   paintGround(g, STRIP.x0, STRIP.x1, STRIP.z0, STRIP.z1, () => STRIP.h, s);
 }
 
+/** A fresh strip for a sub-run: with the coupling on, the previous run's ruts / ejecta are reset first. */
+function freshStrip(game: GameLike, s: Surface): void {
+  clearObstacles(game.physics);
+  if (!TEST_OPTIONS.fresh && painted++ > 0) return;
+  if (game.physics.groundCoupling) game.ground.reset();
+  stripGround(game.ground, s);
+}
+
+/**
+ * Open-ground scenarios (strip, pad) move the garden's rigid obstacles and bushes out of the way for the duration of
+ * the scenario (runTests restores them): lamp-2 stands on the strip and next to the pad since round 1, and the strip
+ * tests (accel / brake / coast) were measuring a lamp-post crash.
+ */
+interface Movable { x: number }
+let parked: Movable[] = [];
+function clearObstacles(p: VehiclePhysics): void {
+  if (parked.length) return;
+  const cs = (p as unknown as { collisions: { cyls: Movable[]; boxes: Movable[]; bushes: Movable[] } }).collisions;
+  for (const list of [cs.cyls, cs.boxes, cs.bushes]) {
+    for (const o of list) {
+      o.x += 1000;
+      parked.push(o);
+    }
+  }
+}
+function restoreObstacles(): void {
+  for (const o of parked) o.x -= 1000;
+  parked = [];
+}
+
 /** 0 -> top speed on a uniform strip (treadmill). */
 function accel(game: GameLike, surface: Surface = PACKED_DIRT, label = 'packed dirt'): Record<string, unknown> {
-  const p = prep(game);
-  stripGround(game.ground, surface);
+  const p = prepFeel(game);
+  freshStrip(game, surface);
   p.reset(-11.5, STRIP.z, -Math.PI / 2);
   drive(p, 0.6, (_t, c) => { c.throttle = 0; c.steer = 0; });
   const marks: Record<string, number> = {};
@@ -208,8 +265,8 @@ function accel(game: GameLike, surface: Surface = PACKED_DIRT, label = 'packed d
 
 /** Braking distance from 15 m/s, then ESC reverse. */
 function brake(game: GameLike, surface: Surface = PACKED_DIRT, label = 'packed dirt', v0 = 15): Record<string, unknown> {
-  const p = prep(game);
-  stripGround(game.ground, surface);
+  const p = prepFeel(game);
+  freshStrip(game, surface);
   p.reset(-11.5, STRIP.z, -Math.PI / 2);
   drive(p, 0.5, (_t, c) => { c.throttle = 0; });
   p.setForwardSpeed(v0);
@@ -230,6 +287,7 @@ function brake(game: GameLike, surface: Surface = PACKED_DIRT, label = 'packed d
   });
   const vRev = p.state.forwardSpeed;
   // coast-down with neutral throttle from 10 m/s
+  freshStrip(game, surface);
   p.reset(-11.5, STRIP.z, -Math.PI / 2);
   drive(p, 0.3, (_t, c) => { c.throttle = 0; });
   p.setForwardSpeed(10);
@@ -256,17 +314,25 @@ function padHeight(): number {
   return Math.max(0.02, PUDDLES[0].level + 0.04);
 }
 
+/** Paint the test pad; with the coupling on the previous sub-run's tracks are reset first (every run on fresh ground). */
+function freshPad(game: GameLike, s: Surface): void {
+  clearObstacles(game.physics);
+  if (!TEST_OPTIONS.fresh && painted++ > 0) return;
+  if (game.physics.groundCoupling) game.ground.reset();
+  const hp = padHeight();
+  paintGround(game.ground, PAD.x0, PAD.x1, PAD.z0, PAD.z1, () => hp, s);
+}
+
 /**
  * Cornering: fixed steer, target speed ramped slowly (quasi steady state). Rows every 0.5 m/s; stops at the limit
  * (spin: sideslip > 25 deg, or speed no longer rising). Reports radius, lateral g, sideslip, axle slip angles, roll.
  */
 function corner(game: GameLike, surface: Surface = PACKED_DIRT, label = 'packed dirt'): Record<string, unknown> {
-  const p = prep(game);
-  const hp = padHeight();
-  paintGround(game.ground, PAD.x0, PAD.x1, PAD.z0, PAD.z1, () => hp, surface);
+  const p = prepFeel(game);
   const out: Record<string, unknown> = { surface: label };
   for (const steer of [1, 0.6, 0.35]) {
     const rows: Array<Record<string, number>> = [];
+    freshPad(game, surface);
     p.reset(PAD.cx, PAD.cz, 0);
     drive(p, 0.3, (_t, c) => { c.throttle = 0; c.steer = 0; });
     let vT = 1.5, nextRow = 2, spun = 0;
@@ -317,11 +383,10 @@ function corner(game: GameLike, surface: Surface = PACKED_DIRT, label = 'packed 
 
 /** Power oversteer: steady corner at ~0.6 g, then full throttle; lift-off: then throttle released. */
 function powerOver(game: GameLike, surface: Surface = PACKED_DIRT, label = 'packed dirt'): Record<string, unknown> {
-  const p = prep(game);
-  const hp = padHeight();
-  paintGround(game.ground, PAD.x0, PAD.x1, PAD.z0, PAD.z1, () => hp, surface);
+  const p = prepFeel(game);
   const res: Record<string, unknown> = { surface: label };
   for (const [name, thr, vC, stC] of [['fullThrottle', 1, 5, 0.4], ['fullThrottleLimit', 1, 6, 0.6], ['halfThrottleLimit', 0.6, 6, 0.6], ['liftOff', 0, 5, 0.4], ['liftOffLimit', 0, 6, 0.6], ['brake', -0.6, 5, 0.4]] as Array<[string, number, number, number]>) {
+    freshPad(game, surface);
     p.reset(PAD.cx, PAD.cz, 0);
     drive(p, 0.3, (_t, c) => { c.throttle = 0; c.steer = 0; });
     p.setForwardSpeed(vC);
@@ -363,27 +428,77 @@ function kbRamp(cur: number, held: number, speed: number, dt: number): number {
   return step(held, inRate * (Math.abs(cur) < 0.25 ? 0.75 : 1));
 }
 
+const sstep = (e0: number, e1: number, x: number): number => {
+  let t = (x - e0) / (e1 - e0);
+  t = t < 0 ? 0 : t > 1 ? 1 : t;
+  return t * t * (3 - 2 * t);
+};
+
+/**
+ * Keyboard throttle as the game's Input produces it (mirrors Input.poll / Input.tractionCap): the key ramps the
+ * throttle in at 5.5 /s and out at 10 /s; with TEST_OPTIONS.assist (the game's default setting) the keyboard traction
+ * assist caps it while steering hard at low speed, on wheelspin in a turn and when the tail slides out at speed.
+ */
+export class KbThrottle {
+  thr = 0;
+  cap = 1;
+  minCap = 1;
+  reset(thr = 0): void {
+    this.thr = thr;
+    this.cap = 1;
+    this.minCap = 1;
+  }
+  /** held: +1 W, -1 S, 0 none; steer: the keyboard steering value (-1..1) */
+  update(p: VehiclePhysics, held: number, steer: number, dt: number): number {
+    const speed = Math.abs(p.state.forwardSpeed);
+    let cap = 1;
+    if (TEST_OPTIONS.assist) {
+      const s = sstep(0.25, 0.8, Math.abs(steer));
+      cap = 1 - 0.45 * s * (1 - sstep(2, 7, speed));
+      const w = p.state.wheels;
+      let sr = 0, n = 0;
+      for (let i = 0; i < 4; i++) {
+        if (!w[i].contact) continue;
+        sr += w[i].slipRatio;
+        n++;
+      }
+      if (n > 0) cap = Math.min(cap, 1 - 0.5 * sstep(0.6, 2.2, sr / n) * s);
+      const sa = 0.5 * (Math.abs(w[2].slipAngle) + Math.abs(w[3].slipAngle));
+      cap = Math.min(cap, 1 - 0.6 * sstep(0.3, 0.75, sa) * sstep(1.5, 3.5, speed));
+      cap = Math.min(1, Math.max(0.35, cap));
+    }
+    this.cap = cap < this.cap ? cap : Math.min(cap, this.cap + 3 * dt);
+    this.minCap = Math.min(this.minCap, this.cap);
+    const target = held > 0 ? held * this.cap : held;
+    const building = target !== 0 && this.thr * target >= 0 && Math.abs(target) > Math.abs(this.thr);
+    const rate = (building ? 5.5 : 10) * dt;
+    this.thr = this.thr < target ? Math.min(target, this.thr + rate) : Math.max(target, this.thr - rate);
+    return this.thr;
+  }
+}
+const kbt = new KbThrottle();
+
 /**
  * Keyboard driver: full throttle held, the steer key held for tSteer at speed v0, then released (no counter-steer).
  * raw = step steering input (servo-limited only) instead of the keyboard ramp. Spin or drift?
  */
 function keyboard(game: GameLike, surface: Surface = PACKED_DIRT, label = 'packed dirt', raw = false): Record<string, unknown> {
-  const p = prep(game);
-  const hp = padHeight();
-  paintGround(game.ground, PAD.x0, PAD.x1, PAD.z0, PAD.z1, () => hp, surface);
+  const p = prepFeel(game);
   const out: Record<string, unknown> = { surface: label, input: raw ? 'step' : 'keyboard ramp' };
   for (const v0 of [6, 9, 12]) {
     for (const tSteer of [0.4, 0.8]) {
+      freshPad(game, surface);
       p.reset(PAD.cx, PAD.cz, 0);
       drive(p, 0.3, (_t, c) => { c.throttle = 0; c.steer = 0; });
       p.setForwardSpeed(v0);
       let maxBeta = 0, heading = 0, maxYaw = 0, st = 0;
       _f.set(0, 0, -1).applyQuaternion(p.state.quaternion);
       const h0 = Math.atan2(-_f.x, -_f.z);
+      kbt.reset(1);
       drive(p, 2.0, (t, c) => {
-        c.throttle = 1;
         const held = t < tSteer ? 1 : 0;
         st = raw ? held : kbRamp(st, held, Math.abs(p.state.forwardSpeed), TICK_DT);
+        c.throttle = raw ? 1 : kbt.update(p, 1, st, TICK_DT);
         c.steer = st;
       }, () => {
         const s = p.state;
@@ -398,7 +513,10 @@ function keyboard(game: GameLike, surface: Surface = PACKED_DIRT, label = 'packe
       heading = ((Math.atan2(-_f.x, -_f.z) - h0) * 180) / Math.PI;
       while (heading > 180) heading -= 360;
       while (heading < -180) heading += 360;
-      out[`v${v0}_steer${tSteer}s`] = { maxSideslipDeg: r2(maxBeta), maxYawRate: r2(maxYaw), headingChangeDeg: r2(heading), endSpeed: r2(p.state.forwardSpeed), spun: maxBeta > 90 };
+      out[`v${v0}_steer${tSteer}s`] = {
+        maxSideslipDeg: r2(maxBeta), maxYawRate: r2(maxYaw), headingChangeDeg: r2(heading), endSpeed: r2(p.state.forwardSpeed), spun: maxBeta > 90,
+        ...(raw ? {} : { minAssistCap: r2(kbt.minCap) }),
+      };
     }
   }
   return out;
@@ -409,22 +527,21 @@ function keyboard(game: GameLike, surface: Surface = PACKED_DIRT, label = 'packe
  * from tKey for `hold` seconds, then released with W still held. The low-speed wheelspin case: must slide, not spin.
  */
 function keyboardLaunch(game: GameLike, surface: Surface = GARDEN_DIRT, label = 'garden dirt'): Record<string, unknown> {
-  const p = prep(game);
-  const hp = padHeight();
-  paintGround(game.ground, PAD.x0, PAD.x1, PAD.z0, PAD.z1, () => hp, surface);
+  const p = prepFeel(game);
   const out: Record<string, unknown> = { surface: label };
   for (const [tKey, hold] of [[0.6, 0.5], [0.6, 0.8], [1.0, 0.8]] as Array<[number, number]>) {
+    freshPad(game, surface);
     p.reset(PAD.cx, PAD.cz, 0);
     drive(p, 0.3, (_t, c) => { c.throttle = 0; c.steer = 0; c.handbrake = false; });
-    let thr = 0, st = 0, maxB = 0, vKey = 0;
+    let st = 0, maxB = 0, vKey = 0;
     const h0 = slipAndHeading(p).heading;
     let hPrev = h0, yaw = 0;
+    kbt.reset(0);
     drive(p, tKey + hold + 1.2, (t, c) => {
-      thr = Math.min(1, thr + 5.5 * TICK_DT);
       const held = t >= tKey && t < tKey + hold ? 1 : 0;
       if (t < tKey) vKey = Math.abs(p.state.forwardSpeed);
       st = kbRamp(st, held, Math.abs(p.state.forwardSpeed), TICK_DT);
-      c.throttle = thr;
+      c.throttle = kbt.update(p, 1, st, TICK_DT);
       c.steer = st;
     }, () => {
       onPad(p);
@@ -435,6 +552,7 @@ function keyboardLaunch(game: GameLike, surface: Surface = GARDEN_DIRT, label = 
     });
     out[`key${tKey}s_hold${hold}s`] = {
       speedAtKey: r2(vKey), maxSideslipDeg: r2(maxB), headingChangeDeg: r2(-yaw), endSpeed: r2(p.state.velocity.length()), spun: maxB > 90,
+      minAssistCap: r2(kbt.minCap),
     };
   }
   return out;
@@ -442,9 +560,8 @@ function keyboardLaunch(game: GameLike, surface: Surface = GARDEN_DIRT, label = 
 
 /** Full lock + full throttle donut and handbrake turn: yaw rate must stay plausible. */
 function donut(game: GameLike): Record<string, unknown> {
-  const p = prep(game);
-  const hp = padHeight();
-  paintGround(game.ground, PAD.x0, PAD.x1, PAD.z0, PAD.z1, () => hp, PACKED_DIRT);
+  const p = prepFeel(game);
+  freshPad(game, PACKED_DIRT);
   p.reset(PAD.cx, PAD.cz, 0);
   drive(p, 0.3, (_t, c) => { c.throttle = 0; c.steer = 0; });
   let maxYaw = 0, sumYaw = 0, n = 0, maxRoll = 0, lifted = 0;
@@ -459,6 +576,7 @@ function donut(game: GameLike): Record<string, unknown> {
   });
   const donutRes = { maxYawRate: r2(maxYaw), avgYawRate: r2(sumYaw / n), maxRollDeg: r2(maxRoll), liftedTicks: lifted, speed: r2(p.state.velocity.length()) };
   // handbrake turn from 8 m/s
+  freshPad(game, PACKED_DIRT);
   p.reset(PAD.cx + 2.5, PAD.cz + 1.5, Math.PI / 2);
   drive(p, 0.3, (_t, c) => { c.throttle = 0; c.steer = 0; });
   p.setForwardSpeed(8);
@@ -505,12 +623,11 @@ const wrapDeg = (d: number) => {
  * deg) and the speed kept. Right-hand turn: steer + = into the turn, - = counter-steer.
  */
 function driftHold(game: GameLike, surface: Surface = PACKED_DIRT, label = 'packed dirt', keys = false): Record<string, unknown> {
-  const p = prep(game);
-  const hp = padHeight();
-  paintGround(game.ground, PAD.x0, PAD.x1, PAD.z0, PAD.z1, () => hp, surface);
+  const p = prepFeel(game);
   const out: Record<string, unknown> = { surface: label, driver: keys ? 'keyboard' : 'analogue' };
   const target = (25 * Math.PI) / 180;
   for (const v0 of [6, 9]) {
+    freshPad(game, surface);
     p.reset(PAD.cx, PAD.cz, 0);
     drive(p, 0.3, (_t, c) => { c.throttle = 0; c.steer = 0; c.handbrake = false; });
     p.setForwardSpeed(v0);
@@ -518,6 +635,7 @@ function driftHold(game: GameLike, surface: Surface = PACKED_DIRT, label = 'pack
     let lastB = 0, yawSum = 0, hbT = 0, init = 'power';
     const h0 = slipAndHeading(p).heading;
     let hPrev = h0;
+    kbt.reset(1);
     drive(p, 4.5, (t, c) => {
       const { beta, speed } = slipAndHeading(p);
       const bd = -beta; // drift angle of a right-hand turn (> 0 = tail out)
@@ -525,8 +643,8 @@ function driftHold(game: GameLike, surface: Surface = PACKED_DIRT, label = 'pack
       lastB = bd;
       let hb = false;
       if (phase === 0) {
-        c.throttle = 1;
         st = keys ? kbRamp(st, 1, speed, TICK_DT) : 1;
+        c.throttle = keys ? kbt.update(p, 1, st, TICK_DT) : 1;
         if (keys && t > 0.75 && hbT < 0.2) {
           hb = true;
           hbT += TICK_DT;
@@ -540,7 +658,7 @@ function driftHold(game: GameLike, surface: Surface = PACKED_DIRT, label = 'pack
           const k = e + 0.12 * dbd;
           const key = k > 0.07 ? -1 : k < -0.07 ? 1 : 0;
           st = kbRamp(st, key, speed, TICK_DT);
-          c.throttle = e > 0.3 ? 0 : 1;
+          c.throttle = kbt.update(p, e > 0.3 ? 0 : 1, st, TICK_DT);
         } else {
           st = Math.max(-1, Math.min(1, 0.25 - 3.5 * e - 0.35 * dbd));
           c.throttle = Math.max(0.15, Math.min(1, 0.75 - 2.5 * e));
@@ -585,11 +703,10 @@ function driftHold(game: GameLike, surface: Surface = PACKED_DIRT, label = 'pack
  * the car must rotate quickly without stopping dead.
  */
 function handbrakeTurn(game: GameLike, surface: Surface = PACKED_DIRT, label = 'packed dirt'): Record<string, unknown> {
-  const p = prep(game);
-  const hp = padHeight();
-  paintGround(game.ground, PAD.x0, PAD.x1, PAD.z0, PAD.z1, () => hp, surface);
+  const p = prepFeel(game);
   const out: Record<string, unknown> = { surface: label };
   for (const [name, hbT] of [['hb0.5s', 0.5], ['hb0.8s', 0.8]] as Array<[string, number]>) {
+    freshPad(game, surface);
     p.reset(PAD.cx + 2.5, PAD.cz + 1.5, Math.PI / 2);
     drive(p, 0.3, (_t, c) => { c.throttle = 0; c.steer = 0; c.handbrake = false; });
     p.setForwardSpeed(8);
@@ -627,6 +744,53 @@ function handbrakeTurn(game: GameLike, surface: Surface = PACKED_DIRT, label = '
         p.state.velocity.length() > 2 && !p.upsideDown,
     };
   }
+  return out;
+}
+
+/**
+ * The 'dirt flying' moments on the garden's authored dirt patch (pristine ground, coupling on, keyboard throttle):
+ * a straight full-throttle launch (QA repro spawn -0.5,-4.6 heading west) must spin the rear wheels up and throw
+ * dirt in the first 0.6 s; a hard stop with S from ~8 m/s (W 1.2 s from 1.4,-4.8 first) must lock the wheels and
+ * plough. Ejecta = GroundSim.stats.ejectedVolume (cm^3).
+ */
+function dirtRoost(game: GameLike): Record<string, unknown> {
+  const p = prep(game, true);
+  const g = game.ground;
+  const out: Record<string, unknown> = {};
+  // launch
+  p.reset(-0.5, -4.6, Math.PI / 2);
+  drive(p, 0.5, (_t, c) => { c.throttle = 0; c.steer = 0; c.handbrake = false; });
+  let ej0 = g.stats.ejectedVolume;
+  let maxSr = 0;
+  kbt.reset(0);
+  drive(p, 0.6, (_t, c) => { c.throttle = kbt.update(p, 1, 0, TICK_DT); c.steer = 0; }, () => {
+    const w = p.state.wheels;
+    maxSr = Math.max(maxSr, 0.5 * (w[2].slipRatio + w[3].slipRatio));
+  });
+  const ejL = (g.stats.ejectedVolume - ej0) * 1e6;
+  out.launch = { maxRearSlipRatio: r2(maxSr), ejectaCm3: r2(ejL), speedAt06s: r2(p.state.forwardSpeed), pass: maxSr > 0.8 && ejL > 5 };
+  // hard stop
+  g.reset();
+  p.reset(1.4, -4.8, Math.PI / 2);
+  drive(p, 0.5, (_t, c) => { c.throttle = 0; c.steer = 0; });
+  kbt.reset(0);
+  drive(p, 1.2, (_t, c) => { c.throttle = kbt.update(p, 1, 0, TICK_DT); });
+  const v0 = p.state.forwardSpeed;
+  const x0 = p.state.position.x;
+  ej0 = g.stats.ejectedVolume;
+  let minF = 0, sum = 0, n = 0;
+  drive(p, 1.5, (_t, c) => { c.throttle = kbt.update(p, -1, 0, TICK_DT); }, () => {
+    const w = p.state.wheels;
+    if (p.state.forwardSpeed < 0.5) return true;
+    minF = Math.min(minF, 0.5 * (w[0].slipRatio + w[1].slipRatio));
+    sum += 0.25 * (w[0].slipRatio + w[1].slipRatio + w[2].slipRatio + w[3].slipRatio);
+    n++;
+  });
+  const ejB = (g.stats.ejectedVolume - ej0) * 1e6;
+  out.brake = {
+    v0: r2(v0), stopDistance: r2(x0 - p.state.position.x), minFrontSlipRatio: r2(minF), meanSlipRatio: r2(sum / Math.max(1, n)),
+    ejectaCm3: r2(ejB), pass: minF < -0.8 && ejB > 5,
+  };
   return out;
 }
 
@@ -681,10 +845,10 @@ function jumpLift(game: GameLike): Record<string, unknown> {
 
 /** Lift-off coast-down (neutral throttle, ESC drag brake) from 10 m/s (36 km/h) on dirt, lawn and gravel. */
 function coast(game: GameLike): Record<string, unknown> {
-  const p = prep(game);
+  const p = prepFeel(game);
   const out: Record<string, unknown> = {};
   for (const [name, s] of [['dirt', PACKED_DIRT], ['lawn', LAWN], ['gravel', GRAVEL]] as Array<[string, Surface]>) {
-    stripGround(game.ground, s);
+    freshStrip(game, s);
     p.reset(-11.5, STRIP.z, -Math.PI / 2);
     drive(p, 0.3, (_t, c) => { c.throttle = 0; c.steer = 0; c.handbrake = false; });
     p.setForwardSpeed(10);
@@ -1237,7 +1401,7 @@ const TESTS: Record<string, (g: GameLike) => Record<string, unknown>> = {
   driftKeys: (g) => driftHold(g, PACKED_DIRT, 'packed dirt', true), driftKeysDirt: (g) => driftHold(g, GARDEN_DIRT, 'garden dirt', true), driftKeysLawn: (g) => driftHold(g, LAWN, 'lawn', true),
   driftKeysGravel: (g) => driftHold(g, GRAVEL, 'gravel', true),
   handbrake: (g) => handbrakeTurn(g), handbrakeDirt: (g) => handbrakeTurn(g, GARDEN_DIRT, 'garden dirt'), handbrakeLawn: (g) => handbrakeTurn(g, LAWN, 'lawn'), handbrakeGravel: (g) => handbrakeTurn(g, GRAVEL, 'gravel'),
-  jumpLift, coast,
+  jumpLift, coast, dirtRoost,
   launch: (g) => keyboardLaunch(g), launchPacked: (g) => keyboardLaunch(g, PACKED_DIRT, 'packed dirt'), launchLawn: (g) => keyboardLaunch(g, LAWN, 'lawn'),
   launchGravel: (g) => keyboardLaunch(g, GRAVEL, 'gravel'), launchWetGrass: (g) => keyboardLaunch(g, WET_GRASS, 'wet grass'),
 };
@@ -1254,9 +1418,12 @@ export function runTests(game: GameLike, names: string[] = Object.keys(TESTS)): 
     try {
       // every scenario starts from the pristine garden (scenarios paint their own test patches into `height`)
       game.ground.reset();
+      painted = 0;
       out[n] = f(game);
     } catch (e) {
       out[n] = { error: String(e), stack: (e as Error).stack };
+    } finally {
+      restoreObstacles();
     }
     (out[n] as Record<string, unknown>).ms = Math.round(performance.now() - t0);
   }
