@@ -257,6 +257,18 @@ export class CarModel {
     this.headlightsOn = on;
   }
 
+  /** All real light objects of the car (Game toggles their visibility via `lightsActive`, see ARCHITECTURE.md). */
+  get lights(): THREE.Light[] {
+    const out: THREE.Light[] = [...this.headSpots];
+    if (this.tailGlow) out.push(this.tailGlow);
+    return out;
+  }
+
+  /** True while any car light is (fading) on — Game hides the light objects otherwise to save GPU time. */
+  get lightsActive(): boolean {
+    return this.headlightsOn || this.headLevel > 0.002 || this.tailLevel > 0.002;
+  }
+
   /** Wash the car (removes all dust and mud). */
   clean(): void {
     this.dirt.chassis = this.dirt.body = this.dirt.tyre = this.dirt.wet = this.dirt.mud = 0;

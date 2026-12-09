@@ -106,11 +106,15 @@ option `{ghost: true}` (translucent, no lights, no shadows).
 
 ### Lights & shadows budget (important: avoids shader recompiles and the 16 texture-unit limit)
 - Lighting: 1 `DirectionalLight` (sun by day, moon by night — same object), 1 `HemisphereLight`, `scene.environment`.
-- Garden: 6 lamp `SpotLight`s (shadows allowed but use `shadow.autoUpdate = false` and request `needsUpdate` only when
-  useful, e.g. at night and the car is near).
-- CarModel: 2 headlight `SpotLight`s (≤ 1 casts shadow) + ≤ 1 `PointLight` (tail/brake glow, no shadow).
-- **Never add/remove lights or toggle `visible`/`castShadow` after the first frame** — animate `intensity` instead.
-- r187 removed `PCFSoftShadowMap`; use `PCFShadowMap` or `VSMShadowMap`.
+- Garden: 6 lamp `SpotLight`s, listed in `garden.lampLights` (shadows on a roaming subset; `shadow.autoUpdate = false`,
+  request `needsUpdate` only when useful).
+- CarModel: 2 headlight `SpotLight`s (≤ 1 casts shadow) + ≤ 1 `PointLight`, listed in `car.lights`; `car.lightsActive`.
+- **Visibility policy (Game.applyLightVisibility):** every light costs shading time in every lit material even at
+  intensity 0, so Game hides the lamp lights by day (night ≤ 0.02) and the car lights while they are off. Game
+  prewarms all four light combinations with `compileAsync` right after startup, so toggles switch to cached programs.
+  Modules must NOT toggle `visible`/`castShadow` themselves and must not add/remove lights after the first frame —
+  animate `intensity` instead.
+- r187 removed `PCFSoftShadowMap`; Lighting patches the shadow filter (`src/render/ShadowFilter.ts`).
 
 ### Events (`src/core/events.ts`)
 `bus.on/emit` for: `impact`, `bushContact`, `notify` (toast), `lap`, `carReset`, `groundReset`, `nightChanged`,

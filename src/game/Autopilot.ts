@@ -112,16 +112,9 @@ export class Autopilot {
     const lim = this.steerLimit ? Math.max(0.05, this.steerLimit(Math.abs(speed))) : this.maxSteer;
     let steer = Math.atan(kappa * this.wheelbase) / lim;
     if (lon < 0) steer = Math.sign(lat || 1);
-    // curvature ahead for speed planning
-    const a = this.path[best];
-    const m = this.path[(best + 8) % n];
-    const b = this.path[(best + 16) % n];
-    const h1 = Math.atan2(m[1] - a[1], m[0] - a[0]);
-    const h2 = Math.atan2(b[1] - m[1], b[0] - m[0]);
-    let dh = Math.abs(h2 - h1);
-    if (dh > Math.PI) dh = 2 * Math.PI - dh;
-    const vT = this.targetSpeed / (1 + (2.2 + 0.25 * this.targetSpeed) * dh);
-    let throttle = clamp(0.5 * (vT - speed) + 0.12, -1, 1);
+    // speed planning: lateral-grip limit from the path curvature ahead, with braking distance
+    const vT = this.plannedSpeed(best, Math.abs(speed));
+    let throttle = clamp(0.6 * (vT - speed) + 0.15, -1, 1);
 
     // unstick: reverse out if blocked
     if (this.reverseT > 0) {
@@ -139,6 +132,34 @@ export class Autopilot {
     out.throttle = throttle;
     out.steer = clamp(steer, -1, 1);
     return out;
+  }
+
+  /** lateral acceleration the planner allows (m/s^2) and braking deceleration it assumes */
+  latAccel = 5.5;
+  brakeDecel = 5;
+
+  private plannedSpeed(from: number, v: number): number {
+    const n = this.path.length;
+    const horizon = 2 + (v * v) / (2 * this.brakeDecel);
+    let dist = 0;
+    let vMax = this.targetSpeed;
+    let i = from;
+    for (let k = 0; k < n && dist < horizon; k++) {
+      const a = this.path[i];
+      const b = this.path[(i + 1) % n];
+      const c = this.path[(i + 2) % n];
+      const l1 = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      const l2 = Math.hypot(c[0] - b[0], c[1] - b[1]);
+      let dh = Math.abs(Math.atan2(c[1] - b[1], c[0] - b[0]) - Math.atan2(b[1] - a[1], b[0] - a[0]));
+      if (dh > Math.PI) dh = 2 * Math.PI - dh;
+      const kappa = dh / Math.max(1e-3, 0.5 * (l1 + l2));
+      const vCurve = Math.sqrt(this.latAccel / Math.max(kappa, 1e-4));
+      // speed we may still carry here given we can brake over `dist` metres before reaching it
+      vMax = Math.min(vMax, Math.sqrt(vCurve * vCurve + 2 * this.brakeDecel * dist));
+      dist += l1;
+      i = (i + 1) % n;
+    }
+    return Math.max(1.5, vMax);
   }
 }
 

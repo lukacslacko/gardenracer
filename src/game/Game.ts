@@ -66,6 +66,9 @@ export class Game {
   renderState!: VehicleState;
 
   private acc = 0;
+  private lampsVisible = true;
+  private carLightsVisible = true;
+  private prewarmed = false;
   private lastFrame = 0;
   private fps = 60;
   private frameMs = 16;
@@ -295,7 +298,59 @@ export class Game {
       headlights: this.car.headlightsOn,
       muted: this.audio.muted,
     });
+    this.applyLightVisibility(night);
     this.pipeline.render(cam, dt, night);
+    if (!this.prewarmed) {
+      this.prewarmed = true;
+      void this.prewarmLightStates();
+    }
+  }
+
+  // ---- light visibility ----------------------------------------------------------------------
+  //
+  // Every light costs shading time in every lit material even at intensity 0 (the grass alone pays several ms).
+  // So lamp lights exist only at night and the car's lights only while they are on. Toggling `visible` changes the
+  // renderer's light state, which would recompile every program; prewarmLightStates() compiles all four light
+  // combinations right after startup (asynchronously), so later toggles just switch to cached programs.
+
+  private applyLightVisibility(night: number): void {
+    const lamps = night > 0.02;
+    if (lamps !== this.lampsVisible) {
+      for (const l of this.garden.lampLights) l.visible = lamps;
+      this.lampsVisible = lamps;
+    }
+    const carOn = this.car.lightsActive;
+    if (carOn !== this.carLightsVisible) {
+      for (const l of this.car.lights) l.visible = carOn;
+      this.carLightsVisible = carOn;
+    }
+  }
+
+  private setLightState(lamps: boolean, carOn: boolean): void {
+    for (const l of this.garden.lampLights) l.visible = lamps;
+    for (const l of this.car.lights) l.visible = carOn;
+  }
+
+  /** Compile the programs for all lamp/car light combinations so day/night and headlight toggles never hitch. */
+  private async prewarmLightStates(): Promise<void> {
+    const r = this.pipeline.renderer;
+    const scene = this.pipeline.scene;
+    const cam = this.cameraRig.camera;
+    const t0 = performance.now();
+    const cur: [boolean, boolean] = [this.lampsVisible, this.carLightsVisible];
+    const combos: Array<[boolean, boolean]> = [[false, false], [true, false], [false, true], [true, true]];
+    for (const [a, b] of combos) {
+      if (a === cur[0] && b === cur[1]) continue;
+      this.setLightState(a, b);
+      const p = r.compileAsync(scene, cam);
+      this.setLightState(this.lampsVisible, this.carLightsVisible);
+      try {
+        await p;
+      } catch (e) {
+        console.warn('[game] prewarm failed', e);
+      }
+    }
+    if (this.params.debug) console.log(`[game] light states prewarmed in ${(performance.now() - t0).toFixed(0)} ms`);
   }
 
   // ---- actions ---------------------------------------------------------------------------------
