@@ -138,15 +138,22 @@ float blobs(vec2 uv, float P, float s, float presence, float rMin, float rMax, f
   return best;
 }
 
-// ---- 1: loose / fresh-dug soil (tile 0.75 m): rounded crumbs of several sizes over fine granular soil -------
+// ---- 1: loose / fresh-dug soil (tile 0.75 m): irregular crumbs / clods of several sizes over fine tilth -------
+// Aggregates are the same soil as the tilth between them, only drier on top: their shape must come from relief
+// and shading, not from pale discs on a dark ground (that reads as terrazzo / leopard print from low cameras).
 Mat layerLoose(vec2 uv) {
   Mat m;
-  vec2 w = warp(uv, 24.0, 0.003, 30.0);
+  // strongly warped domains: lumpy, angular-ish outlines instead of round discs
+  vec2 w1 = warp(warp(uv, 18.0, 0.007, 30.0), 56.0, 0.0028, 37.0);
+  vec2 w2 = warp(uv, 40.0, 0.0035, 38.0);
   float base = 0.22 + 0.06 * fbm(uv, 48.0, 4, 31.0) + 0.04 * fbm(uv, 256.0, 2, 32.0);
+  // clumping: some areas cloddy, others fine tilth (scales the crumb sizes smoothly)
+  float clump = saturate(0.5 + 1.1 * fbm(uv, 5.0, 3, 39.0));
+  float s1 = mix(0.55, 1.2, clump), s2 = mix(0.75, 1.1, clump);
   vec4 i1, i2, i3;
-  float b1 = blobs(w, 28.0, 33.0, 0.42, 0.28, 0.48, 0.55, 0.95, 0.0, i1);
-  float b2 = blobs(w, 64.0, 34.0, 0.6, 0.25, 0.45, 0.4, 0.7, 0.0, i2);
-  float b3 = blobs(uv, 150.0, 35.0, 0.7, 0.28, 0.48, 0.3, 0.5, 0.0, i3);
+  float b1 = blobs(w1, 28.0, 33.0, 0.42, 0.26 * s1, 0.48 * s1, 0.5, 0.95, 0.15, i1);
+  float b2 = blobs(w2, 64.0, 34.0, 0.6, 0.22 * s2, 0.46 * s2, 0.35, 0.7, 0.1, i2);
+  float b3 = blobs(uv, 150.0, 35.0, 0.7, 0.24, 0.5, 0.3, 0.5, 0.0, i3);
   float tex = fbm(uv, 110.0, 3, 36.0);
   float h = base;
   vec4 inf = vec4(0.5, 1.0, 0.5, 0.0);
@@ -154,19 +161,24 @@ Mat layerLoose(vec2 uv) {
   if (b3 + base * 0.6 > h) { h = b3 + base * 0.6; inf = i3; lvl = 1.0; }
   if (b2 + base * 0.5 + 0.03 * tex > h) { h = b2 + base * 0.5 + 0.03 * tex; inf = i2; lvl = 2.0; }
   if (b1 + base * 0.4 + 0.05 * tex > h) { h = b1 + base * 0.4 + 0.05 * tex; inf = i1; lvl = 3.0; }
+  // crumb surfaces are rough themselves (surface pores, grit)
+  h += 0.035 * fbm(uv, 300.0, 2, 40.0) * step(0.5, lvl);
   m.h = saturate(h);
-  // loose dry crumbs are clearly lighter than tyre-packed soil (air voids, dry tops): berms and spray read light
-  vec3 dry = lin(vec3(0.53, 0.44, 0.345));
-  vec3 moist = lin(vec3(0.43, 0.345, 0.265));
-  vec3 fines = lin(vec3(0.38, 0.305, 0.235));
-  vec3 c = lvl > 0.5 ? mix(moist, dry, 0.25 + 0.6 * inf.x) : fines;
-  c = mix(c, lin(vec3(0.22, 0.17, 0.12)), lvl > 0.5 ? step(0.95, inf.x) * 0.7 : 0.0);  // humus bits
-  c *= 0.9 + 0.14 * tex;
-  // crumb edges catch less light / dust on top
-  c *= lvl > 0.5 ? mix(1.04, 0.85, inf.y * inf.y) : 0.9;
+  // loose dry soil is lighter than tyre-packed soil (air voids, dry tops): berms and spray read light. Crumbs are
+  // only slightly lighter and greyer-brown than the tilth (dry skin), a few darker humus bits.
+  vec3 dry = lin(vec3(0.47, 0.395, 0.32));
+  vec3 moist = lin(vec3(0.405, 0.33, 0.258));
+  vec3 fines = lin(vec3(0.385, 0.31, 0.24));
+  vec3 c = lvl > 0.5 ? mix(moist, dry, 0.1 + 0.55 * inf.x * smoothstep(-0.3, 0.3, tex)) : fines;
+  c = mix(c, lin(vec3(0.24, 0.185, 0.135)), lvl > 0.5 ? step(0.93, inf.x) * 0.6 : 0.0);  // humus bits
+  c *= 0.92 + 0.16 * tex;
+  // crumb flanks turn away from the light / are less dusty; small dark voids between the clods
+  c *= lvl > 0.5 ? mix(1.03, 0.9, inf.y * inf.y) : 0.95;
+  float gapV = (1.0 - smoothstep(0.17, 0.24, base)) * step(lvl, 0.5);
+  c *= 1.0 - 0.25 * gapV;
   m.albedo = c;
   m.rough = 0.92 + 0.06 * tex;
-  m.ao = lvl > 0.5 ? mix(1.0, 0.8, inf.y * inf.y) : mix(0.6, 0.85, saturate((base - 0.18) * 6.0));
+  m.ao = lvl > 0.5 ? mix(1.0, 0.85, inf.y * inf.y) : mix(0.72, 0.92, saturate((base - 0.18) * 6.0)) * (1.0 - 0.2 * gapV);
   return m;
 }
 
