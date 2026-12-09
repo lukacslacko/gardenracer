@@ -228,6 +228,9 @@ export class CarModel {
       s.name = 'car-headlight';
       s.position.copy(HEAD_POS);
       s.map = headlightCookie ??= makeHeadlightCookie();
+      // for shaders that light with the plain cone (no cookie): inside this radius (m) the cookie's flood keeps the
+      // irradiance on vertical blades at ~HEADLIGHT.floodEv, i.e. scale I / d^2 by min(1, (d / r)^2)
+      s.userData.nearFieldRadius = Math.sqrt(HEADLIGHT.cdBase / HEADLIGHT.floodEv);
       const t = new THREE.Object3D();
       t.position.set(HEAD_POS.x, HEAD_POS.y, HEAD_POS.z - 4.0);
       this.root.add(t);
