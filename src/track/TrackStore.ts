@@ -198,6 +198,9 @@ export class TrackStore {
     for (const it of items) {
       const t = sanitizeTrack(it);
       if (!t) continue;
+      // gates were given but none of them was usable: that is not a track, it is garbage
+      const rawGates = (it as { gates?: unknown[] }).gates;
+      if (t.gates.length === 0 && Array.isArray(rawGates) && rawGates.length > 0) continue;
       if (!t.id || this.get(t.id)) t.id = newId();
       t.name = this.uniqueName(t.name);
       prepare(t);

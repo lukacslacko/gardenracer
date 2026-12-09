@@ -381,8 +381,11 @@ export class GateMarkers {
           v++;
         }
         if (k < n) {
+          // keep every triangle counter-clockwise seen from above: the across axis flips with the gate direction,
+          // and a reversed winding would be back-face culled (dir = -1 gates used to be invisible)
           const a = base + k * 2;
-          idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
+          if (s > 0) idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
+          else idx.push(a, a + 2, a + 1, a + 1, a + 2, a + 3);
         }
       }
     }

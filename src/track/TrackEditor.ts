@@ -43,6 +43,8 @@ type Drag =
 
 const KIND_LABEL: Record<string, string> = { tree: 'tree', bush: 'bush (soft)', lamp: 'garden lamp', rock: 'rock', shed: 'shed' };
 const MAX_UNDO = 100;
+/** same cap as sanitizeTrack / GateMarkers (pennant numbers 0..63) */
+const MAX_GATES = 64;
 
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] ?? c);
 const fmtTime = (t: number | null | undefined) => {
@@ -426,6 +428,11 @@ export class TrackEditor {
       this.toast('Pick a different object for the other end', true);
       return -1;
     }
+    if (t.gates.length >= MAX_GATES) {
+      this.pending = null;
+      this.toast(`A track can have at most ${MAX_GATES} gates`, true);
+      return -1;
+    }
     const len = Math.hypot(end.x - a.x, end.z - a.z);
     if (len < 0.3) {
       this.toast('Gate too short', true);
@@ -520,7 +527,7 @@ export class TrackEditor {
       <div class="tp-left">
         <div class="tp-sec-h"><span>Tracks</span></div>
         <div class="tp-scroll tp-tracks"></div>
-        <div class="tp-sec-h"><span>Map key</span></div>
+        <div class="tp-sec-h tp-key-h"><span>Map key</span></div>
         <div class="tp-legend">
           <span class="tp-sw" style="background:#5a8a3c"></span><span>Lawn</span>
           <span class="tp-sw" style="background:#a0a466"></span><span>Flattened</span>
@@ -1326,6 +1333,8 @@ export class TrackEditor {
       tip.style.display = 'block';
       tip.style.left = `${this.cursor.sx}px`;
       tip.style.top = `${this.cursor.sy}px`;
+      // keep it inside the map: open to the left of the cursor near the right edge
+      tip.classList.toggle('flip', this.cursor.sx > this.view.w - 200);
     } else tip.style.display = 'none';
   }
 

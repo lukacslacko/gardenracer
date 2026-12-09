@@ -9,7 +9,7 @@ import type * as THREE from 'three';
 import { bus } from '../core/events';
 import type { LapEventType, LapState, TrackDef } from '../core/types';
 import { decodeGhost, encodeGhost, getRecord, setRecord } from './records';
-import { CAR_WIDTH } from './trackGeom';
+import { CAR_WIDTH, trackSignature } from './trackGeom';
 
 export interface GhostPose {
   x: number; y: number; z: number;
@@ -58,6 +58,8 @@ export class LapTimer {
   private readonly crossings: Crossing[] = [];
   private nCross = 0;
   private wrongWayCooldown = 0;
+  /** dt of the last tick (for render-time ghost sampling) */
+  private lastDt = 0;
 
   // ghost: recording buffer and best-lap playback buffer (swapped on a new best)
   private rec: Float32Array = new Float32Array(GHOST_HZ * 120 * 7);
@@ -84,6 +86,10 @@ export class LapTimer {
   }
 
   setTrack(t: TrackDef | null): void {
+    // the same track with unchanged gates (renamed, re-activated, best lap cleared in the planner): keep the running
+    // lap and the session's lap count, only pick up the new name and the (possibly cleared) record
+    const prev = this.track;
+    const same = !!t && !!prev && t.id === prev.id && t.gates.length > 0 && trackSignature(t) === trackSignature(prev);
     this.track = t;
     const n = t?.gates.length ?? 0;
     this.gx = new Float64Array(n * 6);
@@ -100,6 +106,11 @@ export class LapTimer {
         this.gx[o + 4] = g.a.anchor ? 0 : FREE_END_EXT / len;
         this.gx[o + 5] = g.b.anchor ? 0 : FREE_END_EXT / len;
       }
+    }
+    if (same) {
+      this.state.trackName = t!.name;
+      this.loadRecord();
+      return;
     }
     this.state.lap = 0;
     this.state.lastLap = null;
@@ -137,6 +148,7 @@ export class LapTimer {
   /** Called every fixed tick with the car's previous and current position. */
   tick(dt: number, prev: THREE.Vector3, pos: THREE.Vector3, quat: THREE.Quaternion): void {
     this.clock += dt;
+    this.lastDt = dt;
     if (this.wrongWayCooldown > 0) this.wrongWayCooldown -= dt;
     const s = this.state;
     const t = this.track;
@@ -181,12 +193,17 @@ export class LapTimer {
     this.storePrevQ(quat);
   }
 
-  /** Ghost of the best lap at the current lap time (null if none). */
-  ghostPose(): GhostPose | null {
+  /**
+   * Ghost of the best lap at the current lap time (null if none). `alpha` (optional) is the render interpolation
+   * factor between the previous and the current tick (Game's acc / TICK_DT): with it the ghost is sampled at the same
+   * moment the interpolated car is drawn, so it moves as smoothly as the car instead of in whole ticks.
+   */
+  ghostPose(alpha = 1): GhostPose | null {
     const s = this.state;
     const g = this.ghost;
     if (!s.running || !g || this.ghostN < 2) return null;
-    const tt = s.lapTime * this.ghostHz;
+    const al = alpha < 0 ? 0 : alpha > 1 ? 1 : alpha;
+    const tt = (s.lapTime - (1 - al) * this.lastDt) * this.ghostHz;
     const i = Math.floor(tt);
     if (i < 0 || i >= this.ghostN - 1) return null;
     const f = tt - i;
@@ -273,7 +290,11 @@ export class LapTimer {
     const g = t.gates[cr.gate];
     const dirOK = g.dir === 0 || g.dir === cr.sign;
     if (!dirOK) {
-      this.wrongWay(cr.gate, s.running ? lapBefore + cr.tau * dt : 0);
+      // only the gate the driver is heading for, or the one just passed, means "going the wrong way": crossing some
+      // other gate's line backwards on the way between two gates is normal on twisty or long-gated tracks
+      const last = (s.nextGate - 1 + n) % n;
+      const relevant = s.running ? cr.gate === s.nextGate || cr.gate === last : cr.gate === 0;
+      if (relevant) this.wrongWay(cr.gate, s.running ? lapBefore + cr.tau * dt : 0);
       return false;
     }
     const tc = lapBefore + cr.tau * dt;
@@ -339,7 +360,8 @@ export class LapTimer {
       s.lap++;
       s.lastLap = lt;
       const prevBest = s.bestLap;
-      const best = prevBest === null || lt < prevBest;
+      // a tie (within float noise of the summed ticks) is not a new record
+      const best = prevBest === null || lt < prevBest - 1e-6;
       const delta = prevBest !== null ? lt - prevBest : undefined;
       this.lastDelta = delta ?? null;
       if (best) {

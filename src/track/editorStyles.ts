@@ -47,7 +47,8 @@ export const EDITOR_CSS = /* css */ `
 }
 .tp-name:hover { border-color: var(--tp-line-2); }
 .tp-name:focus { border-color: var(--tp-sel); background: rgba(0,0,0,0.25); }
-.tp-chips { display: flex; gap: 6px; flex: 1 1 auto; min-width: 0; overflow: hidden; }
+/* chips that do not fit wrap onto a hidden second row instead of being cut in half */
+.tp-chips { display: flex; flex-wrap: wrap; gap: 6px; flex: 1 1 auto; min-width: 0; height: 22px; overflow: hidden; }
 .tp-chip {
   display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 9px; border-radius: 11px;
   font-size: 11.5px; font-weight: 600; white-space: nowrap; background: rgba(255,255,255,0.06); color: var(--tp-muted);
@@ -134,8 +135,9 @@ export const EDITOR_CSS = /* css */ `
   font-size: 12px; font-weight: 600; white-space: nowrap; box-shadow: 0 4px 16px rgba(0,0,0,0.35); transform: translate(14px, 14px); display: none;
 }
 .tp-tip small { font-weight: 500; color: #56605a; margin-left: 4px; }
+.tp-tip.flip { transform: translate(calc(-100% - 12px), 14px); }
 .tp-toast {
-  position: absolute; left: 50%; top: 14px; transform: translate(-50%, -8px); opacity: 0; padding: 7px 14px; border-radius: 9px;
+  position: absolute; left: 50%; bottom: 58px; transform: translate(-50%, 8px); max-width: calc(100% - 40px); opacity: 0; padding: 7px 14px; border-radius: 9px;
   background: rgba(250,250,245,0.96); color: #121614; font-weight: 650; font-size: 12.5px; transition: opacity 160ms, transform 160ms; pointer-events: none;
   box-shadow: 0 6px 24px rgba(0,0,0,0.35);
 }
@@ -209,8 +211,13 @@ export const EDITOR_CSS = /* css */ `
   .tp-root { grid-template-columns: 200px minmax(0, 1fr) 260px; }
 }
 @media (max-width: 860px) {
-  .tp-root { grid-template-columns: minmax(0, 1fr); grid-template-rows: 56px minmax(0, 1fr) 200px; grid-template-areas: "head" "map" "right"; }
-  .tp-left { display: none; }
+  /* small windows: map on top, track list and gate list side by side underneath (the map key is dropped) */
+  .tp-root { grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr); grid-template-rows: 56px minmax(0, 1fr) 236px; grid-template-areas: "head head" "map map" "left right"; }
+  .tp-left { border-top: 1px solid var(--tp-line); }
+  .tp-right { border-top: 1px solid var(--tp-line); }
+  .tp-key-h, .tp-legend, .tp-brand span { display: none; }
+  .tp-stats { padding-top: 6px; }
+  .tp-stat-v { font-size: 14px; }
 }
 `;
 

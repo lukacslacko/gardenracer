@@ -411,7 +411,71 @@ export function validateTrack(t: TrackDef): TrackIssue[] {
       }
     }
   }
+  routeCrossings(t, out);
   return out;
+}
+
+/**
+ * The natural line from gate i to gate i+1 (the same Catmull-Rom through the passage centres the planner draws)
+ * must not run through a gate that is still to come (or the finish): the lap timer would count that gate early and
+ * the lap would be thrown out as "missed". Warn on the gate that gets in the way.
+ */
+function routeCrossings(t: TrackDef, out: TrackIssue[]): void {
+  const n = t.gates.length;
+  if (n < 3) return;
+  const px: number[] = [];
+  const pz: number[] = [];
+  const c = { x: 0, z: 0 };
+  for (const g of t.gates) {
+    passageCentre(g, c);
+    px.push(c.x);
+    pz.push(c.z);
+  }
+  const PER = 16;
+  const flagged = new Set<number>();
+  for (let i = 0; i < n; i++) {
+    const i0 = (i - 1 + n) % n;
+    const i2 = (i + 1) % n;
+    const i3 = (i + 2) % n;
+    // last leg (towards the finish): every other gate is already passed, the timer ignores them
+    if (i2 === 0) continue;
+    let lx = px[i];
+    let lz = pz[i];
+    for (let s = 1; s <= PER; s++) {
+      const u = s / PER;
+      const u2 = u * u;
+      const u3 = u2 * u;
+      const cr = (a: number, b: number, cc: number, d: number) =>
+        0.5 * (2 * b + (-a + cc) * u + (2 * a - 5 * b + 4 * cc - d) * u2 + (-a + 3 * b - 3 * cc + d) * u3);
+      const x = cr(px[i0], px[i], px[i2], px[i3]);
+      const z = cr(pz[i0], pz[i], pz[i2], pz[i3]);
+      for (let j = 0; j < n; j++) {
+        // only gates still to come on this leg (later ones and the finish) matter; passed gates are ignored by the timer
+        if (j === i || j === i2 || flagged.has(j) || (j !== 0 && j < i2)) continue;
+        const h = t.gates[j];
+        const s0 = gateSide(h, lx, lz);
+        const s1 = gateSide(h, x, z);
+        if ((s0 < 0) === (s1 < 0) || s0 === 0) continue;
+        const tau = s0 / (s0 - s1);
+        const qx = lx + (x - lx) * tau;
+        const qz = lz + (z - lz) * tau;
+        const ex = h.b.x - h.a.x;
+        const ez = h.b.z - h.a.z;
+        const along = ((qx - h.a.x) * ex + (qz - h.a.z) * ez) / (ex * ex + ez * ez || 1);
+        if (along < 0 || along > 1) continue;
+        const sign = s0 < 0 ? 1 : -1;
+        if (h.dir !== 0 && h.dir !== sign) continue; // crossed against its direction: the timer ignores it
+        flagged.add(j);
+        out.push({
+          level: 'warn',
+          gate: j,
+          msg: `On the way from ${gateName(i)} to ${gateName(i2)}: crossed too early, the lap would not count.`,
+        });
+      }
+      lx = x;
+      lz = z;
+    }
+  }
 }
 
 function segmentsCross(g: Gate, h: Gate): boolean {
