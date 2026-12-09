@@ -57,3 +57,7 @@ Two built-in tracks are included (Garden Loop, Dirt Patch Oval).
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the module map, conventions and the test harness
 (`node scripts/shot.mjs` drives the game in headless Chrome for screenshots and probes). Open issues for the next
 round are in [REMAINING.md](REMAINING.md).
+
+## License
+
+MIT — see [LICENSE](LICENSE).

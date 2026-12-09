@@ -18,5 +18,7 @@
     "puppeteer-core": "^26.0.0",
     "typescript": "^7.0.2",
     "vite": "^8.4.2"
-  }
+  },
+  "license": "MIT",
+  "description": "3D RC car garden racer with a live deformable ground, built with three.js"
 }
