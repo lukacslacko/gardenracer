@@ -13,6 +13,22 @@ import {
 export const CAR_WIDTH = DEFAULT_SPEC.body.width;
 /** Comfortable passage width (m): below this a gate is flagged as tight. */
 export const TIGHT_WIDTH = CAR_WIDTH * 1.7;
+/**
+ * Passage widths (m) above which a gate stops meaning "go through this gap": a warning above WIDE_WIDTH (~12 car
+ * widths; the garden's natural passages — fence to tree, lamp to lamp, rock to bush — are 1.5 to 4.7 m), a problem
+ * above MAX_GATE_WIDTH (a line across half the lawn).
+ */
+export const WIDE_WIDTH = 5;
+export const MAX_GATE_WIDTH = 8;
+
+/** How a passage width reads: too narrow for the car, tight, fine, wide (warning) or far too wide (problem). */
+export function gapClass(width: number): 'blocked' | 'tight' | 'ok' | 'wide' | 'toowide' {
+  if (width < CAR_WIDTH + 0.04) return 'blocked';
+  if (width < TIGHT_WIDTH) return 'tight';
+  if (width > MAX_GATE_WIDTH) return 'toowide';
+  if (width > WIDE_WIDTH) return 'wide';
+  return 'ok';
+}
 /** Inner face of the fence (fence boards are FENCE thickness wide, centred on the garden rectangle). */
 export const FENCE_INSET = (FENCE[0]?.thickness ?? 0.05) / 2;
 export const FENCE_ANCHOR = 'fence';
@@ -465,6 +481,7 @@ export interface TrackIssue {
 }
 
 const cm = (m: number) => `${Math.round(m * 100)} cm`;
+const m1 = (m: number) => `${m.toFixed(1)} m`;
 
 /** Check a track for problems the player should know about. */
 export function validateTrack(t: TrackDef): TrackIssue[] {
@@ -494,6 +511,12 @@ export function validateTrack(t: TrackDef): TrackIssue[] {
       const hardBlock = o.blockers.filter((b) => !b.soft);
       if (hardBlock.length) out.push({ level: 'warn', gate: i, msg: `${hardBlock.map((b) => b.name).join(', ')} sits on the gate line.` });
       if (o.width < TIGHT_WIDTH) out.push({ level: 'warn', gate: i, msg: `Tight: ${cm(o.width)} gap for a ${cm(CAR_WIDTH)} car.` });
+      // a "gate" across half the garden can be passed anywhere: it no longer marks a passage between two things
+      if (o.width > MAX_GATE_WIDTH) {
+        out.push({ level: 'error', gate: i, msg: `${m1(o.width)} wide — far too wide to mean anything. Pick two objects closer together (a 1–4 m gap).` });
+      } else if (o.width > WIDE_WIDTH) {
+        out.push({ level: 'warn', gate: i, msg: `Wide: ${m1(o.width)} gap — easy to pass anywhere. Pick two objects closer together.` });
+      }
       if (o.clearWidth < CAR_WIDTH + 0.04) {
         const soft = o.blockers.filter((b) => b.soft).map((b) => b.name);
         out.push({ level: 'warn', gate: i, msg: `Only through ${soft.join(', ') || 'a bush'} (slow).` });
