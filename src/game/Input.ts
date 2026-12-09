@@ -78,6 +78,7 @@ export class Input {
   private padSteer = 0;
   private padHandbrake = false;
   private padActive = false;
+  private padAMenu = false;
 
   constructor(target: Window) {
     target.addEventListener('keydown', (e) => this.onKeyDown(e));
@@ -234,7 +235,10 @@ export class Input {
     const lt = Math.max(0, (btnValue(b, PAD.LT) - 0.04) / 0.96);
     this.padSteer = steer;
     this.padThrottle = clamp(rt - lt, -1, 1);
-    this.padHandbrake = btnValue(b, PAD.A) > 0.5 && !uiBridge.modalOpen();
+    // A that just confirmed / closed a menu is not a handbrake until it is released
+    const aDown = btnValue(b, PAD.A) > 0.5;
+    if (!aDown) this.padAMenu = false;
+    this.padHandbrake = aDown && !this.padAMenu && !uiBridge.modalOpen();
     this.padActive = steer !== 0 || rt > 0 || lt > 0 || this.padHandbrake;
     if (this.padActive) this.device = 'gamepad';
     lookInput.x = shapeAxis(ax.length > 2 ? ax[2] : 0, 0.16, 0.5);
@@ -256,7 +260,10 @@ export class Input {
   private onPadButton(i: number): void {
     this.device = 'gamepad';
     if (uiBridge.modalOpen()) {
-      if (i === PAD.A && uiBridge.onPadMenu?.('ok')) return;
+      if (i === PAD.A && uiBridge.onPadMenu?.('ok')) {
+        this.padAMenu = true;
+        return;
+      }
       if (i === PAD.B && uiBridge.onPadMenu?.('back')) return;
     }
     for (let k = 0; k < PAD_ACTIONS.length; k++) {

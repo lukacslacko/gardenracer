@@ -13,7 +13,7 @@ interface Toast {
   out: boolean;
 }
 
-const MAX_TOASTS = 4;
+const MAX_TOASTS = 3; // (4 would reach the centre banner at 720 px)
 
 export class Toasts {
   readonly el: HTMLDivElement;

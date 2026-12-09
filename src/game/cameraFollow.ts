@@ -42,7 +42,7 @@ export class FollowSolver {
   private readonly des = new THREE.Vector3();
   private readonly tmp = new THREE.Vector3();
   private readonly prev = new THREE.Vector3();
-  private readonly lastBase = new THREE.Vector3();
+  private readonly lastGoal = new THREE.Vector3();
   private hasPrev = false;
   private readonly hit: SweepHit = { t: 1, id: '' };
   /** id of the occluder currently pulling the camera in ('' = none) — for debugging */
@@ -115,8 +115,8 @@ export class FollowSolver {
       base.z + this.oz.update(cz - base.z, dt, 0, w),
     );
 
-    // slide the camera body from where it was to the goal (speed-limited relative to the car, so being held
-    // back by a trunk never ends in a jump)
+    // slide the camera body from where it was to the goal (speed-limited relative to the goal's own motion, so
+    // being held back by a trunk never ends in a jump)
     let maxMove = Infinity;
     if (!this.hasPrev) {
       this.prev.copy(goal);
@@ -125,9 +125,12 @@ export class FollowSolver {
     } else {
       // remove last frame's soft lift before sliding (it is re-applied below)
       this.prev.y -= Math.max(0, this.lift.x);
-      maxMove = this.lastBase.distanceTo(base) + MAX_CATCHUP * dt + 1e-4;
+      // the goal itself moves continuously (spring-smoothed offset around the car), so allow its own motion —
+      // incl. the swing of a rotating offset in tight turns, which the car's displacement alone underestimates —
+      // plus a capped catch-up speed
+      maxMove = this.lastGoal.distanceTo(goal) + MAX_CATCHUP * dt + 1e-4;
     }
-    this.lastBase.copy(base);
+    this.lastGoal.copy(goal);
     this.slide(this.prev, goal, out, maxMove);
     this.prev.copy(out);
 

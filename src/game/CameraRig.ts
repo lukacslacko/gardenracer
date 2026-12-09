@@ -68,6 +68,13 @@ export class CameraRig {
   private blendNear = 0.03;
   private readonly blendOff = new THREE.Vector3();
   private readonly blendQuat = new THREE.Quaternion();
+  private blendFrom: CameraMode = 'chase';
+  private blendOrbit = false;
+  private blendStraight = false;
+  private readonly blendBow = new THREE.Vector3();
+  /** start pose's aim point relative to the car, and its orientation relative to looking at it */
+  private readonly blendAim = new THREE.Vector3();
+  private readonly blendRel = new THREE.Quaternion();
 
   // chase
   private readonly chaseYaw = new AngleSpring(4);
@@ -80,6 +87,10 @@ export class CameraRig {
   private lastHeading = 0;
   private speedSm = 0;
   private yawRateSm = 0;
+  private spinning = false;
+  private spinRamp = 0;
+  /** 0..1: how much the follow cams hold their yaw because the car is spinning */
+  private spin = 0;
   private vySm = 0;
   private bank = 0;
   private zoomChase = 1;
@@ -130,8 +141,11 @@ export class CameraRig {
   private readonly v3 = new THREE.Vector3();
   private readonly q1 = new THREE.Quaternion();
   private readonly q2 = new THREE.Quaternion();
+  private readonly q3 = new THREE.Quaternion();
   private readonly m4 = new THREE.Matrix4();
   private readonly v4 = new THREE.Vector3();
+  private readonly v5 = new THREE.Vector3();
+  private readonly v6 = new THREE.Vector3();
   private readonly e1 = new THREE.Euler(0, 0, 0, 'YXZ');
 
   constructor(private readonly dom: HTMLElement, ground: GroundSim) {
@@ -161,7 +175,9 @@ export class CameraRig {
     this.viewIdx = idx;
     this.labelDirty = true;
     if (this.mode === 'standing') {
-      this.beginBlend();
+      // walking to another spectator spot is a cut (like the auto director): flying 20+ m across the garden in
+      // under a second only whips the view. Mid-blend (just switched into 'standing') it retargets smoothly.
+      if (this.blendPending || this.blendT < this.blendDur) this.beginBlend();
       this.modeInit = true;
     }
   }
@@ -210,6 +226,8 @@ export class CameraRig {
       this.blendDur = 0;
       this.blendPending = false;
       this.modeInit = true;
+      this.spinning = false;
+      this.spinRamp = 0;
     }
     if (this.modeInit) {
       this.initMode(s, teleported);
@@ -219,6 +237,14 @@ export class CameraRig {
     // low-passed rates for feed-forward: follow jumps and steady turns, not suspension chatter
     const kf = damp(6, dt);
     this.yawRateSm += ((s.airborne ? 0 : s.angularVelocity.y) - this.yawRateSm) * kf;
+    // spin / donut detector with hysteresis: follow cams hold their yaw while the car rotates in frame (chasing a
+    // heading that turns faster than ~4 rad/s either whips the view round or, once the lag passes pi, flips the
+    // spring's direction). Ramps in fast so the in-between lag band is only ever crossed briefly.
+    const aw = Math.abs(this.yawRateSm);
+    if (aw > 4.2) this.spinning = true;
+    else if (aw < 2.6) this.spinning = false;
+    this.spinRamp = this.spinning ? Math.min(1, this.spinRamp + 5 * dt) : Math.max(0, this.spinRamp - 2 * dt);
+    this.spin = smoothstep(0, 1, this.spinRamp);
     this.vySm += (s.velocity.y - this.vySm) * kf;
 
     switch (this.mode) {
@@ -248,16 +274,37 @@ export class CameraRig {
         const start = this.v1.copy(p).add(this.blendOff);
         const d = start.distanceTo(this.tPos);
         const intoCar = this.mode === 'cockpit';
-        this.blendDur = intoCar ? 0.55 : clamp(0.45 + 0.06 * d, 0.5, MAX_BLEND);
+        // car-framing blend (chase / orbit / spectator): swing around the car instead of cutting across it
+        this.blendOrbit = !intoCar && this.mode !== 'top' && this.blendFrom !== 'cockpit' && this.blendFrom !== 'top' &&
+          this.blendOff.lengthSq() > 0.25;
+        let path = d;
+        if (this.blendOrbit) {
+          const o1x = this.tPos.x - p.x;
+          const o1z = this.tPos.z - p.z;
+          const r0 = Math.hypot(this.blendOff.x, this.blendOff.z);
+          const r1 = Math.hypot(o1x, o1z);
+          // far to far (spectator spot to spot): a straight move is shorter and stays inside the garden
+          this.blendStraight = Math.min(r0, r1) > 4;
+          const swing = Math.abs(wrapAngle(Math.atan2(o1x, o1z) - Math.atan2(this.blendOff.x, this.blendOff.z)));
+          if (!this.blendStraight) path = Math.max(d, swing * 0.5 * (r0 + r1));
+          else this.bowAway(start, p);
+          // start orientation relative to "looking at its aim point" (a pure roll for the car-framing modes)
+          this.lookAtQuat(start, this.v2.copy(p).add(this.blendAim), this.q2);
+          this.blendRel.copy(this.q2).invert().multiply(this.blendQuat);
+        }
+        this.blendDur = intoCar ? 0.55 : clamp(0.45 + 0.06 * path, 0.5, MAX_BLEND);
         this.blendArc = intoCar ? 0 : Math.min(1.4, 0.1 * d);
         this.blendT = 0;
       }
       this.blendT += dt;
       const u = easeInOutCubic(clamp(this.blendT / this.blendDur, 0, 1));
-      const start = this.v1.copy(p).add(this.blendOff);
-      cam.position.lerpVectors(start, this.tPos, u);
-      cam.position.y += this.blendArc * Math.sin(Math.PI * u);
-      cam.quaternion.slerpQuaternions(this.blendQuat, this.tQuat, u);
+      if (this.blendOrbit) this.orbitBlend(p, u);
+      else {
+        const start = this.v1.copy(p).add(this.blendOff);
+        cam.position.lerpVectors(start, this.tPos, u);
+        cam.position.y += this.blendArc * Math.sin(Math.PI * u);
+        cam.quaternion.slerpQuaternions(this.blendQuat, this.tQuat, u);
+      }
       fov = lerp(this.blendFov, this.tFov, u);
       near = Math.min(this.blendNear, this.tNear);
     } else {
@@ -309,13 +356,83 @@ export class CameraRig {
   }
 
   private beginBlend(): void {
-    if (!this.initialized) return;
+    // (several switches before the next update — e.g. setMode + view — keep the original start pose and mode)
+    if (!this.initialized || this.blendPending) return;
     const cam = this.camera;
     this.blendOff.copy(cam.position).sub(this.lastCarPos);
     this.blendQuat.copy(cam.quaternion);
     this.blendFov = cam.fov;
     this.blendNear = cam.near;
+    this.blendFrom = this.mode;
+    this.aimOffset(cam.position, cam.quaternion, this.lastCarPos, this.blendAim);
     this.blendPending = true;
+  }
+
+  /** Straight blend path: bow it sideways so it passes >= ~3.5 m from the car, never over it (fast swivel). */
+  private bowAway(start: THREE.Vector3, p: THREE.Vector3): void {
+    const dx = this.tPos.x - start.x;
+    const dz = this.tPos.z - start.z;
+    const l2 = dx * dx + dz * dz;
+    this.blendBow.set(0, 0, 0);
+    if (l2 < 1e-6) return;
+    const t = clamp(((p.x - start.x) * dx + (p.z - start.z) * dz) / l2, 0, 1);
+    let nx = start.x + dx * t - p.x;
+    let nz = start.z + dz * t - p.z;
+    const dmin = Math.hypot(nx, nz);
+    const bow = 3.5 - dmin;
+    if (bow <= 0) return;
+    if (dmin > 1e-3) {
+      nx /= dmin;
+      nz /= dmin;
+    } else {
+      const l = Math.sqrt(l2);
+      nx = -dz / l;
+      nz = dx / l;
+    }
+    this.blendBow.set(nx * bow, 0, nz * bow);
+  }
+
+  /** Point a pose looks at near the car (closest point of its view ray to the car), relative to the car. */
+  private aimOffset(eye: THREE.Vector3, q: THREE.Quaternion, car: THREE.Vector3, out: THREE.Vector3): THREE.Vector3 {
+    const f = this.v4.set(0, 0, -1).applyQuaternion(q);
+    const dx = car.x - eye.x;
+    const dy = car.y - eye.y;
+    const dz = car.z - eye.z;
+    const t = Math.max(f.x * dx + f.y * dy + f.z * dz, 0.6);
+    return out.set(eye.x + f.x * t - car.x, eye.y + f.y * t - car.y, eye.z + f.z * t - car.z);
+  }
+
+  /**
+   * Mode blend between two car-framing poses: the camera swings around the car (cylindrical interpolation of its
+   * car-relative offset, lifted for long moves, kept inside the fence; straight for spot-to-spot moves) while
+   * looking at an aim point that slides from the old pose's to the new one's, so the car stays in frame.
+   */
+  private orbitBlend(p: THREE.Vector3, u: number): void {
+    const cam = this.camera;
+    const o0 = this.blendOff;
+    const pos = cam.position;
+    if (this.blendStraight) {
+      pos.copy(p).add(o0).lerp(this.tPos, u).addScaledVector(this.blendBow, Math.sin(Math.PI * u));
+    } else {
+      const o1x = this.tPos.x - p.x;
+      const o1z = this.tPos.z - p.z;
+      const r = lerp(Math.hypot(o0.x, o0.z), Math.hypot(o1x, o1z), u);
+      const a0 = Math.atan2(o0.x, o0.z);
+      const a = a0 + wrapAngle(Math.atan2(o1x, o1z) - a0) * u;
+      pos.set(p.x + r * Math.sin(a), lerp(p.y + o0.y, this.tPos.y, u), p.z + r * Math.cos(a));
+    }
+    pos.y += this.blendArc * Math.sin(Math.PI * u);
+    if (u < 1) {
+      this.col.pushOut(pos, 0.1);
+      pos.y = Math.max(pos.y, this.col.groundAt(pos.x, pos.z) + 0.06);
+    }
+    // aim points (world) of both ends and the end pose's roll relative to looking at its aim
+    const endAim = this.aimOffset(this.tPos, this.tQuat, p, this.v5).add(p);
+    this.lookAtQuat(this.tPos, endAim, this.q3);
+    this.q3.invert().multiply(this.tQuat);
+    const aim = this.v6.copy(p).add(this.blendAim).lerp(endAim, u);
+    this.lookAtQuat(pos, aim, cam.quaternion);
+    cam.quaternion.multiply(this.q2.slerpQuaternions(this.blendRel, this.q3, u));
   }
 
   private heading(s: VehicleState): number {
@@ -464,7 +581,11 @@ export class CameraRig {
     let omega = 3.0 + 0.22 * Math.min(this.speedSm, 14);
     if (s.airborne) omega *= 0.35;
     if (upY < 0.35) omega *= 0.3; // on its side / roof: hold the view steady
-    this.chaseYaw.update(desired, dt, this.yawRateSm * 0.35, omega);
+    // spins / donuts: hold the yaw while the car rotates in frame, re-acquire once the spin ends (this.spin).
+    // Otherwise feed the yaw rate forward so normal corners lag ~20-35 deg instead of showing the car side-on.
+    const spin = this.spin;
+    const cy = this.chaseYaw.x;
+    this.chaseYaw.update(cy + wrapAngle(desired - cy) * (1 - spin), dt, this.yawRateSm * 0.75 * (1 - spin), omega);
 
     const dist = this.chaseDist.update(this.chaseBaseDist(), dt);
     const h = this.chaseH.update(this.chaseBaseHeight(), dt);
@@ -487,9 +608,11 @@ export class CameraRig {
     // look slightly ahead of the car along its (drift-aware) direction of travel — in turns the target swings into
     // the corner ahead of the lagging camera, so the car drifts towards the outside of the frame (a little behind
     // it when reversing)
-    this.lookYawSm.update(desired, dt, 0, 6);
+    const ly = this.lookYawSm.x;
+    this.lookYawSm.update(ly + wrapAngle(desired - ly) * (1 - spin), dt, this.yawRateSm * 0.5 * (1 - spin), 6);
     const fwdYaw = this.lookYawSm.x;
-    const aheadT = s.forwardSpeed >= -0.3 ? Math.min(0.22 + 0.045 * this.speedSm, 0.8) : -Math.min(0.1 + 0.04 * this.speedSm, 0.35);
+    let aheadT = s.forwardSpeed >= -0.3 ? Math.min(0.22 + 0.045 * this.speedSm, 0.8) : -Math.min(0.1 + 0.04 * this.speedSm, 0.35);
+    aheadT *= 1 - spin; // spinning: look at the car itself
     this.aheadSm += (aheadT - this.aheadSm) * damp(2.5, dt);
     const tgt = this.v2.set(p.x - Math.sin(fwdYaw) * this.aheadSm, fy + 0.09, p.z - Math.cos(fwdYaw) * this.aheadSm);
     this.lookAtQuat(pos, tgt, this.tQuat);
@@ -666,9 +789,12 @@ export class CameraRig {
     }
     this.orbitEl = clamp(this.orbitEl, -0.05, 1.45);
     if (this.orbitAz > Math.PI * 4 || this.orbitAz < -Math.PI * 4) this.orbitAz = wrapAngle(this.orbitAz);
-    // lazily follow the car's heading (held while it tumbles)
+    // lazily follow the car's heading, with yaw-rate feed-forward so the lag stays well below pi in tight turns
+    // (past pi the spring flips direction and the view swings chaotically); held while the car tumbles or spins
     const heading = this.heading(s);
-    this.orbitHeading.update(heading, dt, 0, this.upY(s) > 0.3 ? 1.6 : 0);
+    const follow = (this.upY(s) > 0.3 ? 1 : 0) * (1 - this.spin);
+    const oh = this.orbitHeading.x;
+    this.orbitHeading.update(oh + wrapAngle(heading - oh) * follow, dt, this.yawRateSm * 0.8 * follow, 1.6);
     const tx = this.orbitTX.update(p.x, dt, v.x);
     const ty = this.orbitTY.update(p.y + 0.08, dt, this.vySm);
     const tz = this.orbitTZ.update(p.z, dt, v.z);
