@@ -8,7 +8,9 @@
 //             is a cut (a blend would fly through the dashboard); leaving the car starts from just behind it.
 //  - standing a spectator at a layout VIEWPOINT tracking the car with human-like lag, zooming in as the car gets far
 //             away (like watching your RC car from the patio). view = 0..N-1 fixed, N = auto (nearest spot with
-//             line of sight, TV-style cuts). When a trunk / bush / the shed hides the car the spectator steps aside.
+//             line of sight, TV-style cuts after 0.5 s without one). When a trunk / bush / the shed hides the car —
+//             now or ~0.35 s ahead — or a nearer trunk stands in the middle third of the (telephoto) frame, the
+//             spectator steps aside (up to 2.4 m).
 //  - orbit    mouse / touch / right-stick orbit around the car, wheel / pinch zoom, collision aware.
 //  - top      debug view from high above the car (used by tests).
 // Mode / view switches blend smoothly (car-relative start pose, eased, slight arc). Mouse drag / right stick look
@@ -33,8 +35,12 @@ export const CAMERA_MODES: CameraMode[] = ['chase', 'cockpit', 'standing', 'orbi
 const SUBVIEWS: Record<CameraMode, number> = { chase: 2, cockpit: 2, standing: 1, orbit: 1, top: 1 };
 const NEAR: Record<CameraMode, number> = { chase: 0.03, cockpit: 0.01, standing: 0.05, orbit: 0.03, top: 0.1 };
 const MAX_BLEND = 0.95;
-const CHASE_FOLLOW: FollowOptions = { minDist: 0.5, clearance: 0.1, crane: 0.55, smooth: 18 };
+const CHASE_FOLLOW: FollowOptions = { minDist: 0.5, clearance: 0.1, crane: 0.55, smooth: 18, hardSwing: 1.0 };
 const ORBIT_FOLLOW: FollowOptions = { minDist: 0.7, clearance: 0.08, crane: 0.3, smooth: 22 };
+/** spectator: sidestep re-check interval (s), how far ahead along the car's motion it looks (s), auto-cut delay (s) */
+const STAND_CHECK = 0.1;
+const STAND_LOOKAHEAD = 0.35;
+const AUTO_CUT_NO_LOS = 0.5;
 
 const _Y = new THREE.Vector3(0, 1, 0);
 
@@ -117,11 +123,11 @@ export class CameraRig {
   private autoTimer = 0;
   private noLosTime = 0;
   private betterTime = 0;
-  /** spectator sidestep: smoothed offset from the viewpoint and its target (m), re-checked every 0.2 s */
+  /** spectator sidestep: smoothed offset from the viewpoint and its target (m), re-checked every STAND_CHECK s */
   private readonly standOff = new THREE.Vector3();
   private readonly standOffT = new THREE.Vector3();
-  private readonly standOffX = new Spring(2.4);
-  private readonly standOffZ = new Spring(2.4);
+  private readonly standOffX = new Spring(3.6);
+  private readonly standOffZ = new Spring(3.6);
   private standCheck = 0;
   private standClear = 0;
   private standSide = 1;
@@ -768,7 +774,7 @@ export class CameraRig {
   private updateAutoView(dt: number, s: VehicleState): void {
     this.autoTimer -= dt;
     if (this.autoTimer > 0) return;
-    const step = 0.25;
+    const step = 0.125;
     this.autoTimer = step;
     const p = s.position;
     const cur = this.autoView % VIEWPOINTS.length;
@@ -779,7 +785,7 @@ export class CameraRig {
     const bestScore = this.viewScore(best, p);
     this.noLosTime = curLos ? 0 : this.noLosTime + step;
     this.betterTime = bestScore < curScore * 0.6 ? this.betterTime + step : 0;
-    if ((this.noLosTime >= 0.75 && bestScore < curScore) || this.betterTime >= 1.5) {
+    if ((this.noLosTime >= AUTO_CUT_NO_LOS && bestScore < curScore) || this.betterTime >= 1.5) {
       // TV-style cut to the better spectator position
       this.autoView = best;
       this.noLosTime = 0;
@@ -820,27 +826,37 @@ export class CameraRig {
     this.standClear = 0;
   }
 
-  /** true if a trunk, bush, rock or the shed hides (or nearly hides) the car from an eye at (x, y, z) */
-  private standBlocked(x: number, y: number, z: number, p: THREE.Vector3): boolean {
-    return this.col.blocked(x, y, z, p.x, p.y + 0.08, p.z, 0.12);
+  /**
+   * true if a trunk, bush, rock or the shed hides (or nearly hides) the car from an eye at (x, y, z) — now or where it
+   * will be in STAND_LOOKAHEAD s (`ahead`) — or a nearer trunk stands in the middle third of the frame (`halfFov`, rad:
+   * at a telephoto FOV a trunk next to the line of sight is a pillar through the middle of the picture)
+   */
+  private standBlocked(x: number, y: number, z: number, p: THREE.Vector3, ahead: THREE.Vector3 | null = null, halfFov = 0): boolean {
+    if (this.col.blocked(x, y, z, p.x, p.y + 0.08, p.z, 0.12)) return true;
+    if (ahead && this.col.blocked(x, y, z, ahead.x, ahead.y + 0.08, ahead.z, 0.12)) return true;
+    return halfFov > 0 && this.col.trunkInView(x, y, z, p.x, p.y + 0.08, p.z, halfFov / 3);
   }
 
   /**
-   * Spectator sidestep: when the car is hidden from the viewpoint, step sideways (up to ~1.8 m, keeping the side
-   * already chosen) to a spot with a clear view; walk back once the viewpoint itself is clear again for a moment.
+   * Spectator sidestep: when the car is hidden from the viewpoint (or about to be, or a trunk splits the frame), step
+   * sideways (up to ~2.4 m, keeping the side already chosen) to a spot with a clear view; walk back once the viewpoint
+   * itself is clear again for a moment.
    */
-  private updateStandOffset(dt: number, vx: number, vy: number, vz: number, p: THREE.Vector3): void {
+  private updateStandOffset(dt: number, vx: number, vy: number, vz: number, s: VehicleState): void {
     this.standCheck -= dt;
     if (this.standCheck <= 0) {
-      this.standCheck = 0.2;
+      this.standCheck = STAND_CHECK;
+      const p = s.position;
+      const ahead = this.v6.copy(s.velocity).multiplyScalar(STAND_LOOKAHEAD).add(p);
+      const halfFov = (this.standFov.x * DEG) / 2;
       const T = this.standOffT;
-      const baseClear = !this.standBlocked(vx, vy, vz, p);
+      const baseClear = !this.standBlocked(vx, vy, vz, p, ahead, halfFov);
       if (baseClear) {
-        this.standClear += 0.2;
+        this.standClear += STAND_CHECK;
         if (this.standClear > 1.0) T.set(0, 0, 0);
       } else {
         this.standClear = 0;
-        if (T.lengthSq() < 1e-6 || this.standBlocked(vx + T.x, vy, vz + T.z, p)) {
+        if (T.lengthSq() < 1e-6 || this.standBlocked(vx + T.x, vy, vz + T.z, p, ahead, halfFov)) {
           // perpendicular to the line of sight
           const dx = p.x - vx;
           const dz = p.z - vz;
@@ -848,12 +864,12 @@ export class CameraRig {
           const px = -dz / l;
           const pz = dx / l;
           let found = false;
-          for (let k = 1; k <= 3 && !found; k++) {
+          for (let k = 1; k <= 4 && !found; k++) {
             for (let side = 0; side < 2; side++) {
               const sg = side === 0 ? this.standSide : -this.standSide;
               const c = this.v5.set(vx + px * 0.6 * k * sg, vy, vz + pz * 0.6 * k * sg);
               this.col.pushOut(c, 0.3);
-              if (!this.standBlocked(c.x, vy, c.z, p)) {
+              if (!this.standBlocked(c.x, vy, c.z, p, ahead, halfFov)) {
                 T.set(c.x - vx, 0, c.z - vz);
                 this.standSide = sg;
                 found = true;
@@ -872,7 +888,7 @@ export class CameraRig {
     const vp = VIEWPOINTS[this.standingIndex()];
     const t = this.time;
     const eye0 = this.col.groundAt(vp.x, vp.z) + vp.eye;
-    this.updateStandOffset(dt, vp.x, eye0, vp.z, s.position);
+    this.updateStandOffset(dt, vp.x, eye0, vp.z, s);
     // a real person: breathing, a little sway
     const ox = vp.x + this.standOff.x;
     const oz = vp.z + this.standOff.z;
