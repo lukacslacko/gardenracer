@@ -1,5 +1,8 @@
-// Grass blade material (owner: grass): MeshStandardMaterial + onBeforeCompile so the lawn gets three's full
-// lighting (sun/moon + shadows, hemisphere, environment IBL, lamp & headlight spots with shadows, fog).
+// Grass blade material (owner: grass): MeshStandardMaterial + onBeforeCompile so the lawn gets three's lighting
+// (sun/moon + its soft shadow, hemisphere, environment IBL, fog). Local lights (lamp & headlight spots, tail glow)
+// do NOT go through three's per-light loops: those evaluate every light, every spot shadow with the 9-tap tent
+// filter and a per-vertex shadow coordinate for each blade, which made the lawn cost ~2-3x more at night. They come
+// from grassLights.ts instead (a dynamic, culled list of the visible lights, one-tap spot shadows).
 //
 // Vertex stage builds every blade procedurally:
 //   tile instance + blade index -> stable world position (R2 sequence + per-tile rotation + jitter)
@@ -13,12 +16,14 @@
 //   thin-leaf translucency in RE_Direct (back light & forward scattering, shadowed like the light itself).
 // No discard / alpha anywhere, so early-z stays effective (tiles are submitted front to back).
 //
-// Texture units used by this material besides three's own (shadow maps, env map, DFG LUT):
-//   uHeightTex, uSurfaceTex, uSurfaceTex2 (GroundTextures) + uGrassMask  = 4.
+// Texture units used by this material besides three's own (directional shadow map, env map, DFG LUT):
+//   uHeightTex, uSurfaceTex, uSurfaceTex2 (GroundTextures) + uGrassMask  = 4, + up to GRASS_MAX_SHADOWS (4) spot
+//   shadow maps (grassLights.ts). three's own spot shadow samplers are unused, so the compiler drops them.
 import * as THREE from 'three';
 import { SURFACE_REF } from '../core/config';
 import { GROUND_GLSL, type GroundUniforms } from './GroundTextures';
 import { GRASS_TILE } from './grassGeometry';
+import { GRASS_LIGHTS_LOOP, GRASS_LIGHTS_PARS, type GrassLightUniforms } from './grassLights';
 
 export interface GrassUniforms {
   [name: string]: THREE.IUniform;
@@ -185,12 +190,19 @@ const VERT_MAIN = /* glsl */ `
   uint gH1 = gHash(gH0 + 0x632BE5ABu);
   uint gH3 = gHash(gH2 + 0x2C1B3C6Du);
   uint gH4 = gHash(gH1 + 0x165667B1u);
-  vec4 gS1 = groundSurface(gRoot);
-  vec4 gS2 = groundSurface2(gRoot);
+  uint gH5 = gHash(gH4 + 0x27D4EB2Fu);
+  // LOD band: a distant blade stands for the lawn around it, so it takes the wear state from a random point of
+  // that footprint (a dithered dilation). Wheel tracks are only 5-15 cm wide: at the standing cameras' grazing
+  // angles a 6 cm blade hides ~35 cm of lawn behind it, so tracks kept to their own width vanish behind the
+  // blades next to them. Near the camera every blade uses its own root.
+  float gFarK = smoothstep(4.0, 10.0, gD);
+  vec2 gSp = gRoot + (vec2(gB(gH5, 0), gB(gH5, 1)) - 0.5) * (2.0 * smoothstep(2.5, 7.0, gD) * min(0.0065 * gD, 0.1));
+  vec4 gS1 = groundSurface(gSp);
+  vec4 gS2 = groundSurface2(gSp);
   vec4 gM = texture2D(uGrassMask, (gRoot - uMaskXform.xy) * uMaskXform.zw);
   float gCover = gS1.r * gM.r;
   // worn lawn thins out first, then gets shorter
-  if (gB(gH0, 0) >= smoothstep(0.02, 0.6, gCover)) { gl_Position = vec4(0.0, 0.0, -2.0, 1.0); return; }
+  if (gB(gH0, 0) >= smoothstep(0.03, 0.7, gCover)) { gl_Position = vec4(0.0, 0.0, -2.0, 1.0); return; }
 
   float gClover = step(gB(gH1, 3), gM.a * 0.5) * step(0.3, gCover);
   // lawn daisies in the weed clumps (picked among low-rank blades so they stay visible further out)
@@ -210,7 +222,8 @@ const VERT_MAIN = /* glsl */ `
   gBladeH = mix(gBladeH * (1.0 - 0.3 * gM.a), mix(0.024, 0.04, gPlantH) * (0.92 + 0.16 * gB(gH3, 1)) * min(gM.g * 2.0, 1.2), gClover);
   // daisies: heads just above the mown grass
   gBladeH = mix(gBladeH, mix(0.042, 0.07, gB(gH4, 1)) * min(gM.g * 2.0, 1.3), gFlower);
-  gBladeH *= mix(0.3, 1.0, smoothstep(0.12, 0.9, gCover));
+  // damaged turf (the simulation's cover; a pristine lawn is >= 0.84) is markedly shorter
+  gBladeH *= mix(0.25, 1.0, smoothstep(0.12, 0.9, gCover)) * mix(0.6, 1.0, smoothstep(0.35, 0.82, gS1.r));
   // material thrown onto the lawn buries the lower part of the blades
   float gBury = max(0.0, gS1.b * LOOSE_REF - 0.0015) + max(0.0, gS1.g * GRAVEL_REF - 0.0015);
   gBladeH = (gBladeH - gBury) * mix(0.5, 1.0, gFade);
@@ -244,8 +257,10 @@ const VERT_MAIN = /* glsl */ `
   float gGu = gGust(gRoot);
   float gFlut = sin(uTime * (3.5 + 3.0 * gB(gH2, 3)) + gB(gH2, 2) * 6.2831853 + dot(gRoot, uWind.xy) * 3.0);
   vec2 gWindV = uWind.xy * (uWind.z * (0.2 + 1.2 * gGu)) + gFace * (uWind.z * 0.35 * (0.3 + gGu) * gFlut);
+  // (far away, blades lying flat would just disappear behind their neighbours: in the LOD band pressed blades only
+  // tilt, so the band of tilted, bruised, sheened blades carries the track like a mowing stripe)
   vec2 gLean = gFace * gLean0 * (1.0 - 0.85 * gFlat) + gWindV * (1.0 - 0.8 * gFlat) * (1.0 - 0.6 * gClover)
-             + gFdirB * (gFlat * 1.45 * (1.0 - gClover));
+             + gFdirB * (gFlat * mix(1.45, 0.8, gFarK) * (1.0 - gClover));
 
   // car: tyres and chassis push blades aside / press them down
   float gMaxH = 1e3;
@@ -298,11 +313,14 @@ const VERT_MAIN = /* glsl */ `
     }
   }
 
-  // curved spine: quadratic Bezier with length preservation (Jahrmann & Wimmer)
+  // how much this blade lies pressed into the lawn (drives its shape and its bruised colour)
+  float gLie0 = gFlat * smoothstep(0.5, 1.2, gTheta) * (1.0 - gLeafy);
+  // curved spine: quadratic Bezier with length preservation (Jahrmann & Wimmer); pressed blades keep a low arch
+  // at the crease near the root and lie along the ground toward the tip
   vec3 gP0 = vec3(gRoot.x, gGround - 0.003, gRoot.y);
   float gSt = sin(gTheta);
   vec3 gP2 = gP0 + vec3(gDir.x * gSt, cos(gTheta), gDir.y * gSt) * gBladeH;
-  vec3 gP1 = gP0 + vec3(0.0, gBladeH * max(1.0 - gSt, 0.05), 0.0);
+  vec3 gP1 = gP0 + vec3(0.0, gBladeH * max(1.0 - gSt, 0.05 + 0.12 * gLie0), 0.0);
   float gL0 = distance(gP0, gP2);
   float gL1 = distance(gP0, gP1) + distance(gP1, gP2);
   float gRat = gBladeH / max((2.0 * gL0 + gL1) / 3.0, 1e-5);
@@ -314,7 +332,7 @@ const VERT_MAIN = /* glsl */ `
   gQ1 = mix(gQ1, gP0 + vec3(0.0, gBladeH * gCs, 0.0), gClover);
   gQ2 = mix(gQ2, gP0 + vec3(gCd.x * 0.66 * gBladeH, 0.72 * gBladeH * gCs, gCd.y * 0.66 * gBladeH), gClover);
   // strongly bent blades rest on a mat of other blades instead of sinking into the soil
-  float gMat = min(mix(0.003, 0.011, gB(gH3, 1)) * smoothstep(0.6, 1.35, gTheta), max(gMaxH, 0.0));
+  float gMat = min(mix(0.002, 0.007, gB(gH3, 1)) * smoothstep(0.6, 1.35, gTheta), max(gMaxH, 0.0));
   gQ1.y = max(gQ1.y, gP0.y + 0.003 + gMat * 0.9);
   gQ2.y = max(gQ2.y, gP0.y + 0.003 + gMat);
   // row layout of this LOD: t of the last row, first daisy-head row (t >= 0.55) and the stalk's top row
@@ -341,14 +359,18 @@ const VERT_MAIN = /* glsl */ `
   gSb *= dot(gSb, gS0) >= 0.0 ? 1.0 : -1.0;
   vec3 gSv = normalize(mix(gS0, gSb, smoothstep(0.35, 1.2, gTheta)) + 1e-5);
   float gWp = pow(max(1.0 - gT, 0.0), 0.6);
+  // pressed blades: a narrow ribbon that tapers only near the tip (a wide-based triangle lying on the ground reads
+  // as a pale paper fin / shark tooth from the low cameras)
+  gWp = mix(gWp, sqrt(clamp((1.0 - gT) * 3.0, 0.0, 1.0)) * 0.85, gLie0);
   // clover leaflet: thin petiole, then a wedge widening to a blunt end (obovate), whatever the LOD
   // (no pow of a possibly negative sin here: pow(<0) is NaN and mix(x, NaN, 0) stays NaN)
   float gLeafT = clamp((gT - 0.42) / max(gTLast - 0.42, 0.05), 0.0, 1.0);
   gWp = mix(gWp, gT < 0.42 ? 0.1 : 0.12 + 0.88 * sqrt(gLeafT), gClover);
   // daisy stalk
   gWp = mix(gWp, 0.1, gFlower);
-  // pressed blades form a mat: our blade count is ~10x below a real lawn's, so widen them to hide the soil
-  float gMatW = 1.0 + 1.2 * gFlat * smoothstep(0.5, 1.2, gTheta) * (1.0 - gLeafy);
+  // pressed blades form a mat: our blade count is ~10x below a real lawn's, so widen them to hide the soil (with
+  // the ribbon shape this covers about as much as the old 2.2x wide triangles did)
+  float gMatW = 1.0 + 0.7 * gLie0;
   vec3 gPos = gSpine + gSv * (gSide * 0.5 * gW * gWp * gMatW);
   // must match the winding: rows go (left, right, next left), so the CCW front face's normal is Sv x Tan.
   // (three flips the normal of DoubleSide back faces by gl_FrontFacing; with the opposite sign every blade
@@ -388,8 +410,8 @@ const VERT_MAIN = /* glsl */ `
   gCol *= 1.0 - 0.12 * gLushV;
   gCol = mix(gCol, uColDry, smoothstep(0.1, 0.8, gDry) * (0.3 + 0.7 * gB(gH3, 3)) * 0.9);
   float gTipK = gB(gH1, 2) < 0.22 + 0.5 * gDry ? 0.8 : 0.15;
-  // pressed blades show their paler, glossier undersides rather than sun-bleached tips
-  gTipK *= 1.0 - 0.6 * gFlat;
+  // pressed blades are bruised rather than sun-bleached at the tips
+  gTipK *= 1.0 - 0.8 * gFlat;
   gCol = mix(gCol, uColTip, smoothstep(0.5, 1.0, gT) * gTipK);
   float gWear = 1.0 - smoothstep(0.35, 0.95, gS1.r);
   gCol = mix(gCol, uColWorn, gWear * 0.7);
@@ -399,12 +421,16 @@ const VERT_MAIN = /* glsl */ `
   gCol = mix(gCol, uColSoil, gDust * 0.55);
   float gWet = smoothstep(0.3, 1.0, gS2.a);
   gCol *= 1.0 - 0.3 * gWet;
-  // flattened lawn: lighter, and a view-dependent sheen (blades lying away from the viewer look lighter)
+  // pressed lawn: crushed blades bruise slightly olive, and the track reads like a mowing stripe - blades lying
+  // away from the viewer show their lighter, yellowed backs, blades lying toward the viewer their darker bases.
+  // The stripe gets stronger with distance, where it has to carry the track on its own; right in front of a low
+  // camera it is toned down (there single blades are seen, and pale ones look like paper).
   float gAway = dot(gFdir, -gToCam);
   float gSheen = gFlat * uLook.y;
   float gLie = gSheen * smoothstep(0.5, 1.2, gTheta);
-  gCol = gCol * (1.0 + gSheen * (0.0 + 0.12 * gAway)) + gSheen * (0.2 + 0.4 * max(gAway, 0.0)) * vec3(0.016, 0.024, 0.018);
-  gCol = mix(gCol, vec3(dot(gCol, vec3(0.3, 0.55, 0.15))), 0.08 * gLie);
+  gCol = mix(gCol, gCol * vec3(0.86, 0.9, 0.66) + vec3(0.007, 0.007, 0.001), min(gSheen * 0.5, 1.0));
+  float gStripe = gSheen * mix(0.8, 1.2, gFarK) * mix(0.5, 1.0, smoothstep(0.4, 1.8, gD));
+  gCol = gCol * (1.0 + gStripe * (0.25 * gAway + 0.1)) + gStripe * (0.3 + 0.7 * max(gAway, 0.0)) * vec3(0.015, 0.02, 0.008);
   float gAoMin = mix(0.3, 0.75, max(gFlat, 1.0 - smoothstep(0.2, 0.9, gCover)));
   gAoMin = mix(gAoMin, 0.65, gLeafy);
   float gAo = mix(mix(1.0, gAoMin, uLook.z), 1.0, pow(gT, 0.75));
@@ -412,9 +438,11 @@ const VERT_MAIN = /* glsl */ `
   // daisy heads pass disc coordinates: x = 0.775 + 0.2 * v (> 0.55 marks the head), y = u
   vGrassA = vec4(mix(gT, 0.775 + 0.2 * gDiscV, gHead), mix(gSide, gDiscU, gHead), gAo, gClover + 2.0 * gFlower);
   vGrassCol = gCol;
-  // roughness: blades 0.5 (wet 0.28; pressed blades show a glossier sheen when seen along their lay),
+  // roughness: blades 0.5 (wet 0.28; crushed blades up close are duller - face-up at grazing angles they would
+  // mirror the sky as near-white - while further out the stripe gets a glossier sheen along the lay),
   // clover 0.66 (a lower value mirrors the blue sky and turns the leaves teal), daisies 0.55
-  float gRough = mix(0.5, 0.28, gWet) - 0.06 * gLie * max(gAway, 0.0);
+  float gNearK = 1.0 - smoothstep(0.8, 2.5, gD);
+  float gRough = mix(0.5, 0.28, gWet) + gLie * (0.1 * gNearK - 0.06 * (1.0 - gNearK) * max(gAway, 0.0));
   gRough = mix(gRough, 0.66, gClover);
   gRough = mix(gRough, 0.55, gFlower);
   vGrassB = vec4(gRough, uLook.x * mix(0.45, 1.0, gT) * mix(1.0, 0.6, gLeafy) * (1.0 - gDust), mix(gFar, 0.25 * gHead, gFlower), 0.0);
@@ -473,7 +501,45 @@ const FRAG_NORMAL = /* glsl */ `
   nonPerturbedNormal = normal;
 `;
 
-export function createGrassMaterial(uniforms: GrassUniforms, ground: GroundUniforms): THREE.MeshStandardMaterial {
+// three's <shadowmap_vertex> minus the per-vertex point / spot shadow coordinates (local lights are handled per
+// fragment by grassLights.ts); keeps the directional (sun / moon) shadow coordinate.
+const SHADOWMAP_VERTEX_DIR_ONLY = /* glsl */ `
+#if defined( USE_SHADOWMAP ) && ( NUM_DIR_LIGHT_SHADOWS > 0 || NUM_SUN_LIGHT_SHADOWS > 0 )
+  vec3 shadowWorldNormal = transformNormalByInverseViewMatrix( transformedNormal, viewMatrix );
+  #if NUM_SUN_LIGHT_SHADOWS > 0
+  vSunShadowWorldPosition = vec4( worldPosition.xyz, - mvPosition.z );
+  vSunShadowWorldNormal = shadowWorldNormal;
+  #endif
+  #if NUM_DIR_LIGHT_SHADOWS > 0
+  vec4 shadowWorldPosition;
+  #pragma unroll_loop_start
+  for ( int i = 0; i < NUM_DIR_LIGHT_SHADOWS; i ++ ) {
+    shadowWorldPosition = worldPosition + vec4( shadowWorldNormal * directionalLightShadows[ i ].shadowNormalBias, 0 );
+    vDirectionalShadowCoord[ i ] = directionalShadowMatrix[ i ] * shadowWorldPosition;
+  }
+  #pragma unroll_loop_end
+  #endif
+#endif
+`;
+
+/**
+ * three's <lights_fragment_begin> with its point and spot light loops replaced by GRASS_LIGHTS_LOOP (directional,
+ * hemisphere, probes and IBL set-up unchanged). Returns null if three's chunk layout is not recognised.
+ */
+function lightsFragmentBegin(): string | null {
+  const src = THREE.ShaderChunk.lights_fragment_begin;
+  const a = src.indexOf('#if ( NUM_POINT_LIGHTS > 0 ) && defined( RE_Direct )');
+  const b = src.indexOf('#if ( NUM_SUN_LIGHTS > 0 ) && defined( RE_Direct )');
+  const c = src.indexOf('#if ( NUM_SPOT_LIGHTS > 0 ) && defined( RE_Direct )');
+  if (a < 0 || b < 0 || c < a || c > b) return null;
+  return src.slice(0, a) + GRASS_LIGHTS_LOOP + '\n' + src.slice(b);
+}
+
+export function createGrassMaterial(
+  uniforms: GrassUniforms,
+  ground: GroundUniforms,
+  lights: GrassLightUniforms,
+): THREE.MeshStandardMaterial {
   const mat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
     roughness: 0.5,
@@ -481,8 +547,14 @@ export function createGrassMaterial(uniforms: GrassUniforms, ground: GroundUnifo
     side: THREE.DoubleSide,
   });
   mat.name = 'grass-blades';
+  const chunk = lightsFragmentBegin();
+  if (!chunk) console.warn("[grass] unrecognised three lights chunk: blades use three's light loops");
+  // userData.threeLights = true (+ needsUpdate) switches back to three's own light loops (A/B debugging)
+  mat.userData.threeLights = false;
+  const useOwn = () => !!chunk && !mat.userData.threeLights;
   mat.onBeforeCompile = (shader) => {
-    Object.assign(shader.uniforms, ground, uniforms);
+    const lightsBegin = useOwn() ? chunk : null;
+    Object.assign(shader.uniforms, ground, uniforms, lights);
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', `#include <common>\n${VERT_PARS}`)
       .replace('#include <beginnormal_vertex>', VERT_MAIN)
@@ -497,7 +569,13 @@ export function createGrassMaterial(uniforms: GrassUniforms, ground: GroundUnifo
         '#include <lights_fragment_end>',
         '#include <lights_fragment_end>\nreflectedLight.indirectSpecular *= vGrassA.z;',
       );
+    if (lightsBegin) {
+      shader.vertexShader = shader.vertexShader.replace('#include <shadowmap_vertex>', SHADOWMAP_VERTEX_DIR_ONLY);
+      shader.fragmentShader = shader.fragmentShader
+        .replace('#include <shadowmap_pars_fragment>', `#include <shadowmap_pars_fragment>\n${GRASS_LIGHTS_PARS}`)
+        .replace('#include <lights_fragment_begin>', lightsBegin);
+    }
   };
-  mat.customProgramCacheKey = () => 'grass-blades-v2';
+  mat.customProgramCacheKey = () => (useOwn() ? 'grass-blades-v3' : 'grass-blades-v3-three-lights');
   return mat;
 }

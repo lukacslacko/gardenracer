@@ -10,7 +10,8 @@
 //   * All per-blade work happens in the vertex shader (grassShader.ts): position from a hashed R2 pattern
 //     (stable in world space), ground height / cover / flattening from GroundTextures, static lawn character
 //     from grassMask.ts, wind, car push, LOD fade.
-//   * Shading is three's MeshStandardMaterial (all lights, shadows, IBL, fog) + translucency & root AO.
+//   * Shading is three's MeshStandardMaterial (sun/moon + shadow, hemisphere, IBL, fog) + translucency & root AO;
+//     lamp / headlight spots come through a cheaper culled loop with one-tap shadows (grassLights.ts).
 import * as THREE from 'three';
 import type { QualitySettings } from '../core/config';
 import { WORLD } from '../core/config';
@@ -20,6 +21,7 @@ import { DEFAULT_SPEC, type VehicleSpec } from '../vehicle/VehicleSpec';
 import type { GroundSim } from './GroundSim';
 import type { GroundTextures } from './GroundTextures';
 import { buildBladePatch, GRASS_TILE } from './grassGeometry';
+import { GrassLights } from './grassLights';
 import { buildGrassMask } from './grassMask';
 import { createGrassMaterial, createGrassUniforms, type GrassUniforms } from './grassShader';
 import { createGrassTerrainUniforms, type GrassTerrainUniforms } from './grassTerrain';
@@ -65,6 +67,8 @@ export class Grass {
   readonly terrainUniforms: GrassTerrainUniforms = createGrassTerrainUniforms();
   /** wind: unit direction (x, z) and strength 0..1; animate with setWind() */
   readonly wind = { x: 0.8, z: 0.6, strength: 0.5, auto: true };
+  /** the blades' own local-light path (lamp / headlight spots, see grassLights.ts) */
+  readonly lights = new GrassLights();
 
   private readonly buckets: Bucket[] = [];
   private readonly material: THREE.MeshStandardMaterial | null = null;
@@ -131,7 +135,9 @@ export class Grass {
     const mask = buildGrassMask();
     const uniforms = createGrassUniforms(mask.texture, mask.xform);
     this.uniforms = uniforms;
-    this.material = createGrassMaterial(uniforms, textures.uniforms);
+    this.material = createGrassMaterial(uniforms, textures.uniforms, this.lights.uniforms);
+    // local lights (lamps, headlights) are copied at render time: after this frame's world matrices and shadow maps
+    this.material.onBeforeRender = (renderer, sc, camera) => this.lights.update(renderer, sc, camera);
 
     // LOD buckets by distance of the tile's nearest point; fewer segments and blades further out
     const D0 = this.settings.fullDensityRadius;
