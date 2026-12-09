@@ -273,7 +273,7 @@ export function makeCarMaterials(
 }
 
 /** Translucent bluish holographic replay ghost: fresnel rim, scanlines, additive, no depth write. */
-export function makeGhostMaterial(strength = 1, time = { value: 0 }): THREE.MeshBasicMaterial {
+export function makeGhostMaterial(strength = 1, time = { value: 0 }, gain = { value: 1 }): THREE.MeshBasicMaterial {
   const mat = new THREE.MeshBasicMaterial({
     color: 0x58c8ff,
     transparent: true,
@@ -285,6 +285,7 @@ export function makeGhostMaterial(strength = 1, time = { value: 0 }): THREE.Mesh
   });
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uGhostTime = time;
+    shader.uniforms.uGhostGain = gain;
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', '#include <common>\nvarying vec3 vGN;\nvarying vec3 vGV;\nvarying float vGY;')
       .replace(
@@ -299,19 +300,20 @@ export function makeGhostMaterial(strength = 1, time = { value: 0 }): THREE.Mesh
   vGY = transformed.y;`,
       );
     shader.fragmentShader = shader.fragmentShader
-      .replace('#include <common>', '#include <common>\nuniform float uGhostTime;\nvarying vec3 vGN;\nvarying vec3 vGV;\nvarying float vGY;')
+      .replace('#include <common>', '#include <common>\nuniform float uGhostTime;\nuniform float uGhostGain;\nvarying vec3 vGN;\nvarying vec3 vGV;\nvarying float vGY;')
       .replace(
         '#include <opaque_fragment>',
         `vec3 gn = normalize( vGN );
   float fr = 1.0 - abs( dot( gn, normalize( vGV ) ) );
   fr = fr * fr;
   float scan = 0.75 + 0.25 * sin( vGY * 1400.0 - uGhostTime * 7.0 );
-  outgoingLight = diffuseColor.rgb * ( 0.012 + 0.42 * fr ) * scan * ${strength.toFixed(3)};
+  outgoingLight = diffuseColor.rgb * ( 0.012 + 0.42 * fr ) * scan * ${strength.toFixed(3)} * uGhostGain;
   diffuseColor.a = 1.0;
 #include <opaque_fragment>`,
       );
   };
   mat.customProgramCacheKey = () => `car-ghost-${strength.toFixed(3)}`;
-  (mat.userData as { time: { value: number } }).time = time;
+  (mat.userData as { time: { value: number }; gain: { value: number } }).time = time;
+  (mat.userData as { time: { value: number }; gain: { value: number } }).gain = gain;
   return mat;
 }

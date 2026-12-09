@@ -158,14 +158,16 @@ export class CarModel {
 
     if (this.ghost) {
       const gm = makeGhostMaterial(1);
-      const time = (gm.userData as { time: { value: number } }).time;
-      const gp = makeGhostMaterial(0.55, time);
+      const { time, gain } = gm.userData as { time: { value: number }; gain: { value: number } };
+      const gp = makeGhostMaterial(0.55, time, gain);
       add(shared.uber, gp, false, false, 'ghost-parts', 2);
       add(shared.tyre, gp, false, false, 'ghost-tyres', 2);
       add(this.springs.geometry, gp, false, false, 'ghost-springs', 2);
       const sh = add(shared.shell, gm, false, false, 'ghost-shell', 2);
-      sh.onBeforeRender = () => {
+      sh.onBeforeRender = (renderer) => {
         time.value = performance.now() / 1000;
+        // additive light: keep the hologram equally readable under the bright-day and the night exposure
+        gain.value = Math.pow(Math.max(renderer.toneMappingExposure, 0.25), -0.75);
       };
     } else {
       const tex = getTextures(opts.quality);
@@ -309,8 +311,8 @@ export class CarModel {
     if (this.tailGlow) this.tailGlow.intensity = TAIL_CD * dark * (this.tailLevel * 0.1 + this.brakeLevel * 0.4 + this.reverseLevel * 0.12);
     const lv = this.mats!.ledLevels.value;
     lv.x = head * HEADLIGHT.lens;
-    lv.y = this.tailLevel * 2.2 + this.brakeLevel * 9;
-    lv.z = this.reverseLevel * 9;
+    lv.y = this.tailLevel * 1.8 + this.brakeLevel * 5;
+    lv.z = this.reverseLevel * 7;
     lv.w = 1.2 + 0.8 * Math.max(0, Math.sin(this.time * 3.2));
     this.mats!.ledLevels2.value.x = 0.25 + head * 0.9;
     const tb = this.mats!.tyreBlur.value;

@@ -21,7 +21,7 @@ export const LOOK = {
   blue: { color: '#2b63ff', rough: 0.26, metal: 0.88 },
   blueDark: { color: '#1b3aa8', rough: 0.3, metal: 0.88 },
   orangeAno: { color: '#ff6619', rough: 0.3, metal: 0.85 },
-  steel: { color: '#d3d7dd', rough: 0.2, metal: 1 },
+  steel: { color: '#d3d7dd', rough: 0.3, metal: 1 },
   chrome: { color: '#f3f5f8', rough: 0.05, metal: 1 },
   blackSteel: { color: '#2b2e33', rough: 0.32, metal: 1 },
   plastic: { color: '#161719', rough: 0.55, metal: 0 },
