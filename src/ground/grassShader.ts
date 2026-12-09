@@ -31,7 +31,7 @@ export interface GrassUniforms {
   uCamPos: THREE.IUniform<THREE.Vector3>;
   /** world size of one pixel per metre of distance */
   uPixelAngle: THREE.IUniform<number>;
-  /** x full-density radius D0, y density falloff exponent, z max range, w unused */
+  /** x full-density radius D0, y density falloff exponent, z max range, w LOD distance scale (telephoto zoom, <= 1) */
   uLod: THREE.IUniform<THREE.Vector4>;
   /** x min height, y max height, z base width, w root jitter amplitude (m) */
   uBlade: THREE.IUniform<THREE.Vector4>;
@@ -69,7 +69,7 @@ export function createGrassUniforms(mask: THREE.Texture, maskXform: THREE.Vector
     uTime: { value: 0 },
     uCamPos: { value: new THREE.Vector3() },
     uPixelAngle: { value: 0.001 },
-    uLod: { value: new THREE.Vector4(2.5, 1.4, 20, 0) },
+    uLod: { value: new THREE.Vector4(2.5, 1.4, 20, 1) },
     uBlade: { value: new THREE.Vector4(0.03, 0.065, 0.004, 0.004) },
     uWind: { value: new THREE.Vector4(0.8, 0.6, 0.08, 0) },
     uWindOfs: { value: new THREE.Vector2() },
@@ -177,13 +177,14 @@ const VERT_MAIN = /* glsl */ `
   float gDh = length(gFromCam);
   // the 3D distance below is >= gDh, so blades whose rank is above the density at gDh are gone anyway:
   // reject them before any texture fetch (the LOD buckets over-provision blades by up to ~40 %)
-  if (gDh > uLod.z || gRank >= min(1.0, pow(uLod.x / max(gDh, 0.01), uLod.y))) {
+  // (density follows the on-screen size: uLod.w < 1 scales the distance down for zoomed-in cameras)
+  if (gDh > uLod.z || gRank >= min(1.0, pow(uLod.x / max(gDh * uLod.w, 0.01), uLod.y))) {
     gl_Position = vec4(0.0, 0.0, -2.0, 1.0); return;
   }
   float gGround = groundHeight(gRoot);
   float gD = length(vec3(gFromCam.x, gGround - uCamPos.y, gFromCam.y));
   // LOD: blades of rank above the local density shrink away smoothly
-  float gDens = min(1.0, pow(uLod.x / max(gD, 0.01), uLod.y));
+  float gDens = min(1.0, pow(uLod.x / max(gD * uLod.w, 0.01), uLod.y));
   float gFade = (1.0 - smoothstep(gDens * 0.72, gDens, gRank)) * (1.0 - smoothstep(uLod.z * 0.62, uLod.z, gD));
   if (gFade <= 0.002) { gl_Position = vec4(0.0, 0.0, -2.0, 1.0); return; }
 
