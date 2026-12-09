@@ -27,6 +27,9 @@ import { buildGrassMask } from './grassMask';
 import { createGrassMaterial, createGrassUniforms, type GrassUniforms } from './grassShader';
 import { createGrassTerrainUniforms, type GrassTerrainUniforms } from './grassTerrain';
 
+/** tan of half the field of view below which the blade LOD follows the zoom (fov 50 deg) */
+const ZOOM_LOD_TAN = Math.tan((25 * Math.PI) / 180);
+
 interface Bucket {
   /** tiles whose nearest point is closer than this (m) */
   maxDist: number;
@@ -223,7 +226,7 @@ export class Grass {
       const hPx = Math.max(240, window.innerHeight * Math.min(window.devicePixelRatio || 1, this.pixelRatioCap));
       const tanHalf = Math.tan(THREE.MathUtils.degToRad(pc.fov) * 0.5) / pc.zoom;
       pixAngle = (2 * tanHalf) / hPx;
-      lodScale = Math.min(1, Math.max(1 / Math.max(1, s.zoomDensity), tanHalf / Math.tan(THREE.MathUtils.degToRad(25))));
+      lodScale = Math.min(1, Math.max(1 / Math.max(1, s.zoomDensity), tanHalf / ZOOM_LOD_TAN));
     }
     u.uPixelAngle.value = pixAngle;
     u.uLod.value.set(s.fullDensityRadius, s.falloff, s.range, lodScale);
