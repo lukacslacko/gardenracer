@@ -387,7 +387,23 @@ function drawCell(p: Painter, id: number): void {
       // a couple of leaves at the base
       for (let k = 0; k < 3; k++) leaf(p, S / 2 + (k - 1) * 60, 20, (k - 1) * 0.9, 170, serrated(0.5, 12, 0.06), { h: 92, s: 0.45, l: 0.3, dh: 8, dl: 0.06 }, true);
       const cx = S / 2, cy = 300;
-      for (let i = 0; i < 220; i++) {
+      // a solid, shaded dome under the florets: no see-through holes in the head, depth between the florets
+      {
+        c.save();
+        c.beginPath();
+        c.arc(cx, cy, 150, 0, Math.PI * 2);
+        if (p.alpha) {
+          c.fillStyle = '#fff';
+        } else {
+          const gr = c.createRadialGradient(cx - 30, cy + 40, 10, cx, cy, 155);
+          gr.addColorStop(0, blue ? hsl(228, 0.5, 0.5) : hsl(335, 0.48, 0.58));
+          gr.addColorStop(1, blue ? hsl(232, 0.45, 0.26) : hsl(330, 0.4, 0.34));
+          c.fillStyle = gr;
+        }
+        c.fill();
+        c.restore();
+      }
+      for (let i = 0; i < 300; i++) {
         const a = r() * Math.PI * 2;
         const d = Math.sqrt(r()) * 175;
         const x = cx + Math.cos(a) * d, y = cy + Math.sin(a) * d * 0.95;
@@ -396,7 +412,7 @@ function drawCell(p: Painter, id: number): void {
           ? { h: 225 + r() * 35, s: 0.45 + r() * 0.15, l: (0.62 + r() * 0.12) * shade, dh: 8, dl: 0.05 }
           : { h: 330 + r() * 20, s: 0.5, l: (0.68 + r() * 0.1) * shade, dh: 6, dl: 0.05 };
         const rot = r() * Math.PI;
-        for (let k = 0; k < 4; k++) leaf(p, x, y, rot + (k * Math.PI) / 2, 15 + r() * 6, ovate(0.75, 0.6), st, false);
+        for (let k = 0; k < 4; k++) leaf(p, x, y, rot + (k * Math.PI) / 2, 17 + r() * 7, ovate(0.75, 0.6), st, false);
       }
       break;
     }

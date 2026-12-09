@@ -129,6 +129,15 @@ export function buildFence(out: FenceBuild, ground: HeightSource, atlas: LeafAtl
         W.setColor(baseCol, 0.62);
         W.box(railFrame(gx, gyMid + 0.04, gz, tx, tz), 0.17, span, 0.022, uvU, uvV, r(), r());
       }
+      // close-board backing between the boards and the rails: the panel is opaque (lit windows behind the fence
+      // never shine through the joints), the joints read as dark shadow lines
+      {
+        const [qx, qz] = at(mid, 0.027);
+        const qBot = Math.min(ground.heightAt(...at(s0, 0.027)), ground.heightAt(...at(s1, 0.027))) - 0.03;
+        const qTop = gyMid + f.height - 0.02;
+        W.setColor(railCol, 0.42);
+        W.box(railFrame(qx, (qTop + qBot) / 2, qz, tx, tz), qTop - qBot, span + 0.02, 0.012, uvU, uvV, r(), r());
+      }
       // boards
       const nb = Math.max(1, Math.round(span / PITCH));
       const pitch = span / nb;
@@ -136,8 +145,9 @@ export function buildFence(out: FenceBuild, ground: HeightSource, atlas: LeafAtl
         const s = s0 + pitch * (b + 0.5);
         const [bx, bz] = at(s, 0.012);
         const gy = ground.heightAt(bx, bz);
-        const w = pitch - 0.008 - r() * 0.006;
-        const top = gy + f.height - 0.03 + (r() - 0.5) * 0.02;
+        const w = pitch - 0.003 - r() * 0.004;
+        // boards run up into the capping strip (no light gap under it)
+        const top = gy + f.height - 0.018 + (r() - 0.5) * 0.008;
         const bot = gy + 0.02;
         const replaced = r() < 0.035;
         const tone = replaced ? 1.25 : 0.82 + r() * 0.3;
@@ -174,6 +184,14 @@ export function buildFence(out: FenceBuild, ground: HeightSource, atlas: LeafAtl
           const [bx, bz] = at(s, 0.01);
           W.setColor(gateCol, 0.92 + r() * 0.12);
           W.box(frame(bx, bottom + height / 2, bz, tx, tz), bw - 0.003, height, 0.02, uvU, uvV, r(), r());
+        }
+        // the tongues: a dark strip behind the joints (and lapping over the meeting / hanging gaps) so the gate is
+        // as opaque as the panels
+        {
+          const lap = 0.014;
+          const [qx, qz] = at(lmid, 0.024 + leafI * 0.004);
+          W.setColor(gateCol, 0.4);
+          W.box(frame(qx, bottom + height / 2, qz, tx, tz), leafW + 2 * lap, height - 0.01, 0.004, uvU, uvV, r(), r());
         }
         // ledges and braces on the garden side
         const [ix, iz] = at(lmid, -0.012);

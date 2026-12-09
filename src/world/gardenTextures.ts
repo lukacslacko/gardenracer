@@ -271,27 +271,68 @@ float surf(vec2 uv, out vec3 col) {
   return brick * 0.8 + sp * 0.05 + sp2 * 0.05;
 }`;
 
-/** dense small-leaved hedge surface (privet / yew / leylandii look). uv: 0.6 m square */
+/**
+ * Dense small-leaved hedge / clipped shrub surface (privet, box, yew): several overlapping layers of scattered
+ * pointed leaves at random angles, each a little dome with a midrib, over a dark twiggy interior. Reads as a mass
+ * of individual leaves (not bumps) both in colour and in the normal map. uv: 0.6 m square (leaves ~2-3.5 cm).
+ */
 const HEDGE = /* glsl */ `
+// one layer of scattered leaves: height of the topmost leaf over this texel (-1 = none); lid = leaf id, lt = along
+float leafLayer(vec2 p, vec2 per, float seed, float len, inout float lid, inout float lt) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  float best = -1.0;
+  for (int y = -1; y <= 1; y++)
+    for (int x = -1; x <= 1; x++) {
+      vec2 g = vec2(float(x), float(y));
+      vec2 c = mod(i + g, per);
+      vec2 o = hash22(c + seed);
+      float a = hash12(c + seed + 3.7) * 6.2831853;
+      vec2 d = f - (g + o);
+      float ca = cos(a), sa = sin(a);
+      vec2 q = vec2(ca * d.x + sa * d.y, -sa * d.x + ca * d.y);
+      float hr = hash12(c + seed + 9.1);
+      float L = len * (0.8 + 0.4 * hr);
+      float t = q.x / L;
+      if (abs(t) >= 1.0) continue;
+      // pointed leaf: widest a little behind the middle, tapering to the tip
+      float wAt = L * 0.4 * sqrt(1.0 - t * t) * (1.0 - 0.3 * t);
+      float e = abs(q.y) / max(wAt, 1e-4);
+      if (e >= 1.0) continue;
+      float tilt = (hash12(c + seed + 5.3) - 0.5) * 0.5;
+      float hgt = 0.3 * sqrt(1.0 - t * t) * (1.0 - e * e) + tilt * t - 0.05 * (1.0 - smoothstep(0.0, 0.16, e));
+      if (hgt > best) { best = hgt; lid = hash12(c + seed + 1.3); lt = t; }
+    }
+  return best;
+}
 float surf(vec2 uv, out vec3 col) {
-  vec3 v1 = voronoi(uv * 22.0, vec2(22.0));
-  vec3 v2 = voronoi(uv * 30.0 + 0.37, vec2(30.0));
-  vec3 v3 = voronoi(uv * 14.0 + 0.71, vec2(14.0));
-  float d1 = 1.0 - v1.x * 1.5 + v1.z * 0.25;
-  float d2 = 1.0 - v2.x * 1.7 + v2.z * 0.25 + 0.05;
-  float d3 = 1.0 - v3.x * 1.25 + v3.z * 0.2 - 0.1;
-  float h = max(max(d1, d2), d3);
-  float id = d1 >= d2 && d1 >= d3 ? v1.z : (d2 >= d3 ? v2.z : v3.z);
-  float lit = smoothstep(-0.2, 0.9, h);
-  vec3 dark = srgbToLinear(vec3(0.04, 0.08, 0.03));
-  vec3 g1 = srgbToLinear(vec3(0.16, 0.27, 0.08));
-  vec3 g2 = srgbToLinear(vec3(0.30, 0.42, 0.14));
-  vec3 c = mix(g1, g2, id) * (0.75 + 0.35 * fract(id * 7.13));
-  c = mix(dark, c, lit);
+  float h = -0.75 + 0.12 * fbm(uv * 12.0, vec2(12.0), 3);
+  float id = 0.0, lt = 0.0, layer = -1.0;
+  for (int k = 0; k < 4; k++) {
+    float fk = float(k);
+    float per = k == 0 ? 20.0 : (k == 1 ? 26.0 : (k == 2 ? 30.0 : 24.0));
+    float lid = 0.0, llt = 0.0;
+    float lh = leafLayer(uv * per + fk * 0.37, vec2(per), 11.0 * fk + 2.0, 0.85, lid, llt);
+    if (lh < -0.5) continue;
+    lh += fk * 0.22 - 0.35;
+    if (lh > h) { h = lh; id = lid; lt = llt; layer = fk; }
+  }
+  float leafy = layer < 0.0 ? 0.0 : 1.0;
+  // deeper layers sit in the shade of the outer ones
+  float depth = leafy * (0.55 + 0.15 * layer);
+  vec3 dark = srgbToLinear(vec3(0.05, 0.07, 0.03));
+  vec3 g1 = srgbToLinear(vec3(0.13, 0.24, 0.07));
+  vec3 g2 = srgbToLinear(vec3(0.28, 0.40, 0.12));
+  vec3 g3 = srgbToLinear(vec3(0.40, 0.48, 0.16));
+  vec3 c = mix(g1, g2, id);
+  c = mix(c, g3, smoothstep(0.86, 0.98, id) * 0.8);
+  c *= 0.85 + 0.25 * smoothstep(-0.8, 0.9, lt);
+  c = mix(dark, c, depth);
   col = c;
-  gRough = 0.6;
-  gAO = lit;
-  return h * 0.8;
+  // small leaves at every angle scatter the highlight: no coherent sheen over a clipped surface
+  gRough = mix(0.95, 0.8 + 0.12 * id, leafy);
+  gAO = mix(0.35, 0.65 + 0.12 * layer, leafy);
+  return h * 0.6;
 }`;
 
 /** painted render / plaster. uv: 2 m square */
