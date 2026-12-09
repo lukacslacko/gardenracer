@@ -112,6 +112,11 @@ export interface FootprintQuery {
   fx: number; fy: number; fz: number;
   ax: number; ay: number; az: number;
   radius: number; width: number; kRow: number; prog: number; crown: number; hold: number;
+  /**
+   * Strength of rut walls / berms here: the most the contact normal may lean sideways (along the axle) relative to
+   * the ground's slope across the whole footprint, as a fraction of the normal force (see FOOTPRINT.wallCap*).
+   */
+  wallCap: number;
 }
 
 export function makeFootprintQuery(): FootprintQuery {
@@ -119,7 +124,7 @@ export function makeFootprintQuery(): FootprintQuery {
   const v = 0.5;
   return {
     cx: v, cy: v, cz: v, ux: v, uy: v, uz: v, fx: v, fy: v, fz: v, ax: v, ay: v, az: v,
-    radius: v, width: v, kRow: v, prog: v, crown: v, hold: v,
+    radius: v, width: v, kRow: v, prog: v, crown: v, hold: v, wallCap: v,
   };
 }
 
@@ -143,10 +148,12 @@ export interface FootprintContact {
   maxPen: number;
   /** samples in contact */
   count: number;
+  /** sideways normal lean removed by the wall strength cap (debug) */
+  capped: number;
 }
 
 export function makeFootprintContact(): FootprintContact {
-  return { fx: 0, fy: 0, fz: 0, sum: 0, nx: 0, ny: 1, nz: 0, px: 0, py: 0, pz: 0, maxPen: 0, count: 0 };
+  return { fx: 0, fy: 0, fz: 0, sum: 0, nx: 0, ny: 1, nz: 0, px: 0, py: 0, pz: 0, maxPen: 0, count: 0, capped: 0 };
 }
 
 /** Footprint layout: offsets across the width (fraction of width) and along the rolling direction (fraction of r). */
@@ -171,8 +178,16 @@ const LONG = [-0.95, -0.8, -0.58, -0.3, 0, 0.3, 0.58, 0.8, 0.95];
  * drift, a slide across someone else's rut) shears / bulldozes it instead of being held by it, so the extra wall gain
  * fades with the wheel's sideways speed: hold = 1 / (1 + (v / slideFade)^2) (see sampleFootprint's wallHold). Without
  * this the rear tyres ride the front tyres' fresh 1-3 mm tracks like rails and a car on fresh dirt cannot slide.
+ *
+ * wallCapFirm / wallCapLoose: wall strength (see FootprintQuery.wallCap and the end of sampleFootprint) on packed soil
+ * or turf vs on loose soil (>= 25 mm) or a gravel layer; VehiclePhysics blends them by the looseness under and beside
+ * the tyre (where its berms are). capSpan: half-width (m) of the ground slope the wall lean is measured against (wider
+ * than a groove plus its berms).
  */
-export const FOOTPRINT = { normalSpan: GRID.cell * 0.5, wallGain: 2.8, wallSlope: 0.5, refSpan: 0.06, slideFade: 0.35 };
+export const FOOTPRINT = {
+  normalSpan: GRID.cell * 0.5, wallGain: 2.8, wallSlope: 0.5, refSpan: 0.06, slideFade: 0.35,
+  wallCapFirm: 1.0, wallCapLoose: 0.2, capSpan: 0.12,
+};
 
 /** Share (0..1) of the sub-grid rut wall gain that still holds a wheel moving sideways at `vSide` m/s. */
 export function wallHold(vSide: number): number {
@@ -188,6 +203,7 @@ export function sampleFootprint(H: Float32Array, q: FootprintQuery, out: Footpri
   out.px = out.py = out.pz = 0;
   out.maxPen = 0;
   out.count = 0;
+  out.capped = 0;
   const cx = q.cx, cy = q.cy, cz = q.cz;
   const ux = q.ux, uy = q.uy, uz = q.uz;
   const fx = q.fx, fy = q.fy, fz = q.fz;
@@ -294,6 +310,38 @@ export function sampleFootprint(H: Float32Array, q: FootprintQuery, out: Footpri
       out.nx = 0;
       out.ny = 1;
       out.nz = 0;
+    }
+    // Rut walls and berms are soil, not rock: the sideways lean of the contact normal beyond the ground's slope across
+    // the footprint (what a wall / berm adds) is limited by the wall's strength. Loose gravel or soil pushed up by
+    // the tyres yields long before it could hold a tyre with a sideways force near the load (that rigid-wall push
+    // made the rear tyres ride the front tyres' gravel grooves like rails and tripped slides on rutted ground).
+    if (ahl > 0.5) {
+      const hx = ax / ahl, hz = az / ahl;
+      const qx = cx - ux * radius, qz = cz - uz * radius;
+      const d = FOOTPRINT.capSpan;
+      HQ[2] = 0;
+      HQ[0] = qx + hx * d;
+      HQ[1] = qz + hz * d;
+      heightQ(H);
+      const hp = HQ[3];
+      HQ[0] = qx - hx * d;
+      HQ[1] = qz - hz * d;
+      heightQ(H);
+      const wideSlope = (hp - HQ[3]) / (2 * d);
+      const nRef = -wideSlope / Math.sqrt(1 + wideSlope * wideSlope);
+      const ex = out.nx * hx + out.nz * hz - nRef;
+      const cap = q.wallCap;
+      if (ex > cap || ex < -cap) {
+        const shift = ex > 0 ? ex - cap : ex + cap;
+        let nx = out.nx - hx * shift, nz = out.nz - hz * shift;
+        const ny = out.ny;
+        const il = 1 / Math.sqrt(nx * nx + ny * ny + nz * nz);
+        nx *= il;
+        out.nx = nx;
+        out.ny = ny * il;
+        out.nz = nz * il;
+        out.capped = shift;
+      } else out.capped = 0;
     }
   }
   return out;

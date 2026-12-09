@@ -6,7 +6,9 @@
 //    whose footprint (4 x 9 samples) is pressed into the live heightfield along the local ground normals (rut walls
 //    and berms push the tyre: worn tracks steer the car; leading samples hitting a step slow it; rut walls narrower
 //    than the 2 cm grid can resolve are steepened laterally, see FOOTPRINT in physicsTerrain.ts), progressive
-//    radial tyre compliance.
+//    radial tyre compliance. Walls are soil: a tyre sliding sideways bulldozes them (the sub-grid steepening fades
+//    with its sideways speed) and loose berms / gravel grooves yield (wall strength cap by looseness).
+//  * Hot loop is allocation-free: no double crosses a call the JIT may not inline (boxing), see HQ / FootprintQuery.
 //  * Transient combined-slip tyre model (physicsTire.ts) with stiction at standstill; surface mu / rolling
 //    resistance / softness / water from GroundSim.sample(); bore torque; wading & mud ploughing drag; slip-sinkage
 //    lateral bite of a spinning tyre on diggable ground (power slides instead of pirouettes on turf).
@@ -101,6 +103,8 @@ interface WheelSim {
   mud: number;
   /** 0..1 how deep a spinning tyre digs in here (slip-sinkage lateral grip) */
   dig: number;
+  /** rut wall / berm strength here (FootprintQuery.wallCap) */
+  wallCap: number;
 }
 
 export interface WheelDebug {
@@ -229,7 +233,7 @@ export class VehiclePhysics {
         driveT: 0, brakeT: 0, px: 0, py: 0, pz: 0, nx: 0, ny: 1, nz: 0, fwdX: 0, fwdZ: -1,
         aggN: 0, aggLoad: 0, aggSlipLong: 0, aggSlipLat: 0, aggSpeed: 0, firstX: 0, firstZ: 0, lastX: 0, lastZ: 0,
         chainX: 0, chainZ: 0, chainValid: false, touchdown: 0, bottomOut: 0,
-        mu: 0.8, rr: 0.03, slide: t.slideRatio, soft: 0, water: 0, mud: 0, dig: 0,
+        mu: 0.8, rr: 0.03, slide: t.slideRatio, soft: 0, water: 0, mud: 0, dig: 0, wallCap: FOOTPRINT.wallCapFirm,
       });
     }
     this.state = {
@@ -492,6 +496,25 @@ export class VehiclePhysics {
     w.mud = Math.min(0.02, Math.max(0, surf.loose) * surf.wetness * surf.wetness * (0.5 + w.soft));
     // spinning knobs dig into turf, loose soil, gravel and mud; packed dirt resists
     w.dig = saturate(0.05 + 0.7 * w.soft + 25 * Math.max(0, surf.loose) + 0.25 * surf.grass);
+    // rut walls and berms: packed soil and turf hold the tyre, heaps of loose soil / gravel yield. The berms lie
+    // beside the tyre (material it pushed aside): looseness is the largest under and ~8 cm either side of it.
+    let looseness = this.looseness(surf.gravel, surf.loose);
+    const R = this.body.R;
+    const g = this.ground;
+    for (let s = -1; s <= 1; s += 2) {
+      const bx = x + R[0] * 0.08 * s, bz = z + R[6] * 0.08 * s;
+      const l = this.looseness(g.sampleField(g.gravel, bx, bz), g.sampleField(g.loose, bx, bz));
+      if (l > looseness) looseness = l;
+    }
+    w.wallCap = FOOTPRINT.wallCapFirm + (FOOTPRINT.wallCapLoose - FOOTPRINT.wallCapFirm) * looseness;
+  }
+
+  /** 0..1 how loose (yielding) heaped ground material is: a gravel layer or >= 25 mm of loose soil = 1. */
+  private looseness(gravel: number, loose: number): number {
+    let gw = (gravel - 0.003) / 0.017;
+    gw = gw < 0 ? 0 : gw > 1 ? 1 : gw * gw * (3 - 2 * gw);
+    const lw = 40 * (loose > 0 ? loose : 0);
+    return gw > lw ? gw : lw > 1 ? 1 : lw;
   }
 
   private substep(h: number, H: Float32Array): void {
@@ -631,6 +654,7 @@ export class VehiclePhysics {
       q.prog = sp.tire.radialProgressive;
       q.crown = sp.tire.crown;
       q.hold = 1 / (1 + vSide * vSide); // wallHold()
+      q.wallCap = ws.wallCap;
       sampleFootprint(H, q, fp);
       contact = fp.count > 0;
     } else fp.count = 0;

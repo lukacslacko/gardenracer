@@ -10,6 +10,10 @@
 // Driving feel (QA round 1): driftHold* / driftKeys* (counter-steer holds a power slide, analogue / keyboard driver),
 // launch* (keyboard full lock while pulling away: slide, not spin), handbrake* (handbrake turn), jumpLift (lift-off /
 // throttle / brake at take-off), coast (ESC drag brake on lift-off). *Dirt = the garden's authored dirt patch.
+// QA round 2: the feel suites run with the ground coupled like the game (TEST_OPTIONS.coupled, fresh patch per
+// sub-run; TEST_OPTIONS.fresh = false drives every sub-run over the previous ones' ruts), keyboard drivers get the
+// game's throttle ramp + traction assist (KbThrottle, TEST_OPTIONS.assist), open-ground scenarios move the obstacles
+// away; dirtRoost = wheelspin launch / hard stop on the authored dirt patch must throw dirt (GroundSim ejecta).
 import * as THREE from 'three';
 import { TICK_DT } from '../core/config';
 import { bus } from '../core/events';
