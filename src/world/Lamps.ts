@@ -11,6 +11,8 @@ import type { GardenTextures } from './gardenTextures';
 /** Peak luminous intensity of a lamp (candela). Tune together with the night exposure of the lighting module. */
 export const LAMP_CANDELA = 7;
 const BULB_Y = 1.45;
+/** height of the light shaft below the bulb */
+const CONE_H = 1.38;
 const WARM = srgb(0xffb46b);
 
 interface LampState {
@@ -59,6 +61,42 @@ void main() {
   float a = exp(-r2 * 5.0) * 0.35 + exp(-r2 * 30.0) * 1.2 + exp(-r2 * 160.0) * 3.0;
   a *= 1.0 - smoothstep(0.7, 1.0, r2);
   gl_FragColor = vec4(uColor * a * vI, 1.0);
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
+}`;
+
+// faint light shaft under each lantern (night mist): additive, soft edges, fades towards the ground
+const CONE_VERT = /* glsl */ `
+uniform vec4 uLamp[6];
+attribute float aLamp;
+varying float vI;
+varying float vH;
+varying vec3 vN;
+varying vec3 vV;
+void main() {
+  vec4 L = uLamp[int(aLamp + 0.5)];
+  vec3 wp = position + L.xyz;
+  vH = clamp(-position.y / ${CONE_H.toFixed(3)}, 0.0, 1.0);
+  vI = L.w;
+  vN = normalize(normal);
+  vec4 mv = viewMatrix * vec4(wp, 1.0);
+  vV = normalize(cameraPosition - wp);
+  gl_Position = projectionMatrix * mv;
+}`;
+
+const CONE_FRAG = /* glsl */ `
+uniform vec3 uColor;
+uniform float uStrength;
+varying float vI;
+varying float vH;
+varying vec3 vN;
+varying vec3 vV;
+void main() {
+  float facing = abs(dot(normalize(vN), normalize(vV)));
+  float edge = facing * facing * facing;
+  float along = exp(-vH * 3.2) * smoothstep(0.0, 0.05, vH) * (1.0 - smoothstep(0.8, 1.0, vH));
+  float a = edge * along * vI * uStrength;
+  gl_FragColor = vec4(uColor * a, 1.0);
   #include <tonemapping_fragment>
   #include <colorspace_fragment>
 }`;
@@ -157,6 +195,29 @@ export class Lamps {
     halo.frustumCulled = false;
     halo.renderOrder = 5;
     this.root.add(halo);
+
+    // light shafts: one merged cone per lamp, positioned on the bulb in the vertex shader (follows the wobble)
+    const coneParts: THREE.BufferGeometry[] = [];
+    const coneIds: number[] = [];
+    for (let i = 0; i < n; i++) {
+      const cg = new THREE.CylinderGeometry(0.07, 1.25, CONE_H, 28, 1, true).toNonIndexed();
+      cg.translate(0, -CONE_H / 2 - 0.06, 0);
+      coneParts.push(cg);
+      for (let k = 0; k < cg.getAttribute('position').count; k++) coneIds.push(i);
+    }
+    const coneGeo = mergeSimple(coneParts);
+    for (const c of coneParts) c.dispose();
+    coneGeo.setAttribute('aLamp', new THREE.Float32BufferAttribute(coneIds, 1));
+    const coneMat = new THREE.ShaderMaterial({
+      vertexShader: CONE_VERT, fragmentShader: CONE_FRAG,
+      uniforms: { uLamp: this.haloU.uLamp, uColor: { value: WARM.clone() }, uStrength: { value: 0.03 } },
+      blending: THREE.AdditiveBlending, transparent: true, depthWrite: false, depthTest: true, side: THREE.DoubleSide,
+    });
+    const cones = new THREE.Mesh(coneGeo, coneMat);
+    cones.frustumCulled = false;
+    cones.renderOrder = 4;
+    cones.name = 'lampShafts';
+    this.root.add(cones);
   }
 
   /** Lamp hit by the car: wobble the post. */

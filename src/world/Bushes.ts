@@ -135,7 +135,7 @@ export function buildBush(o: Obstacle, out: BushOut, ground: HeightSource, atlas
   }
 }
 
-function addCard(
+export function addCard(
   g: GeoBuilder, _atlas: LeafAtlas, rect: [number, number, number, number],
   px: number, py: number, pz: number, outN: THREE.Vector3, size: number, r: () => number,
   col: THREE.Color, ao: number, hf: number, shake: number, flower = false,

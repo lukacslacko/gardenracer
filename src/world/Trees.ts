@@ -117,7 +117,7 @@ function species(kind: Species, height: number, canopy: number): SpeciesP {
         trunkLen: height * 0.98, trunkLean: 0.01, bark: 'rough', barkTint: srgb(0xd0a088), barkTex: [0.3, 0.6],
         levels: [
           { n: [1, 1], t0: 0, t1: 0, angle: [0, 0], len: [1, 1], radRatio: 1, segs: 14, radial: 10, gravity: 0, up: 0.02, wobble: 0.015, tip: 0.04 },
-          { n: [0, 0], t0: 0, t1: 0, angle: [96 * D, 112 * D], len: [1, 1], radRatio: 0.22, segs: 5, radial: 4, gravity: 0.09, up: 0.0, wobble: 0.05, tip: 0.2 },
+          { n: [0, 0], t0: 0, t1: 0, angle: [96 * D, 112 * D], len: [1, 1], radRatio: 0.22, segs: 5, radial: 4, gravity: 0.065, up: 0.012, wobble: 0.05, tip: 0.2 },
           { n: [7, 9], t0: 0.15, t1: 0.95, angle: [55 * D, 75 * D], len: [0.25, 0.4], radRatio: 0.5, segs: 2, radial: 3, gravity: 0.15, up: 0, wobble: 0.08, tip: 0.4,
             profile: (t) => 1.15 - 0.7 * t },
         ],
@@ -233,7 +233,9 @@ export class TreeGenerator {
     const dir = new THREE.Vector3(lean.x, 1, lean.z).normalize();
     const start = base.clone();
     start.y -= 0.15; // sink into the ground
-    this.grow(ctx, 0, start, dir, sp.trunkLen + 0.15, def.radius, 0, ctx.phase0);
+    // the flared, buttressed base (a few cm above the ground) must match the collision radius
+    const flareK = (1 + sp.flare * 0.6 * Math.exp(-0.03 / 0.09)) * (sp.flare > 0.2 ? 1.06 : 1);
+    this.grow(ctx, 0, start, dir, sp.trunkLen + 0.15, def.radius / flareK, 0, ctx.phase0);
     if (def.kind === 'spruce' || def.kind === 'conifer') this.whorls(ctx);
   }
 
@@ -332,14 +334,15 @@ export class TreeGenerator {
       const az0 = r() * Math.PI * 2;
       for (let k = 0; k < n; k++) {
         const az = az0 + (k / n) * Math.PI * 2 + (r() - 0.5) * 0.4;
-        const L = Math.max(0.25, def.canopy * Math.pow(1 - t, 0.95) * (0.82 + 0.3 * r()) + 0.12);
-        const dip = (100 + r() * 14 - t * 30) * D;
+        const L = Math.max(0.25, def.canopy * Math.pow(1 - t, 0.85) * (0.95 + 0.3 * r()) + 0.15);
+        const dip = (96 + r() * 12 - t * 26) * D;
         const cd = new THREE.Vector3(Math.cos(az) * Math.sin(dip), Math.cos(dip), Math.sin(az) * Math.sin(dip)).normalize();
         const trunkR = def.radius * (1 - t * 0.9);
         const st = new THREE.Vector3(def.x, def.y + y, def.z);
         this.grow(ctx, 1, st, cd, L, Math.max(0.012, trunkR * 0.32), 0.1 + t * 0.2, r());
       }
-      y += 0.26 + r() * 0.1;
+      // annual whorls: distinct tiers with see-through gaps between them
+      y += 0.33 + r() * 0.12;
       w++;
     }
   }
@@ -441,7 +444,8 @@ export class TreeGenerator {
     const v = 1 + (r() - 0.5) * 2 * sp.leafColorVar;
     const hueShift = (r() - 0.5) * sp.leafColorVar;
     const col = sp.leafColor;
-    const bright = def.kind === 'spruce' || def.kind === 'conifer' ? 1.45 : 1.2;
+    // conifers: fresh, lighter growth towards the branch tips
+    const bright = def.kind === 'spruce' || def.kind === 'conifer' ? 1.3 + 0.45 * t * (br.level === 1 ? 1 : 0.6) : 1.2;
     g.setColor([col.r * v * (1 + hueShift) * ao * bright, col.g * v * ao * bright, col.b * v * (1 - hueShift) * ao * bright]);
     g.setSway(Math.min(1, bend + 0.12), br.phase + r() * 0.15, def.shake, 0.6 + 0.4 * r());
     const rect = this.leafRect[sp.leafCell];

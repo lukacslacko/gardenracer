@@ -210,3 +210,31 @@ export function addConstSway(g: THREE.BufferGeometry, bend = 0, phase = 0, shake
   g.setAttribute('aSway', new THREE.BufferAttribute(a, 4));
   return g;
 }
+
+/** Merge vertices that share a position (keeps only the position attribute; returns a new indexed geometry). */
+export function weldPositions(g: THREE.BufferGeometry, eps = 1e-4): THREE.BufferGeometry {
+  const pos = g.getAttribute('position') as THREE.BufferAttribute;
+  const index = g.getIndex();
+  const map = new Map<string, number>();
+  const out: number[] = [];
+  const remap = new Uint32Array(pos.count);
+  const inv = 1 / eps;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
+    const key = `${Math.round(x * inv)},${Math.round(y * inv)},${Math.round(z * inv)}`;
+    let id = map.get(key);
+    if (id === undefined) {
+      id = out.length / 3;
+      map.set(key, id);
+      out.push(x, y, z);
+    }
+    remap[i] = id;
+  }
+  const idx: number[] = [];
+  if (index) for (let i = 0; i < index.count; i++) idx.push(remap[index.getX(i)]);
+  else for (let i = 0; i < pos.count; i++) idx.push(remap[i]);
+  const r = new THREE.BufferGeometry();
+  r.setAttribute('position', new THREE.Float32BufferAttribute(out, 3));
+  r.setIndex(idx);
+  return r;
+}

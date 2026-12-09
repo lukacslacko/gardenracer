@@ -3,8 +3,9 @@
 // treeline / rooftop silhouettes, so every camera direction looks like a real suburban place. Owner: garden agent.
 import * as THREE from 'three';
 import { rng } from '../core/math';
-import type { GeoBuilder } from './geoBuilder';
+import { weldPositions, type GeoBuilder } from './geoBuilder';
 import { srgb } from './gardenShared';
+import { addCard } from './Bushes';
 import { LEAF, type LeafAtlas } from './leafAtlas';
 import type { TreeGenerator } from './Trees';
 
@@ -104,7 +105,7 @@ function house(out: SurroundOut, h: HouseDef): void {
   const r = rng(h.seed * 97 + 5);
   // local frame: X along the facade, Y up, Z = facade normal (towards the garden). Origin at facade centre, y=0.
   const nx = h.nx, nz = h.nz;
-  const tx = -nz, tz = nx; // facade direction
+  const tx = nz, tz = -nx; // facade direction (right-handed basis: X x Y = facade normal)
   const basis = new THREE.Matrix4().makeBasis(new THREE.Vector3(tx, 0, tz), new THREE.Vector3(0, 1, 0), new THREE.Vector3(nx, 0, nz));
   basis.setPosition(h.cx, 0, h.cz);
   const L = (x: number, y: number, z: number, extra?: THREE.Matrix4) => {
@@ -237,22 +238,39 @@ function house(out: SurroundOut, h: HouseDef): void {
 function hedge(out: SurroundOut, atlas: LeafAtlas, cx: number, cz: number, sx: number, sz: number, h: number, ry: number, seed: number): void {
   const r = rng(seed);
   const g = out.hedge;
-  // lumpy box: subdivided box displaced by noise
-  const geo = new THREE.BoxGeometry(sx, h, sz, Math.max(2, Math.round(sx * 2)), 6, Math.max(2, Math.round(sz * 2)));
-  const pos = geo.getAttribute('position') as THREE.BufferAttribute;
-  const nrm = geo.getAttribute('normal') as THREE.BufferAttribute;
+  // subdivided box with rounded top edges / corners, displaced by lumpy noise (a clipped privet / laurel hedge)
+  const res = 3.2;
+  const geo0 = new THREE.BoxGeometry(sx, h, sz, Math.max(3, Math.round(sx * res)), Math.max(6, Math.round(h * res)), Math.max(3, Math.round(sz * res)));
+  const pos = geo0.getAttribute('position') as THREE.BufferAttribute;
+  const hx = sx / 2, hy = h / 2, hz = sz / 2;
+  const rr = Math.min(0.42, hx * 0.6, hz * 0.6);
+  const inner = new THREE.Vector3();
+  const p = new THREE.Vector3();
+  const lumpN = (x: number, y: number, z: number) =>
+    Math.sin(x * 2.1 + seed) * Math.cos(z * 1.7 + y * 1.3) * 0.09 + Math.sin(x * 5.3 + z * 4.1 + y * 3.1) * 0.035 + Math.sin(x * 0.9 + z * 0.7 + seed * 2) * 0.08;
   for (let i = 0; i < pos.count; i++) {
-    const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
-    const n = Math.sin(x * 2.1 + seed) * Math.cos(z * 1.7 + y * 1.3) * 0.12 + Math.sin(x * 5.3 + z * 4.1) * 0.05;
-    const top = y > h / 2 - 0.01 ? 1 : 0;
-    pos.setXYZ(i, x + nrm.getX(i) * n, y + nrm.getY(i) * n + top * Math.sin(x * 1.3 + z * 1.1 + seed) * 0.12, z + nrm.getZ(i) * n);
+    p.fromBufferAttribute(pos, i);
+    inner.set(THREE.MathUtils.clamp(p.x, -hx + rr, hx - rr), Math.min(p.y, hy - rr), THREE.MathUtils.clamp(p.z, -hz + rr, hz - rr));
+    const d = p.clone().sub(inner);
+    const dl = d.length();
+    if (dl > 1e-5) p.copy(inner).addScaledVector(d, rr / dl);
+    const nrm = d.normalize();
+    const n = lumpN(p.x, p.y, p.z) * (p.y > -hy + 0.2 ? 1 : 0.3);
+    // the top is cut a little uneven and the sides bulge slightly towards the top
+    const top = THREE.MathUtils.smoothstep(p.y, hy - rr, hy) * Math.sin(p.x * 1.3 + p.z * 1.1 + seed) * 0.08;
+    pos.setXYZ(i, p.x + nrm.x * n, p.y + nrm.y * n + top, p.z + nrm.z * n);
   }
+  // weld the six faces so the rounded edges shade smoothly
+  const geo = weldPositions(geo0);
+  geo0.dispose();
   geo.computeVertexNormals();
+  const wpos = geo.getAttribute('position') as THREE.BufferAttribute;
   // world-scale uvs: planar per dominant axis
-  const uv = geo.getAttribute('uv') as THREE.BufferAttribute;
+  const uv = new THREE.BufferAttribute(new Float32Array(wpos.count * 2), 2);
+  geo.setAttribute('uv', uv);
   const nn = geo.getAttribute('normal') as THREE.BufferAttribute;
-  for (let i = 0; i < pos.count; i++) {
-    const x = pos.getX(i) + cx, y = pos.getY(i) + h / 2, z = pos.getZ(i) + cz;
+  for (let i = 0; i < wpos.count; i++) {
+    const x = wpos.getX(i) + cx, y = wpos.getY(i) + h / 2, z = wpos.getZ(i) + cz;
     const ax = Math.abs(nn.getX(i)), ay = Math.abs(nn.getY(i));
     if (ay > 0.6) uv.setXY(i, x / 0.6, z / 0.6);
     else if (ax > 0.6) uv.setXY(i, z / 0.6, y / 0.6);
@@ -260,26 +278,42 @@ function hedge(out: SurroundOut, atlas: LeafAtlas, cx: number, cz: number, sx: n
   }
   g.setColor(srgb(0xe8f0e0));
   g.setSway(0.1, r(), -1, 0.05);
-  g.addGeometry(geo, new THREE.Matrix4().makeRotationY(ry).setPosition(cx, h / 2 - 0.05, cz));
+  const xf = new THREE.Matrix4().makeRotationY(ry).setPosition(cx, h / 2 - 0.05, cz);
+  g.addGeometry(geo, xf);
   geo.dispose();
-  // fuzzy silhouette on the top edge
+
+  // leaf sprigs over the parts seen from the garden (upper sides + top): fuzzy, leafy surface and silhouette
   const rect = atlas.rect(LEAF.privet);
-  const n = Math.round((sx + sz) * 6);
-  for (let i = 0; i < n; i++) {
-    const x = cx + (r() - 0.5) * sx, z = cz + (r() - 0.5) * sz;
-    const y = h + (r() - 0.6) * 0.25;
-    const up = new THREE.Vector3((r() - 0.5) * 0.8, 1, (r() - 0.5) * 0.8).normalize();
-    const side = new THREE.Vector3(r() - 0.5, 0, r() - 0.5).normalize();
-    const s = 0.5 + r() * 0.3;
-    out.cards.setColor(srgb(0xd8e8c8), 0.8 + r() * 0.3);
-    out.cards.setSway(0.35, r(), -1, 0.6);
-    const base = out.cards.vertexCount;
-    for (let k = 0; k < 4; k++) {
-      const a = k === 0 || k === 3 ? -0.5 : 0.5, b = k < 2 ? 0 : 1;
-      out.cards.v(x + side.x * a * s + up.x * (b - 0.4) * s, y + up.y * (b - 0.4) * s, z + side.z * a * s + up.z * (b - 0.4) * s,
-        0, 1, 0, rect[0] + (rect[2] - rect[0]) * (a + 0.5), rect[1] + (rect[3] - rect[1]) * b);
+  const col = srgb(0xe4eed8);
+  const outN = new THREE.Vector3();
+  const surf = (lx: number, ly: number, lz: number, nx: number, ny: number, nz: number, size: number) => {
+    outN.set(nx, ny, nz).transformDirection(xf);
+    p.set(lx, ly, lz).applyMatrix4(xf);
+    const yRel = (p.y + 0.05) / h;
+    addCard(out.cards, atlas, rect, p.x, p.y, p.z, outN, size, r, col, 0.62 + 0.38 * yRel + (ny > 0.5 ? 0.12 : 0), 0.25 + 0.4 * yRel, -1);
+  };
+  const dens = 3.2;
+  // top
+  const nTop = Math.round(sx * sz * dens);
+  for (let i = 0; i < nTop; i++) {
+    const lx = (r() - 0.5) * (sx - 0.1), lz = (r() - 0.5) * (sz - 0.1);
+    surf(lx, hy - 0.06 + lumpN(lx, hy, lz) * 0.6, lz, (r() - 0.5) * 0.5, 1, (r() - 0.5) * 0.5, 0.45 + r() * 0.2);
+  }
+  // sides: only the upper band above the neighbouring fences is visible from inside the garden
+  const y0 = Math.max(-hy, 1.25 - hy);
+  const sides: Array<[number, number, number, number]> = [
+    // [axis: 0 = x faces, 1 = z faces, sign, length along face, half thickness]
+    [0, 1, sz, hx], [0, -1, sz, hx], [1, 1, sx, hz], [1, -1, sx, hz],
+  ];
+  for (const [axis, sgn, len, half] of sides) {
+    const n = Math.round(len * (hy - y0) * dens * 0.9);
+    for (let i = 0; i < n; i++) {
+      const a = (r() - 0.5) * (len - 0.1);
+      const ly = y0 + (hy - y0) * Math.sqrt(r()) - 0.05;
+      const o = half - 0.04 + lumpN(axis === 0 ? sgn * half : a, ly, axis === 0 ? a : sgn * half) * 0.6;
+      if (axis === 0) surf(sgn * o, ly, a, sgn, 0.15 + r() * 0.2, (r() - 0.5) * 0.4, 0.42 + r() * 0.18);
+      else surf(a, ly, sgn * o, (r() - 0.5) * 0.4, 0.15 + r() * 0.2, sgn, 0.42 + r() * 0.18);
     }
-    out.cards.quad(base, base + 1, base + 2, base + 3);
   }
 }
 

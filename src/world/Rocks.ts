@@ -39,7 +39,7 @@ function fbm3(x: number, y: number, z: number, seed: number, oct: number): numbe
 export function buildRock(o: Obstacle, g: GeoBuilder, ground: HeightSource): void {
   const r = rng(o.variant * 991 + 3);
   const seed = o.variant * 17 + 5;
-  const geo = new THREE.IcosahedronGeometry(1, 18);
+  const geo = new THREE.IcosahedronGeometry(1, 12);
   const pos = geo.getAttribute('position') as THREE.BufferAttribute;
   const n = pos.count;
   const P: THREE.Vector3[] = [];

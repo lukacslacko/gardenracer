@@ -26,7 +26,7 @@ function stem(g: GeoBuilder, p0: V3, p1: V3, p2: V3, r0: number, r1: number, h: 
   const pts: V3[] = [];
   const radii: number[] = [];
   const bends: number[] = [];
-  const n = 3;
+  const n = 2;
   for (let i = 0; i <= n; i++) {
     const t = i / n;
     const a = (1 - t) * (1 - t), b = 2 * (1 - t) * t, c = t * t;
@@ -82,7 +82,7 @@ function flowerHead(g: GeoBuilder, c: V3, up: V3, n: number, plen: number, pwid:
     // domed centre
     g.setColor(centre);
     g.setSway(bendW(c.y, h), phase, -1, 0.1);
-    const ce = new THREE.SphereGeometry(centreR, 8, 4, 0, Math.PI * 2, 0, Math.PI / 2);
+    const ce = new THREE.SphereGeometry(centreR, 6, 2, 0, Math.PI * 2, 0, Math.PI / 2);
     const m = new THREE.Matrix4().lookAt(new THREE.Vector3(), up, new THREE.Vector3(0, 0, 1));
     m.multiply(new THREE.Matrix4().makeRotationX(-Math.PI / 2));
     m.setPosition(c.x, c.y, c.z);
@@ -121,7 +121,7 @@ function buildPlant(kind: PlantKind, seed: number): { geo: THREE.BufferGeometry;
           const L = 0.045 * (1.15 - t * 0.5);
           g.setColor(pink);
           g.setSway(bendW(p.y, H), ph, -1, 0.3);
-          const cone = new THREE.CylinderGeometry(L * 0.45, L * 0.18, L, 6, 1, true);
+          const cone = new THREE.CylinderGeometry(L * 0.45, L * 0.18, L, 5, 1, true);
           const m = new THREE.Matrix4().lookAt(new THREE.Vector3(), out, new THREE.Vector3(0, 1, 0)).multiply(new THREE.Matrix4().makeRotationX(-Math.PI / 2));
           m.setPosition(p.x + out.x * L * 0.5, p.y + out.y * L * 0.5, p.z + out.z * L * 0.5);
           g.addGeometry(cone, m);
@@ -132,13 +132,13 @@ function buildPlant(kind: PlantKind, seed: number): { geo: THREE.BufferGeometry;
     }
     case 'lavender': {
       H = 0.5; R = 0.28;
-      for (let k = 0; k < 26; k++) {
+      for (let k = 0; k < 18; k++) {
         const a = r() * Math.PI * 2;
         const lean = 0.15 + r() * 0.45;
         blade(g, V(0, 0.01, 0), V(Math.cos(a) * lean, 1, Math.sin(a) * lean).normalize(), V(-Math.sin(a), 0, Math.cos(a)), 0.16 + r() * 0.06, 0.012, 0.05, H, r(), grey);
       }
       const purple = srgb(0x7a5ab8);
-      for (let k = 0; k < 34; k++) {
+      for (let k = 0; k < 22; k++) {
         const a = r() * Math.PI * 2;
         const lean = 0.2 + r() * 0.5;
         const top = V(Math.cos(a) * lean * 0.35, H * (0.75 + r() * 0.25), Math.sin(a) * lean * 0.35);
@@ -146,7 +146,7 @@ function buildPlant(kind: PlantKind, seed: number): { geo: THREE.BufferGeometry;
         stem(g, V(0, 0.05, 0), V(top.x * 0.3, top.y * 0.5, top.z * 0.3), top, 0.0025, 0.002, H, ph, grey);
         g.setColor(purple.clone().multiplyScalar(0.85 + r() * 0.3));
         g.setSway(bendW(top.y, H), ph, -1, 0.2);
-        const sp = new THREE.CylinderGeometry(0.007, 0.004, 0.07, 5, 1);
+        const sp = new THREE.CylinderGeometry(0.0075, 0.0045, 0.075, 4, 1, true);
         const dir = top.clone().normalize();
         const m = new THREE.Matrix4().lookAt(new THREE.Vector3(), dir, new THREE.Vector3(0, 0, 1)).multiply(new THREE.Matrix4().makeRotationX(-Math.PI / 2));
         m.setPosition(top.x + dir.x * 0.03, top.y + dir.y * 0.03, top.z + dir.z * 0.03);
@@ -165,7 +165,7 @@ function buildPlant(kind: PlantKind, seed: number): { geo: THREE.BufferGeometry;
         const a = r() * Math.PI * 2;
         blade(g, V(0, 0.01, 0), V(Math.cos(a), 0.5, Math.sin(a)).normalize(), V(-Math.sin(a), 0, Math.cos(a)), 0.15 + r() * 0.05, 0.04, 0.3, H, r(), dark, green);
       }
-      const n = kind === 'cosmos' ? 6 : 8;
+      const n = kind === 'cosmos' ? 5 : 6;
       for (let k = 0; k < n; k++) {
         const a = r() * Math.PI * 2;
         const lean = 0.1 + r() * 0.35;
@@ -173,7 +173,7 @@ function buildPlant(kind: PlantKind, seed: number): { geo: THREE.BufferGeometry;
         const ph = r();
         stem(g, V(0, 0, 0), V(top.x * 0.2, top.y * 0.6, top.z * 0.2), top, 0.003, 0.0025, H, ph, green);
         const up = V(top.x * 1.5 + (r() - 0.5) * 0.4, 1, top.z * 1.5 + (r() - 0.5) * 0.4).normalize();
-        flowerHead(g, top, up, kind === 'cosmos' ? 8 : 13, kind === 'cosmos' ? 0.032 : 0.03, kind === 'cosmos' ? 0.02 : 0.011, kind === 'rudbeckia' ? -0.25 : 0.05, H, ph, petal, centre, kind === 'cosmos' ? 0.006 : 0.009);
+        flowerHead(g, top, up, kind === 'cosmos' ? 8 : 10, kind === 'cosmos' ? 0.032 : 0.03, kind === 'cosmos' ? 0.02 : 0.011, kind === 'rudbeckia' ? -0.25 : 0.05, H, ph, petal, centre, kind === 'cosmos' ? 0.006 : 0.009);
       }
       break;
     }

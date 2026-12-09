@@ -57,7 +57,7 @@ float surf(vec2 uv, out vec3 col) {
     }
   float warp = fbm(uv * vec2(4.0, 2.0), vec2(4.0, 2.0), 3);
   float kw = exp(-kr * kr * 0.08) * 3.5 * sign(kd.x) * smoothstep(0.0, 1.2, abs(kd.x));
-  float s = uv.x * 46.0 + warp * 7.0 + kw + fbm(uv * vec2(6.0, 1.0), vec2(6.0, 1.0), 2) * 2.5;
+  float s = uv.x * 46.0 + warp * 3.2 + kw + fbm(uv * vec2(6.0, 1.0), vec2(6.0, 1.0), 2) * 1.6;
   float ring = sin(s * 3.14159);
   float late = smoothstep(0.35, 0.95, ring * 0.5 + 0.5);
   float fiber = gnoise(uv * vec2(400.0, 5.0), vec2(400.0, 5.0));
@@ -142,24 +142,33 @@ float surf(vec2 uv, out vec3 col) {
 const ROCK = /* glsl */ `
 float surf(vec2 uv, out vec3 col) {
   float n = fbm(uv * 4.0, vec2(4.0), 6);
-  vec3 vo = voronoi(uv * 6.0 + vec2(n * 0.5), vec2(6.0));
-  float crev = 1.0 - smoothstep(0.0, 0.12, vo.y - vo.x);
+  float n2 = fbm(uv * 9.0 + 5.0, vec2(9.0), 4);
+  // a few sparse, wandering cracks (voronoi edges masked by noise) instead of a regular cell pattern
+  vec3 vo = voronoi(uv * 3.0 + vec2(n * 0.45, n2 * 0.3), vec2(3.0));
+  float e = vo.y - vo.x;
+  float crackMask = smoothstep(0.0, 0.3, fbm(uv * 3.0 + 9.0, vec2(3.0), 3));
+  float crev = (1.0 - smoothstep(0.0, 0.045, e)) * crackMask;
+  // granite-like grain: quartz, feldspar and dark mica flecks
   float sp = gnoise(uv * 160.0, vec2(160.0));
   float sp2 = gnoise(uv * 90.0 + 3.0, vec2(90.0));
-  vec3 c = mix(srgbToLinear(vec3(0.40, 0.39, 0.36)), srgbToLinear(vec3(0.62, 0.60, 0.56)), smoothstep(-0.5, 0.6, n));
-  c *= 0.9 + 0.12 * sp + 0.08 * sp2;
-  c = mix(c, srgbToLinear(vec3(0.75, 0.72, 0.66)), smoothstep(0.55, 0.8, sp2) * 0.5);
-  c = mix(c, srgbToLinear(vec3(0.16, 0.15, 0.14)), crev * 0.75);
-  // lichen rosettes
-  vec3 lv = voronoi(uv * 9.0 + 2.0, vec2(9.0));
-  float lr = 0.18 + 0.22 * lv.z;
-  float lich = (1.0 - smoothstep(lr * 0.75, lr, lv.x)) * step(0.55, lv.z);
-  float lichRing = lich * (0.7 + 0.3 * sin(lv.x * 90.0));
-  c = mix(c, mix(srgbToLinear(vec3(0.72, 0.74, 0.55)), srgbToLinear(vec3(0.85, 0.84, 0.78)), step(0.8, lv.z)), lichRing * 0.85);
+  float grain = gnoise(uv * 300.0 + 7.0, vec2(300.0));
+  vec3 c = mix(srgbToLinear(vec3(0.37, 0.36, 0.34)), srgbToLinear(vec3(0.57, 0.55, 0.51)), smoothstep(-0.5, 0.6, n));
+  c *= 0.9 + 0.1 * sp + 0.06 * sp2;
+  c = mix(c, srgbToLinear(vec3(0.19, 0.18, 0.17)), smoothstep(0.45, 0.8, grain) * 0.55);
+  c = mix(c, srgbToLinear(vec3(0.76, 0.74, 0.70)), smoothstep(0.55, 0.85, sp2) * 0.35);
+  c = mix(c, srgbToLinear(vec3(0.47, 0.40, 0.34)), smoothstep(0.2, 0.7, n2) * 0.25);
+  c = mix(c, srgbToLinear(vec3(0.16, 0.15, 0.14)), crev * 0.65);
+  // lichen: irregular pale-green / grey blotches with slightly brighter rims
+  float lf = fbm(uv * 6.0 + 13.0, vec2(6.0), 5) + 0.12 * sp;
+  float lich = smoothstep(0.26, 0.31, lf);
+  float rim = lich * (1.0 - smoothstep(0.31, 0.42, lf));
+  vec3 lc = mix(srgbToLinear(vec3(0.66, 0.69, 0.52)), srgbToLinear(vec3(0.80, 0.79, 0.70)), smoothstep(-0.3, 0.3, n2));
+  c = mix(c, lc * (0.88 + 0.12 * sp), lich * 0.75 * (1.0 - crev));
+  c = mix(c, lc * 1.12, rim * 0.25);
   col = c;
-  gRough = 0.86 - lich * 0.05;
-  gAO = 1.0 - crev * 0.7;
-  return n * 0.9 + sp * 0.06 - crev * 0.5 + lich * 0.08;
+  gRough = 0.88 - lich * 0.06;
+  gAO = 1.0 - crev * 0.6;
+  return n * 0.9 + n2 * 0.25 + sp * 0.05 - crev * 0.45 + lich * 0.05;
 }`;
 
 /** felt roof shingles (shed) / interlocking roof tiles (houses, TILE defined). uv: 1 m x 1 m, v up-slope */

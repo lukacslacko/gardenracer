@@ -79,6 +79,7 @@ export class PuddleWater {
   private readonly pm = new THREE.Matrix4();
   private readonly v = new THREE.Vector3();
   private readonly v2 = new THREE.Vector3();
+  private readonly up = new THREE.Vector3();
   private readonly plane = new THREE.Plane();
   private readonly clip = new THREE.Vector4();
   private readonly q = new THREE.Vector4();
@@ -134,7 +135,7 @@ export class PuddleWater {
     geo.rotateX(-Math.PI / 2);
     geo.translate(p.x, p.level, p.z);
     const mat = new THREE.MeshPhysicalMaterial({
-      color: new THREE.Color(0.075, 0.058, 0.04), roughness: 0.05, metalness: 0, ior: 1.33, transparent: true,
+      color: new THREE.Color(0.11, 0.085, 0.055), roughness: 0.05, metalness: 0, ior: 1.33, transparent: true,
       depthWrite: false, blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,
       blendSrcAlpha: THREE.OneFactor, blendDstAlpha: THREE.OneMinusSrcAlphaFactor,
     });
@@ -152,17 +153,21 @@ export class PuddleWater {
           vec2 wLoc = vec2(dot(wRel, vec2(uEll.z, uEll.w)), dot(wRel, vec2(-uEll.w, uEll.z)));
           float wE2 = length(wLoc / vec2(${this.p.rx.toFixed(3)}, ${this.p.rz.toFixed(3)}));
           float wDepth = uLevel - wGround - smoothstep(1.0, 1.35, wE2) * 0.05;
-          if (wDepth <= 0.0) discard;
+          // a thin band of wet, darker mud outside the waterline (soft shoreline)
+          if (wDepth <= -0.014) discard;
           float wE = 0.006;
           float wh0 = waterH(vWPos.xz);
           vec3 wN = normalize(vec3(-(waterH(vWPos.xz + vec2(wE, 0.0)) - wh0) / wE, 1.0, -(waterH(vWPos.xz + vec2(0.0, wE)) - wh0) / wE));
           // shallow edges: the surface hugs the mud, so calm it down
           wN = normalize(mix(vec3(0.0, 1.0, 0.0), wN, smoothstep(0.0, 0.012, wDepth)));
-          float wTurb = 30.0 + uMud * 90.0;
-          float wA = 1.0 - exp(-wDepth * wTurb);
-          wA = clamp(wA * smoothstep(0.0, 0.004, wDepth), 0.0, 0.97);`)
+          float wTurb = 26.0 + uMud * 90.0;
+          float wIn = smoothstep(0.0, 0.004, wDepth);
+          // murk opacity grows with depth; the bed under / around the water is darkened (wet mud absorbs light)
+          float wBody = (1.0 - exp(-max(wDepth, 0.0) * wTurb)) * wIn;
+          float wWet = mix(0.32 * (1.0 - smoothstep(0.0, 0.014, -wDepth)), 0.42, wIn);
+          float wA = min(1.0 - (1.0 - wWet) * (1.0 - wBody), 0.97);`)
         .replace('#include <color_fragment>', `#include <color_fragment>
-          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.16, 0.12, 0.075), uMud * 0.6);`)
+          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.2, 0.15, 0.095), uMud * 0.7);`)
         .replace('#include <normal_fragment_maps>', `normal = normalize(mat3(viewMatrix) * wN);`)
         .replace('#include <lights_fragment_maps>', `#include <lights_fragment_maps>
           #if defined( RE_IndirectSpecular )
@@ -175,7 +180,7 @@ export class PuddleWater {
             radiance = mix(radiance, refl, uReflMix);
           }
           #endif`)
-        .replace('#include <opaque_fragment>', `gl_FragColor = vec4(totalDiffuse * wA + totalSpecular * smoothstep(0.0, 0.002, wDepth) + totalEmissiveRadiance, wA);`);
+        .replace('#include <opaque_fragment>', `gl_FragColor = vec4(totalDiffuse * wBody + totalSpecular * mix(0.12, 1.0, wIn) * smoothstep(-0.014, 0.0, wDepth) + totalEmissiveRadiance, wA);`);
     };
     mat.customProgramCacheKey = () => 'garden-puddle';
     this.mat = mat;
@@ -333,7 +338,7 @@ export class PuddleWater {
     rc.position.set(cp.x, 2 * level - cp.y, cp.z);
     const fwd = this.v2.set(0, 0, -1).applyQuaternion(cam.quaternion);
     fwd.y = -fwd.y;
-    const up = new THREE.Vector3(0, 1, 0).applyQuaternion(cam.quaternion);
+    const up = this.up.set(0, 1, 0).applyQuaternion(cam.quaternion);
     up.y = -up.y;
     rc.up.copy(up);
     rc.lookAt(rc.position.x + fwd.x, rc.position.y + fwd.y, rc.position.z + fwd.z);
@@ -368,7 +373,7 @@ export class PuddleWater {
     this.texMatrix.multiply(rc.projectionMatrix).multiply(rc.matrixWorldInverse);
 
     // oblique near plane = water plane (Lengyel)
-    this.plane.setFromNormalAndCoplanarPoint(new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, level, 0));
+    this.plane.set(this.up.set(0, 1, 0), -level);
     this.plane.applyMatrix4(rc.matrixWorldInverse);
     const clip = this.clip.set(this.plane.normal.x, this.plane.normal.y, this.plane.normal.z, this.plane.constant);
     const e = rc.projectionMatrix.elements;

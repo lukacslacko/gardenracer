@@ -52,8 +52,11 @@ export class Garden {
   private readonly silhouette: THREE.Mesh;
   private time = 0;
   private groundU: GroundUniforms | null = null;
+  private readonly hazeU = { uHaze: { value: new THREE.Color(0.3, 0.4, 0.55) }, uHazeAmt: { value: 0.5 } };
+  private hemi: THREE.HemisphereLight | null = null;
+  private hemiSearched = false;
 
-  constructor(scene: THREE.Scene, private readonly ground: GroundSim, private readonly quality: QualitySettings, renderer: THREE.WebGLRenderer) {
+  constructor(private readonly scene: THREE.Scene, private readonly ground: GroundSim, private readonly quality: QualitySettings, renderer: THREE.WebGLRenderer) {
     const t0 = performance.now();
     this.root.name = 'garden';
     scene.add(this.root);
@@ -68,7 +71,7 @@ export class Garden {
     // ---- materials ------------------------------------------------------------------------------------------
     const fenceMat = new THREE.MeshStandardMaterial({
       map: T.wood.map, normalMap: T.wood.normalMap, roughnessMap: T.wood.ormMap ?? null, vertexColors: true, roughness: 1,
-      normalScale: new THREE.Vector2(1.2, 1.2),
+      normalScale: new THREE.Vector2(0.85, 0.85),
     });
     patchMaterial(fenceMat, U, {
       key: 'fence',
@@ -227,6 +230,18 @@ export class Garden {
     add(tvB, this.tvMat, 'tvWindow', false, true);
     add(hedgeB, coreMat, 'hedges', true, true, coreDepth, true);
     this.silhouette = silhouetteRing();
+    {
+      // aerial perspective: the distant ring fades towards the sky colour (the lighting module's fog adds to this)
+      const sm = this.silhouette.material as THREE.MeshStandardMaterial;
+      const hazeU = this.hazeU;
+      sm.onBeforeCompile = (sh) => {
+        Object.assign(sh.uniforms, hazeU);
+        sh.fragmentShader = sh.fragmentShader
+          .replace('#include <common>', '#include <common>\nuniform vec3 uHaze;\nuniform float uHazeAmt;')
+          .replace('#include <fog_fragment>', 'gl_FragColor.rgb = mix(gl_FragColor.rgb, uHaze, uHazeAmt);\n#include <fog_fragment>');
+      };
+      sm.customProgramCacheKey = () => 'garden-silhouette';
+    }
     this.root.add(this.silhouette);
 
     // lamps
@@ -292,6 +307,31 @@ export class Garden {
     for (const w of this.water) w.setGroundUniforms(u);
   }
 
+  /** haze colour for the distant silhouettes: plain-colour sky if there is one, else fog, else the sky light */
+  private updateHaze(): void {
+    const sc = this.scene;
+    const hz = this.hazeU.uHaze.value;
+    const bg = sc.background as THREE.Color | null;
+    if (bg && (bg as THREE.Color).isColor) {
+      hz.copy(bg);
+      this.hazeU.uHazeAmt.value = 0.5;
+      return;
+    }
+    if (sc.fog) {
+      hz.copy(sc.fog.color);
+      this.hazeU.uHazeAmt.value = 0.25;
+      return;
+    }
+    if (!this.hemiSearched) {
+      this.hemiSearched = true;
+      sc.traverse((o) => {
+        if ((o as THREE.HemisphereLight).isHemisphereLight) this.hemi = o as THREE.HemisphereLight;
+      });
+    }
+    if (this.hemi) hz.copy(this.hemi.color).multiplyScalar(this.hemi.intensity * 0.5);
+    this.hazeU.uHazeAmt.value = 0.45;
+  }
+
   private addShake(i: number, amount: number, dx: number, dz: number): void {
     const s = this.shake[i];
     if (s.amp < 0.004) s.t0 = this.time;
@@ -346,6 +386,7 @@ export class Garden {
     this.tvMat.emissiveIntensity = 0.03 + 2.0 * win * fl;
     this.tvMat.emissive.setRGB(0.6 + 0.3 * Math.sin(time * 1.3), 0.75, 1.0);
     (this.silhouette.material as THREE.MeshStandardMaterial).emissiveIntensity = 1.6 * win;
+    this.updateHaze();
     void this.groundU;
   }
 }
