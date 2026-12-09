@@ -71,10 +71,14 @@ const SIM_DT = 1 / 240;
 
 export class CarModel {
   readonly root = new THREE.Group();
-  /** cockpit ("sitting in the car") eye position in chassis-local coordinates */
-  readonly cockpitEye = new THREE.Vector3(0, 0.1, 0.004);
-  /** bumper/hood camera position in chassis-local coordinates */
-  readonly hoodEye = new THREE.Vector3(0, 0.07, -0.2);
+  /**
+   * cockpit ("sitting in the car") eye position in chassis-local coordinates: a scale driver's eyes inside the cab,
+   * ~5 cm behind the steering wheel, 3 cm under the roof; the A-pillars, roof and dash frame the view (works with a
+   * near plane down to 0.01 and a vertical FOV up to ~80 deg). Set from the built geometry.
+   */
+  readonly cockpitEye = new THREE.Vector3(0, 0.094, -0.004);
+  /** bumper camera position in chassis-local coordinates (just above the front bumper, ahead of the nose) */
+  readonly hoodEye = new THREE.Vector3(0, 0.0065, -0.268);
   headlightsOn = false;
 
   /** current dirt state 0..1 (read-only for HUD/debug; use setDirt()/clean() to change) */
@@ -228,6 +232,8 @@ export class CarModel {
       bus.on('carReset', () => {
         this.hasPrev = false;
       });
+      // "restore the garden" is a fresh start: the car comes back washed too
+      bus.on('groundReset', () => this.clean());
     }
     this.rig.poseRest();
     this.springs.update();
