@@ -261,6 +261,9 @@ export class Garden {
       const i = this.shakeIndex.get(e.id);
       if (i !== undefined) this.addShake(i, clamp(e.intensity, 0, 1) * 0.05, e.vx, e.vz);
     });
+    bus.on('groundReset', () => {
+      for (const w of this.water) w.invalidate();
+    });
     bus.on('impact', (e) => {
       if (!e.targetId) return;
       if (e.target === 'lamp') {
@@ -299,6 +302,15 @@ export class Garden {
     m.position.y = -0.01;
     m.receiveShadow = true;
     this.root.add(m);
+  }
+
+  /**
+   * Current water surface height of a puddle (m). Starts at layout's `puddle.level`; the visual water conserves its
+   * volume, so it drops when ruts drain the basin and rises when dirt is dumped into it.
+   */
+  puddleLevel(id: string): number {
+    for (const w of this.water) if (w.id === id) return w.level;
+    return -Infinity;
   }
 
   /** Optional: live ground textures (puddle shoreline follows dug ruts). Call once after construction. */

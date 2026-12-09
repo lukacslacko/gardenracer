@@ -18,7 +18,10 @@ const WARM = srgb(0xffb46b);
 interface LampState {
   o: Obstacle;
   group: THREE.Group;
-  light: THREE.SpotLight;
+  /** index into Lamps.lights of the light currently serving this lamp (shadow lights follow the car) */
+  lightIdx: number;
+  /** its light was (re)assigned: refresh the shadow map when it matters */
+  stale: boolean;
   bulbMat: THREE.MeshStandardMaterial;
   glassMat: THREE.MeshPhysicalMaterial;
   /** switch-on threshold (night factor) and current brightness 0..1 */
@@ -109,6 +112,10 @@ export class Lamps {
   private readonly shadows: boolean;
   private time = 0;
   private readonly tmp = new THREE.Vector3();
+  /** number of shadow-casting lamp lights (quality dependent) */
+  readonly nShadow: number;
+  private readonly rank: Float32Array;
+  private readonly order: Int32Array;
 
   constructor(obstacles: Obstacle[], ground: HeightSource, quality: QualitySettings, tex: GardenTextures) {
     this.shadows = quality.spotShadowMapSize > 0;
@@ -148,11 +155,24 @@ export class Lamps {
       const bulb = new THREE.Mesh(bulbGeo, bulbMat);
       bulb.position.y = BULB_Y;
       group.add(bulb);
+      this.root.add(group);
+      this.lamps.push({
+        o, group, lightIdx: this.lamps.length, stale: true, bulbMat, glassMat, threshold: 0.18 + r() * 0.17, on: 0, flicker: 0,
+        wx: 0, wz: 0, vx: 0, vz: 0, carIn: false, lastCarX: 1e9, lastCarZ: 1e9, shadowAge: 0,
+      });
+    }
+    // One SpotLight per lamp (never added/removed; intensity animates). Every spot shadow costs a shadow lookup in
+    // every lit fragment of the scene, so only a few lights cast shadows; they are moved to the lamps nearest the
+    // car (position changes only — castShadow / visible never toggle).
+    this.nShadow = !this.shadows ? 0 : quality.level === 'ultra' ? this.lamps.length : quality.level === 'high' ? 3 : 2;
+    for (let i = 0; i < this.lamps.length; i++) {
       const light = new THREE.SpotLight(WARM, 0, 9, 1.18, 0.75, 2);
-      light.position.set(0, BULB_Y - 0.03, 0);
-      light.target.position.set(0, 0, 0);
-      group.add(light, light.target);
-      if (this.shadows) {
+      light.name = `lampLight${i}`;
+      const g0 = this.lamps[i].group;
+      g0.updateMatrixWorld();
+      light.position.set(0, BULB_Y - 0.03, 0).applyMatrix4(g0.matrixWorld);
+      light.target.position.set(0, 0, 0).applyMatrix4(g0.matrixWorld);
+      if (i < this.nShadow) {
         light.castShadow = true;
         light.shadow.mapSize.set(quality.spotShadowMapSize, quality.spotShadowMapSize);
         light.shadow.camera.near = 0.08;
@@ -162,13 +182,11 @@ export class Lamps {
         light.shadow.autoUpdate = false;
         light.shadow.needsUpdate = true;
       }
-      this.root.add(group);
+      this.root.add(light, light.target);
       this.lights.push(light);
-      this.lamps.push({
-        o, group, light, bulbMat, glassMat, threshold: 0.18 + r() * 0.17, on: 0, flicker: 0,
-        wx: 0, wz: 0, vx: 0, vz: 0, carIn: false, lastCarX: 1e9, lastCarZ: 1e9, shadowAge: 0,
-      });
     }
+    this.rank = new Float32Array(this.lamps.length);
+    this.order = new Int32Array(this.lamps.length);
     // halo billboards (one draw call for all lamps)
     const n = this.lamps.length;
     const corners: number[] = [];
@@ -229,9 +247,48 @@ export class Lamps {
     l.vz += nx * k;
   }
 
+  /** Give the shadow-casting lights to the lamps nearest the car (with hysteresis); allocation-free. */
+  private assignShadows(carX: number, carZ: number): void {
+    const n = this.lamps.length;
+    const ns = this.nShadow;
+    if (ns <= 0 || ns >= n) return;
+    for (let i = 0; i < n; i++) {
+      const l = this.lamps[i];
+      const d = Math.hypot(carX - l.o.x, carZ - l.o.z);
+      this.rank[i] = d - (this.lights[l.lightIdx].castShadow ? 1.5 : 0);
+      this.order[i] = i;
+    }
+    // insertion sort (n = 6)
+    for (let i = 1; i < n; i++) {
+      const v = this.order[i];
+      let j = i - 1;
+      while (j >= 0 && this.rank[this.order[j]] > this.rank[v]) {
+        this.order[j + 1] = this.order[j];
+        j--;
+      }
+      this.order[j + 1] = v;
+    }
+    for (let a = 0; a < ns; a++) {
+      const want = this.lamps[this.order[a]];
+      if (this.lights[want.lightIdx].castShadow) continue;
+      // swap with a lamp outside the wanted set that holds a shadow light
+      for (let b = ns; b < n; b++) {
+        const other = this.lamps[this.order[b]];
+        if (!this.lights[other.lightIdx].castShadow) continue;
+        const t = want.lightIdx;
+        want.lightIdx = other.lightIdx;
+        other.lightIdx = t;
+        want.stale = true;
+        other.stale = true;
+        break;
+      }
+    }
+  }
+
   update(dt: number, night: number, carX: number, carZ: number): void {
     this.time += dt;
     let updates = 0;
+    this.assignShadows(carX, carZ);
     // closest lamps first for the shadow budget
     for (let i = 0; i < this.lamps.length; i++) {
       const l = this.lamps[i];
@@ -244,7 +301,8 @@ export class Lamps {
       let fl = 1;
       if (l.flicker > 0) fl = 0.35 + 0.65 * (Math.sin(this.time * 61 + i) > 0.2 - l.flicker * 0.6 ? 1 : 0.15);
       const b = smoothstep(0, 1, l.on) * fl;
-      l.light.intensity = LAMP_CANDELA * b;
+      const light = this.lights[l.lightIdx];
+      light.intensity = LAMP_CANDELA * b;
       l.bulbMat.emissiveIntensity = 60 * b;
       l.glassMat.emissiveIntensity = 1.4 * b;
       // wobble spring (critically under-damped)
@@ -257,23 +315,27 @@ export class Lamps {
       l.group.rotation.x = l.wx * 0.12;
       l.group.rotation.z = l.wz * 0.12;
       l.group.updateMatrixWorld();
+      // the light sits in the lantern and points down the (possibly wobbling) post
+      light.position.set(0, BULB_Y - 0.03, 0).applyMatrix4(l.group.matrixWorld);
+      light.target.position.set(0, 0, 0).applyMatrix4(l.group.matrixWorld);
       // halo
       this.tmp.set(0, BULB_Y, 0).applyMatrix4(l.group.matrixWorld);
       this.haloU.uLamp.value[i].set(this.tmp.x, this.tmp.y, this.tmp.z, b * 2.2);
       // shadows: only when lit and the car is near (moving), plus once after it leaves
-      if (this.shadows) {
+      if (light.castShadow) {
         l.shadowAge += dt;
         const dx = carX - l.o.x, dz = carZ - l.o.z;
         const inRange = dx * dx + dz * dz < 7 * 7;
         const moved = Math.abs(carX - l.lastCarX) + Math.abs(carZ - l.lastCarZ) > 0.01;
         let need = false;
         if (night > 0.1 && b > 0.02) {
-          if (inRange && (moved || wob)) need = true;
+          if (l.stale || (inRange && (moved || wob))) need = true;
           if (!inRange && l.carIn) need = true;
           if (l.shadowAge > 5) need = true; // slow refresh for swaying foliage etc.
         }
         if (need && updates < 3) {
-          l.light.shadow.needsUpdate = true;
+          light.shadow.needsUpdate = true;
+          l.stale = false;
           l.lastCarX = carX;
           l.lastCarZ = carZ;
           l.carIn = inRange;
@@ -294,8 +356,8 @@ function buildLampMetal(part: 'post' | 'head'): THREE.BufferGeometry {
     parts.push(g.index ? g.toNonIndexed() : g);
   };
   if (part === 'post') {
-    add(new THREE.CylinderGeometry(0.06, 0.075, 0.035, 20), 0, 0.0175, 0);
-    add(new THREE.CylinderGeometry(0.045, 0.055, 0.08, 16), 0, 0.075, 0);
+    add(new THREE.CylinderGeometry(0.048, 0.058, 0.035, 20), 0, 0.0175, 0);
+    add(new THREE.CylinderGeometry(0.04, 0.047, 0.08, 16), 0, 0.075, 0);
     add(new THREE.CylinderGeometry(0.0325, 0.038, 0.99, 14, 1, true), 0, 0.605, 0);
     add(new THREE.TorusGeometry(0.036, 0.008, 6, 16).rotateX(Math.PI / 2), 0, 0.13, 0);
     const merged = mergeSimple(parts);

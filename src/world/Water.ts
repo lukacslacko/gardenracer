@@ -24,6 +24,9 @@ uniform sampler2D uReflTex;
 uniform float uReflMix;
 uniform vec3 uSkyRad;
 uniform vec4 uEll;
+uniform sampler2D uMaskTex;
+uniform vec2 uMaskMin;
+uniform vec2 uMaskSize;
 varying vec3 vWPos;
 varying vec4 vReflUv;
 
@@ -70,7 +73,25 @@ export class PuddleWater {
   private readonly r = rng(31337);
   private readonly sphere: THREE.Sphere;
   // fallback ground height texture (when the shared GroundTextures uniforms are not provided)
-  private local: { tex: THREE.DataTexture; data: Float32Array; i0: number; j0: number; w: number; h: number; version: number; t: number } | null = null;
+  private local: { tex: THREE.DataTexture; data: Float32Array; i0: number; j0: number; w: number; h: number; t: number } | null = null;
+  // connectivity mask (flood fill from the basin over cells below the water level), with a soft distance falloff
+  private readonly reg: { i0: number; j0: number; w: number; h: number };
+  private readonly maskData: Uint8Array;
+  private readonly maskTex: THREE.DataTexture;
+  private readonly visit: Uint8Array;
+  private readonly stack: Int32Array;
+  private readonly dist: Uint16Array;
+  private maskT = 0;
+  private maskForce = true;
+  private readonly heapK: Float32Array;
+  private readonly heapV: Int32Array;
+  /** water volume (m^3) held by the basin; conserved when ruts drain it or dirt is dumped into it */
+  private volume = -1;
+  /** current water surface height (m); starts at puddle.level and moves to conserve the volume */
+  level: number;
+  get id(): string {
+    return this.p.id;
+  }
   private shared = false;
   private skyFound = false;
 
@@ -94,6 +115,7 @@ export class PuddleWater {
     quality: QualitySettings,
   ) {
     const R = Math.max(p.rx, p.rz) + 1.0;
+    this.level = p.level;
     this.sphere = new THREE.Sphere(new THREE.Vector3(p.x, p.level, p.z), R);
     for (let i = 0; i < NRIP; i++) this.rip.push(new THREE.Vector4(0, 0, -100, 0));
     for (let i = 0; i < 12; i++) {
@@ -107,6 +129,26 @@ export class PuddleWater {
       this.rt.texture.minFilter = THREE.LinearFilter;
     } else this.rt = null;
 
+    {
+      const RR = R + 0.1;
+      const i0 = Math.max(0, Math.floor((p.x - RR - WORLD.minX) / GRID.cell));
+      const j0 = Math.max(0, Math.floor((p.z - RR - WORLD.minZ) / GRID.cell));
+      const i1 = Math.min(GRID.nx, Math.ceil((p.x + RR - WORLD.minX) / GRID.cell));
+      const j1 = Math.min(GRID.nz, Math.ceil((p.z + RR - WORLD.minZ) / GRID.cell));
+      this.reg = { i0, j0, w: i1 - i0, h: j1 - j0 };
+      const n = this.reg.w * this.reg.h;
+      this.maskData = new Uint8Array(n);
+      this.visit = new Uint8Array(n);
+      this.stack = new Int32Array(n);
+      this.dist = new Uint16Array(n);
+      this.heapK = new Float32Array(n);
+      this.heapV = new Int32Array(n);
+      this.maskTex = new THREE.DataTexture(this.maskData, this.reg.w, this.reg.h, THREE.RedFormat, THREE.UnsignedByteType);
+      this.maskTex.magFilter = this.maskTex.minFilter = THREE.LinearFilter;
+      this.maskTex.generateMipmaps = false;
+      this.maskTex.colorSpace = THREE.NoColorSpace;
+      this.fillMask();
+    }
     // fallback local height texture around the puddle (replaced by setGroundUniforms)
     this.makeLocal();
     const L = this.local!;
@@ -129,6 +171,9 @@ export class PuddleWater {
       uSkyRad: { value: new THREE.Color(0.5, 0.6, 0.75) },
       uTexMatrix: { value: this.texMatrix },
       uEll: { value: new THREE.Vector4(p.x, p.z, Math.cos(p.rot), Math.sin(p.rot)) },
+      uMaskTex: { value: this.maskTex },
+      uMaskMin: { value: new THREE.Vector2(WORLD.minX + this.reg.i0 * GRID.cell, WORLD.minZ + this.reg.j0 * GRID.cell) },
+      uMaskSize: { value: new THREE.Vector2(this.reg.w * GRID.cell, this.reg.h * GRID.cell) },
     };
 
     const geo = new THREE.CircleGeometry(R, 64);
@@ -148,11 +193,10 @@ export class PuddleWater {
         .replace('#include <common>', `#include <common>\n${WATER_PARS}`)
         .replace('#include <clipping_planes_fragment>', `#include <clipping_planes_fragment>
           float wGround = groundHeight(vWPos.xz);
-          // keep the water to the puddle basin (+ ruts dug out of it), not every low spot of the dirt patch
-          vec2 wRel = vWPos.xz - uEll.xy;
-          vec2 wLoc = vec2(dot(wRel, vec2(uEll.z, uEll.w)), dot(wRel, vec2(-uEll.w, uEll.z)));
-          float wE2 = length(wLoc / vec2(${this.p.rx.toFixed(3)}, ${this.p.rz.toFixed(3)}));
-          float wDepth = uLevel - wGround - smoothstep(1.0, 1.35, wE2) * 0.05;
+          // only ground connected to the puddle basin holds water (CPU flood fill of the live height field):
+          // dig a rut out of the puddle and the water follows it; separate low spots stay dry
+          float wMask = texture2D(uMaskTex, (vWPos.xz - uMaskMin) / uMaskSize).r;
+          float wDepth = uLevel - wGround - (1.0 - wMask) * 0.04;
           // a thin band of wet, darker mud outside the waterline (soft shoreline)
           if (wDepth <= -0.014) discard;
           float wE = 0.006;
@@ -219,7 +263,7 @@ export class PuddleWater {
     tex.magFilter = tex.minFilter = THREE.LinearFilter;
     tex.generateMipmaps = false;
     tex.colorSpace = THREE.NoColorSpace;
-    this.local = { tex, data, i0, j0, w, h, version: -1, t: 1 };
+    this.local = { tex, data, i0, j0, w, h, t: 1 };
     this.refreshLocal();
   }
 
@@ -231,7 +275,160 @@ export class PuddleWater {
       L.data.set(src.subarray(so, so + L.w), j * L.w);
     }
     L.tex.needsUpdate = true;
-    L.version = this.ground.version;
+  }
+
+  /** Force a mask rebuild (e.g. after the garden was reset). */
+  invalidate(): void {
+    this.maskForce = true;
+    if (this.local) this.local.t = 10;
+  }
+
+  /**
+   * Water body = cells reached by a priority flood from the deepest basin cell, filled up to the level that holds
+   * the basin's (conserved) volume. Dig a rut out of the puddle and the water runs into it (and the level drops);
+   * separate low spots stay dry. Then a soft chamfer falloff for the shader mask.
+   */
+  private fillMask(): void {
+    const { i0, j0, w, h } = this.reg;
+    const H = this.ground.height;
+    const nx = GRID.nx;
+    const vis = this.visit;
+    vis.fill(0);
+    const area = GRID.cell * GRID.cell;
+    // seed: lowest cell in the central part of the basin
+    const ci = Math.floor((this.p.x - WORLD.minX) / GRID.cell) - i0;
+    const cj = Math.floor((this.p.z - WORLD.minZ) / GRID.cell) - j0;
+    const sr = Math.max(2, Math.round((Math.min(this.p.rx, this.p.rz) * 0.5) / GRID.cell));
+    let best = -1;
+    let bestH = Infinity;
+    for (let j = Math.max(0, cj - sr); j <= Math.min(h - 1, cj + sr); j++) {
+      for (let i = Math.max(0, ci - sr); i <= Math.min(w - 1, ci + sr); i++) {
+        const hh = H[(j0 + j) * nx + i0 + i];
+        if (hh < bestH) {
+          bestH = hh;
+          best = j * w + i;
+        }
+      }
+    }
+    if (best < 0) return;
+    const hk = this.heapK, hv = this.heapV;
+    let hn = 0;
+    const push = (k: number, v: number) => {
+      let c = hn++;
+      while (c > 0) {
+        const p = (c - 1) >> 1;
+        if (hk[p] <= k) break;
+        hk[c] = hk[p];
+        hv[c] = hv[p];
+        c = p;
+      }
+      hk[c] = k;
+      hv[c] = v;
+    };
+    const pop = (): number => {
+      const top = hv[0];
+      const k = hk[--hn], v = hv[hn];
+      let c = 0;
+      for (;;) {
+        let m = 2 * c + 1;
+        if (m >= hn) break;
+        if (m + 1 < hn && hk[m + 1] < hk[m]) m++;
+        if (hk[m] >= k) break;
+        hk[c] = hk[m];
+        hv[c] = hv[m];
+        c = m;
+      }
+      hk[c] = k;
+      hv[c] = v;
+      return top;
+    };
+    // first call: the volume the pristine basin holds at puddle.level
+    const fixedLevel = this.volume < 0;
+    const target = this.p.level;
+    let n = 0, sumH = 0, cur = -Infinity, vol = 0;
+    let level = target;
+    const stack = this.stack; // list of water cells
+    vis[best] = 2;
+    push(H[(j0 + (best / w | 0)) * nx + i0 + best % w], best);
+    while (hn > 0) {
+      const ch = hk[0];
+      const lv = Math.max(cur, ch);
+      if (fixedLevel) {
+        if (ch >= target) break;
+      } else if (n > 0 && n * lv - sumH >= this.volume) {
+        break;
+      }
+      const c = pop();
+      cur = lv;
+      stack[n++] = c;
+      sumH += ch;
+      const i = c % w, j = (c - i) / w;
+      for (let k = 0; k < 4; k++) {
+        const ni = i + (k === 0 ? 1 : k === 1 ? -1 : 0), nj = j + (k === 2 ? 1 : k === 3 ? -1 : 0);
+        if (ni < 0 || nj < 0 || ni >= w || nj >= h) continue;
+        const nc = nj * w + ni;
+        if (vis[nc]) continue;
+        vis[nc] = 2;
+        push(H[(j0 + nj) * nx + i0 + ni], nc);
+      }
+    }
+    if (fixedLevel) {
+      for (let k = 0; k < n; k++) {
+        const c = stack[k];
+        vol += target - H[(j0 + ((c - (c % w)) / w)) * nx + i0 + (c % w)];
+      }
+      this.volume = vol;
+      level = target;
+    } else {
+      level = n > 0 ? (this.volume + sumH) / n : target;
+    }
+    this.level = level;
+    if (this.u) this.u.uLevel.value = level;
+    vis.fill(0);
+    for (let k = 0; k < n; k++) vis[stack[k]] = 1;
+    void area;
+    // chamfer (3-4) distance from the water, mapped to a soft 0..255 falloff over ~10 cells
+    const D = this.dist;
+    const INF = 60000;
+    for (let c = 0; c < w * h; c++) D[c] = vis[c] ? 0 : INF;
+    for (let j = 0; j < h; j++) {
+      for (let i = 0; i < w; i++) {
+        const c = j * w + i;
+        let d = D[c];
+        if (d === 0) continue;
+        if (i > 0) d = Math.min(d, D[c - 1] + 3);
+        if (j > 0) {
+          d = Math.min(d, D[c - w] + 3);
+          if (i > 0) d = Math.min(d, D[c - w - 1] + 4);
+          if (i < w - 1) d = Math.min(d, D[c - w + 1] + 4);
+        }
+        D[c] = d;
+      }
+    }
+    for (let j = h - 1; j >= 0; j--) {
+      for (let i = w - 1; i >= 0; i--) {
+        const c = j * w + i;
+        let d = D[c];
+        if (d === 0) continue;
+        if (i < w - 1) d = Math.min(d, D[c + 1] + 3);
+        if (j < h - 1) {
+          d = Math.min(d, D[c + w] + 3);
+          if (i < w - 1) d = Math.min(d, D[c + w + 1] + 4);
+          if (i > 0) d = Math.min(d, D[c + w - 1] + 4);
+        }
+        D[c] = d;
+      }
+    }
+    const M = this.maskData;
+    let changed = false;
+    for (let c = 0; c < w * h; c++) {
+      const v = D[c] <= 3 ? 255 : Math.max(0, Math.round(255 * (1 - (D[c] - 3) / 30)));
+      if (M[c] !== v) {
+        M[c] = v;
+        changed = true;
+      }
+    }
+    if (changed) this.maskTex.needsUpdate = true;
   }
 
   private spawn(x: number, z: number, amp: number, t: number): void {
@@ -246,9 +443,18 @@ export class PuddleWater {
     (u.uWWind.value as THREE.Vector4).copy(wind);
     if (!this.skyFound) this.findSky();
     // fallback height copy
+    // the ground near the puddle only changes when the car (or what it throws) is close: refresh then
+    const cdx = car.position.x - this.p.x, cdz = car.position.z - this.p.z;
+    const near = cdx * cdx + cdz * cdz < (this.sphere.radius + 2.5) * (this.sphere.radius + 2.5);
+    this.maskT += dt;
+    if (this.maskForce || (near && this.maskT > 0.25) || this.maskT > 4) {
+      this.maskT = 0;
+      this.maskForce = false;
+      this.fillMask();
+    }
     if (!this.shared && this.local) {
       this.local.t += dt;
-      if (this.local.version !== this.ground.version && this.local.t > 0.08) {
+      if ((near && this.local.t > 0.1) || this.local.t > 4) {
         this.local.t = 0;
         this.refreshLocal();
       }
@@ -262,7 +468,7 @@ export class PuddleWater {
       const c = w.contact ? w.contactPoint : w.center;
       const dx = c.x - this.p.x, dz = c.z - this.p.z;
       if (dx * dx + dz * dz > this.sphere.radius * this.sphere.radius) continue;
-      const depth = this.p.level - this.ground.heightAt(c.x, c.z);
+      const depth = this.level - this.ground.heightAt(c.x, c.z);
       if (depth <= 0.001) continue;
       inWater++;
       this.wheelT[i] -= dt;
@@ -329,7 +535,7 @@ export class PuddleWater {
     this.frustum.setFromProjectionMatrix(this.pm);
     if (!this.frustum.intersectsSphere(this.sphere)) return;
     const cp = this.v.setFromMatrixPosition(cam.matrixWorld);
-    const level = this.p.level;
+    const level = this.level;
     if (cp.y <= level + 0.003) return;
     if (cp.distanceTo(this.sphere.center) > 45) return;
 
