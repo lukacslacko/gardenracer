@@ -18,8 +18,9 @@ export const HEADLIGHT = {
   /**
    * The SpotLight's own intensity (candela). The cookie carries the pattern scaled by cd / cdBase (half-float, so
    * values above 1 are fine): materials built from three's light chunks see the full pattern, while shaders that
-   * evaluate spot lights by hand without the cookie (the particles) see a plain cone of this modest intensity
-   * instead of the hot spot right in front of the lamp.
+   * evaluate spot lights by hand without the cookie (the grass blades, the particles) see a plain cone of this
+   * modest intensity instead of the hot spot. 1.5 cd puts the same ~8 lux as the cookie's flood (floodEv) on blades
+   * ~0.45 m ahead; more burnt the lawn right in front of the nose to a lime-yellow wedge.
    */
   cdBase: 1.5,
   /** light distance cutoff (m) */
@@ -49,12 +50,12 @@ export const HEADLIGHT = {
   /** LED lens emissive level (bloom) */
   lens: 14,
   /**
-   * Near-field limit (lux): the most the beam may put on a solid surface right in front of the lamps. 22 cd at
-   * 0.2 m would be ~550 lux on a rock / the shed / the fence (the lamp-lit lawn gets ~3-10 lux, nothing meters the
-   * frame), so CarModel scales the light down while an obstacle is closer than ~1.5 m (HeadlightNearField), the way
-   * a camera's auto exposure would.
+   * Near-field limit (lux): the most the beam may put on a solid surface in front of the lamps. 22 cd at 0.2 m would
+   * be ~550 lux on a rock / the shed / the fence (the lamp-lit lawn gets ~3-10 lux and nothing meters the frame: the
+   * face burnt out to white), so CarModel scales the light down while a solid is closer than ~3.3 m
+   * (HeadlightNearField), the way a camera's auto exposure would. 2 lux keeps the pale shed paint from blowing out.
    */
-  nearEv: 3,
+  nearEv: 2,
 };
 
 /** Relative hot-spot level of the beam at azimuth `a` (rad) off the axis, at the horizon (cookie x spot cone). */
@@ -70,8 +71,8 @@ export function beamGain(a: number): number {
 interface NearCyl { x: number; z: number; r: number; y0: number; y1: number }
 interface NearSeg { ax: number; az: number; bx: number; bz: number; nx: number; nz: number; len: number; y0: number; y1: number }
 
-/** obstacles further from the lamps than this (m) are left alone (22 cd at 1.9 m is ~6 lux) */
-const NEAR_RANGE = 3.0;
+/** solids further from the lamps than this (m) are left alone (22 cd at 3.5 m is ~1.8 lux < nearEv) */
+const NEAR_RANGE = 3.5;
 /** closest distance the estimate uses (m): touching or inside a bush counts as this */
 const NEAR_MIN = 0.05;
 /** azimuths of the ray fan used against walls (rad) */

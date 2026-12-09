@@ -443,11 +443,13 @@ export function buildCarParts(rig: CarRig): CarParts {
 
   buildInterior(rig, uber, led);
 
-  // camera points. Cockpit: a scale driver's eyes just behind the windscreen top, 2 cm under the roof: the roof
-  // edge sits at the top of a ~77 deg frame, the A-pillars and the dash frame the sides and the bottom and the
-  // bonnet line (~15 deg down) leaves the ground from ~0.4 m ahead of the nose in view. Bumper cam: just above the
-  // nose tip, high enough (~13 cm above the ground) to look over the lawn instead of into the grass blades.
-  const cockpitEye = v3(0, 0.103, -0.026);
+  // camera points. Cockpit: a scale driver leaning into the windscreen, eyes ~1.5 cm under its top edge: the roof and
+  // the windscreen banner stay just above the frame, the cab sides only show in the lower corners, the cowl and the
+  // gauges (moved to the base of the windscreen for this) sit along the bottom edge and the bonnet line (~20 deg
+  // down) leaves the ground from ~0.45 m ahead of the nose in view. ~26 % of a 64 deg frame is car (was ~50 % from
+  // 2 cm further back, under the roof). Bumper cam: just above the nose tip, high enough (~13 cm above the ground)
+  // to look over the lawn instead of into the grass blades.
+  const cockpitEye = v3(0, 0.1065, -0.044);
   const hoodEye = v3(0, 0.042, -0.254);
 
   return {
@@ -512,10 +514,12 @@ function buildInterior(rig: CarRig, uber: SkinBatch, led: SkinBatch): void {
   dash.setIndex(I);
   dash.computeVertexNormals();
   uber.add(dash, B, { color: '#ffffff', rough: 0.5, metal: 0.05, uvRect: [0, 0, 1, 1] });
-  // gauge binnacle + dials
+  // gauge binnacle + dials, at the front of the dash (the base of the windscreen) where the driver's view (cockpit
+  // eye) shows their upper halves along the bottom edge; tilted up towards the eye
   const g = ATLAS.gauge;
+  const gz = -0.104;
   for (const x of [-0.016, 0.016]) {
-    const m = mat(x, yAt(-0.084) + 0.0032, -0.084, -1.05);
+    const m = mat(x, yAt(gz) + 0.0042, gz, -0.7);
     uber.add(cylZ(0.0058, 0.006, 18), B, LOOK.plastic, chain(mat(0, 0, -0.003), m));
     const face = new THREE.CircleGeometry(0.0049, 20);
     uber.add(face, B, { color: '#ffffff', rough: 0.25, metal: 0, uvRect: g }, chain(mat(0, 0, 0.0002), m));

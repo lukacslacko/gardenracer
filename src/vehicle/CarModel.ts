@@ -73,11 +73,12 @@ export class CarModel {
   readonly root = new THREE.Group();
   /**
    * cockpit ("sitting in the car") eye position in chassis-local coordinates: a scale driver's eyes inside the cab,
-   * just behind the windscreen top and ~2 cm under the roof; roof edge, thin A-pillars and the dash frame the view
-   * (works with a near plane down to 0.01 and a vertical FOV up to ~80 deg). Set from the built geometry; updated
-   * every frame so it rides on the body (shell wobble) like the cab around it.
+   * leaning into the windscreen ~1.5 cm under its top edge; the cowl with the gauges and the bonnet frame the bottom,
+   * the cab sides the lower corners (~26 % of a 64 deg frame; works with a near plane down to 0.01 and a vertical FOV
+   * up to ~75 deg). Set from the built geometry; updated every frame so it rides on the body (shell wobble) like the
+   * cab around it.
    */
-  readonly cockpitEye = new THREE.Vector3(0, 0.103, -0.026);
+  readonly cockpitEye = new THREE.Vector3(0, 0.1065, -0.044);
   /** bumper camera position in chassis-local coordinates (above the nose tip, over the lawn's grass blades) */
   readonly hoodEye = new THREE.Vector3(0, 0.042, -0.254);
   headlightsOn = false;
@@ -367,10 +368,12 @@ export class CarModel {
     const hs = this.headSpot;
     if (hs) {
       // point-blank limiter: a rock / the shed / the fence / a bush right in front of the lenses would get hundreds
-      // of lux (nothing meters the frame): scale the beam so the nearest solid gets at most HEADLIGHT.nearEv. Down
-      // fast, back up over ~0.2 s (hides the switch when the beam slides off a corner).
+      // of lux (nothing meters the frame): scale the beam so the brightest solid gets at most HEADLIGHT.nearEv. Down
+      // fast (~40 ms), back up over ~0.4 s (hides the switch when the beam slides off a corner or past a post).
       const bm = this.beam;
       let near = 1;
+      bm.peakLux = 0;
+      bm.nearest = Infinity;
       if (head > 0.002 && nearField) {
         const q = state.quaternion;
         _lp.copy(HEAD_POS).applyQuaternion(q).add(state.position);
