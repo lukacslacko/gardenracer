@@ -259,7 +259,7 @@ export class Game {
     }
     this.cameraRig.update(dt, rs, this.car);
     this.terrain.update(cam);
-    this.grass.update(pdt, cam, this.time, night);
+    this.grass.update(pdt, cam, this.time, night, rs);
     this.garden.update(pdt, this.time, night, cam, rs);
     this.lighting.update(dt, rs.position, cam);
     this.gateMarkers.update(dt, this.lapTimer.state, night, this.time);
