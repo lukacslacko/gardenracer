@@ -31,6 +31,12 @@ export const renderEnv = {
   night: 0,
   /** hours 0..24 */
   timeOfDay: 13,
+  /**
+   * true while a time-of-day transition (N toggle, settings preset) races through the hours: the night factor can
+   * change by 1 within a second, so things that react to it with real-time damping or start-up effects (lamp warm-up
+   * and flicker) may follow it directly instead
+   */
+  timeTransition: false,
   /** 0..1 visibility of the sun disk above the horizon (for glare/flares) */
   sunVisible: 1,
   /** bloom threshold in exposed units; lights brighter than this glow */

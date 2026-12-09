@@ -45,6 +45,22 @@ export interface LightingTuning {
   /** extra hemisphere fill relative to the sky irradiance (materials without env, bounce light) */
   hemiGain: number;
   /**
+   * Sky fill (environment + hemisphere light together, so their ratio — which the lamp pool decals rely on — stays
+   * the same) is raised by up to this share while the sun is within a few degrees of the horizon: the single-
+   * scattering sky misses most of the twilight sky's multiple scattering, and without it the garden was darker just
+   * before the lamps come on / just after they go off than at full night with the lamps.
+   */
+  twilightFill: number;
+  /**
+   * Night readability: horizontal irradiance that moonlight + sky fill should reach at full night (scaled by the
+   * night factor). When the moon is low (dawn: it sets in the west) or shaded, the sky fill is raised to make up the
+   * difference, up to `ambientBoostMax` times. `nightShadowFill` is the minimum sky fill at full night (the moon
+   * shadows, the dark north half of the dirt patch).
+   */
+  nightFill: number;
+  nightShadowFill: number;
+  ambientBoostMax: number;
+  /**
    * auto-exposure. Daylight: exposure = key * Ev^-adapt (partial adaptation, so dusk stays moody), clamped to
    * [exposureMin, exposureMax]. Night: `nightExposure` under a high moon (Ev = nightEvRef), more when the scene is
    * darker (low moon, blue hour): nightExposure * (Ev / nightEvRef)^-nightAdapt, clamped to
@@ -56,6 +72,11 @@ export interface LightingTuning {
   exposureAdapt: number;
   exposureMin: number;
   exposureMax: number;
+  /**
+   * exposure cap once the garden lamps are on (night factor above ~0.15): twilight adaptation (up to exposureMax)
+   * blew the 9 cd lamp pools out to floodlit orange dirt and acid-yellow lawn from 20.4 h and before dawn
+   */
+  lampExposure: number;
   nightExposure: number;
   nightEvRef: number;
   nightAdapt: number;
@@ -89,13 +110,18 @@ export interface LightingTuning {
 export const DEFAULT_TUNING: LightingTuning = {
   sunScale: 3.4,
   skyGain: 2.6,
-  moonLight: 0.28,
+  moonLight: 0.34,
   moonSky: 0.06,
-  moonTint: [0.62, 0.75, 1.0],
+  // cool but not saturated (hue ~215 deg): a deep blue moon on brown soil, mixed with the amber lamps, read mauve
+  moonTint: [0.7, 0.82, 1.0],
   lightPollution: [0.0045, 0.0029, 0.0016],
   nightFloor: [0.00022, 0.0003, 0.00055],
   envGain: 1.0,
   hemiGain: 0.3,
+  twilightFill: 0.5,
+  nightFill: 0.2,
+  nightShadowFill: 0.06,
+  ambientBoostMax: 3.5,
   // noon ~1.3, morning ~1.75, dusk ~2.5, blue hour ~3.8, night 3.3: at a low sun most of the garden is in the shade
   // of the fence, hedges and trees, so the "camera" adapts more (0.3 left shaded dusk views murky, half the pixels
   // < 20/255). 1.87 left sunny noon dim and flat (median luma ~60/255, no highlights).
@@ -103,6 +129,7 @@ export const DEFAULT_TUNING: LightingTuning = {
   exposureAdapt: 0.55,
   exposureMin: 0.3,
   exposureMax: 4.2,
+  lampExposure: 3.45,
   nightExposure: 3.3,
   nightEvRef: 0.21,
   nightAdapt: 0.5,
@@ -228,6 +255,8 @@ export class Lighting {
   readonly dome: THREE.Mesh;
   /** true while the directional light is the moon */
   moonIsLight = false;
+  /** current sky fill multiplier on the environment + hemisphere light (1 by day; see LightingTuning.twilightFill) */
+  ambientBoost = 1;
 
   private readonly renderer: THREE.WebGLRenderer;
   private readonly quality: QualitySettings;
@@ -340,6 +369,7 @@ export class Lighting {
     this.pendingHours = 0;
     if (instant) {
       this.anim = null;
+      renderEnv.timeTransition = false;
       this.applyHours(h);
       this.bakeSky();
       this.bakeEnv();
@@ -416,6 +446,7 @@ export class Lighting {
       this.applyHours(wrapHours(a.from + a.delta * s));
       if (a.t >= 1) {
         this.anim = null;
+        renderEnv.timeTransition = false;
         this.envAge = 1e9; // force a final env refresh
       }
     } else if (this.timeScale !== 0 && dt > 0) {
@@ -445,7 +476,7 @@ export class Lighting {
     this.curExposure += (this.exposureTarget - this.curExposure) * damp(this.anim ? 8 : 3, dt);
     this.applyExposure();
     this.fog.density += (this.fogDensityTarget - this.fog.density) * damp(2, dt);
-    this.scene.environmentIntensity = this.tuning.envGain * this.skyIrrLum;
+    this.scene.environmentIntensity = this.tuning.envGain * this.skyIrrLum * this.ambientBoost;
     renderEnv.envIntensity = this.scene.environmentIntensity;
 
     // fog colour: the horizon radiance in the view direction (warm towards a low sun) is what kilometres of LIT air
@@ -505,6 +536,7 @@ export class Lighting {
     // a path through the twilight takes a little longer (acc = mean pacing weight; 1 without twilight)
     const dur = this.transitionSeconds * Math.min(1 + 0.12 * (acc - 1), 1.35);
     this.anim = { from, delta, t: 0, dur };
+    renderEnv.timeTransition = true;
   }
 
   /** share of the path's hours reached after share `s` of the transition time (inverse of animCost) */
@@ -688,22 +720,39 @@ export class Lighting {
     u.uCloudMoon.value.set(cm * mt[0], cm * mt[1], cm * mt[2]);
     u.uCloudAmbient.value.set(ir, ig, ib).multiplyScalar(0.33).add(_v.set(gr, gg, gb).multiplyScalar(0.12));
 
-    // hemisphere light: physically the env map already provides sky light; this is extra bounce/fill
-    const il = this.skyIrrLum;
-    this.hemi.color.setRGB(ir / il, ig / il, ib / il);
-    this.hemi.groundColor.setRGB(gr / il, gg / il, gb / il);
-    this.hemi.intensity = tu.hemiGain * il;
-
     // night factor (drives lamps / headlights in other modules)
     this.night = smoothstep(4 * DEG, -10 * DEG, sunEl);
     renderEnv.night = this.night;
 
-    // exposure: partial adaptation to the scene illuminance (vertical + horizontal mix)
+    // sky fill boost (environment and hemisphere light scaled together, see LightingTuning.twilightFill / nightFill)
+    const il = this.skyIrrLum;
+    const fillK = Math.max(tu.envGain + tu.hemiGain, 1e-3) * il;
+    // (from a sun at 12 deg: at dusk / early morning most of the garden is already in the shade of the fence, hedges
+    // and houses and lit by the sky alone; the shaded dirt was crushed to featureless dark chocolate)
+    let boost = 1 + tu.twilightFill * smoothstep(12 * DEG, 3 * DEG, sunEl) * smoothstep(-10 * DEG, -3 * DEG, sunEl);
+    // from sunset on, moon + sky light should not fall below the night level: in civil twilight the real sky is far
+    // brighter than a moonlit night (the model's single-scattering sky at -3 deg was a quarter of it)
+    const afterSunset = smoothstep(3 * DEG, -1 * DEG, sunEl);
+    const moonH = this.moonIsLight ? lightI * Math.max(L.y, 0) : 0;
+    boost = Math.max(boost, (tu.nightShadowFill * afterSunset) / fillK, (tu.nightFill * afterSunset - moonH) / fillK);
+    this.ambientBoost = Math.min(boost, Math.max(tu.ambientBoostMax, 1));
+    renderEnv.skyIrradiance.multiplyScalar(this.ambientBoost);
+
+    // hemisphere light: physically the env map already provides sky light; this is extra bounce/fill
+    this.hemi.color.setRGB(ir / il, ig / il, ib / il);
+    this.hemi.groundColor.setRGB(gr / il, gg / il, gb / il);
+    this.hemi.intensity = tu.hemiGain * il * this.ambientBoost;
+
+    // exposure: partial adaptation to the scene illuminance (vertical + horizontal mix). The sky fill boost is left
+    // out on purpose: it lifts the twilight / night instead of being adapted away.
     const Ev = lightI * (0.3 + 0.7 * Math.max(L.y, 0)) + il;
     const Evc = Math.max(Ev, 1e-5);
     const dayExp = clamp(tu.exposureKey * Math.pow(Evc, -tu.exposureAdapt), tu.exposureMin, tu.exposureMax);
     const nightExp = clamp(tu.nightExposure * Math.pow(Evc / tu.nightEvRef, -tu.nightAdapt), tu.nightExposure, Math.max(tu.exposureMax, tu.nightExposure));
-    this.exposureTarget = dayExp + (nightExp - dayExp) * smoothstep(0, Math.max(tu.nightBlendEnd, 1e-3), this.night);
+    const adapted = dayExp + (nightExp - dayExp) * smoothstep(0, Math.max(tu.nightBlendEnd, 1e-3), this.night);
+    // once the lamps are on (they switch on between night 0.05 and 0.13) the eye adapts to them, not to the dark sky
+    const lampCap = tu.exposureMax + (tu.lampExposure - tu.exposureMax) * smoothstep(0.03, 0.15, this.night);
+    this.exposureTarget = Math.min(adapted, lampCap);
     renderEnv.bloomThreshold = tu.bloomThreshold + (tu.bloomThresholdNight - tu.bloomThreshold) * this.night;
 
     // fog: thicker haze at night and around sunrise/sunset
@@ -793,7 +842,7 @@ export class Lighting {
     } else {
       this.pmrem.fromCubemap(src, this.pmremTarget);
     }
-    this.scene.environmentIntensity = this.tuning.envGain * this.skyIrrLum;
+    this.scene.environmentIntensity = this.tuning.envGain * this.skyIrrLum * this.ambientBoost;
     renderEnv.envIntensity = this.scene.environmentIntensity;
     this.envDirty = false;
     this.envSunDir.copy(this.sunDir);

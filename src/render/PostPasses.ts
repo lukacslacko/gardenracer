@@ -502,7 +502,7 @@ uniform sampler2D tShafts;
 uniform vec2 uAORes;
 uniform float uExposure, uBloomStrength, uAOStrength, uNight, uTime, uShaftStrength;
 uniform float uLookPower, uLookSat, uLookOffset, uSaturation, uVignette, uScotopic, uDither, uGrain, uDebug;
-uniform vec3 uShadowTint, uHighlightTint;
+uniform vec3 uShadowTint, uHighlightTint, uScotopicTint;
 uniform vec2 uResolution;
 ${DEPTH_GLSL}
 varying vec2 vUv;
@@ -584,10 +584,12 @@ void main() {
   c += textureLod(tBloom, vUv, 0.0).rgb * uBloomStrength;
 #endif
   if (uShaftStrength > 0.0) c += textureLod(tShafts, vUv, 0.0).rgb * uShaftStrength;
-  // night vision (Purkinje): dim regions lose colour and shift to blue; lamp-lit regions keep their warmth
+  // night vision (Purkinje): dim regions lose colour and shift to blue-grey; lamp-lit regions keep their warmth. The
+  // tint must stay close to the complement of warm soil (azure, not deep blue), or mixing brown with it reads mauve
+  // (and lamp-lit dirt salmon, when the window reached up to the pools).
   float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
-  float sc = uScotopic * (1.0 - smoothstep(0.015, 0.35, lum));
-  c = mix(c, lum * vec3(0.62, 0.78, 1.15), sc);
+  float sc = uScotopic * (1.0 - smoothstep(0.004, 0.08, lum));
+  c = mix(c, lum * uScotopicTint, sc);
   // split toning (scene-referred): cool shadows, warm highlights
   float tl = clamp(log2(max(lum, 1e-5) / 0.18) * 0.18 + 0.5, 0.0, 1.0);
   c *= mix(uShadowTint, uHighlightTint, tl);
@@ -636,6 +638,10 @@ export interface GradeSettings {
   vignette: number;
   /** night-vision strength at full night */
   scotopic: number;
+  /** colour dim regions shift to at night (times their luminance; luminance of the tint < 1 also dims them) */
+  scotopicTint: THREE.Color;
+  /** colour-grade saturation at full night (mesopic vision; `saturation` by day) */
+  saturationNight: number;
   dither: number;
   /** film grain at full night (0 by day) */
   grain: number;
@@ -678,6 +684,7 @@ export class FinalPass {
       uGrain: { value: 0 },
       uShadowTint: { value: new THREE.Color(1, 1, 1) },
       uHighlightTint: { value: new THREE.Color(1, 1, 1) },
+      uScotopicTint: { value: new THREE.Color(0.7, 0.88, 1.06) },
       uResolution: { value: new THREE.Vector2(1, 1) },
       uDebug: { value: 0 },
     }, defines);
