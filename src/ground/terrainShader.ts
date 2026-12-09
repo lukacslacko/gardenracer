@@ -139,7 +139,11 @@ export const TERRAIN_FRAGMENT_MAIN = /* glsl */ `
   float dOut = gardenOutsideDist(xz);
   vec4 S = texture2D(uSurfaceTex, guv);
   vec4 S2 = texture(uTerrainWearTex, vec3(guv, 0.0));
+#ifndef TERRAIN_NO_PRINTS
   vec4 TP = texture(uTerrainWearTex, vec3(guv, 1.0));
+#else
+  vec4 TP = vec4(0.5, 0.5, 0.5, 0.0);   // perf A/B probe: no prints
+#endif
   // lateral position on the printing tyre; its screen derivatives give the tyre's axes (uniform control flow here)
   float tvN = TP.b * 2.0 - 1.0;
   vec2 tvD = vec2(dFdx(tvN), dFdy(tvN));
@@ -313,12 +317,12 @@ export const TERRAIN_FRAGMENT_MAIN = /* glsl */ `
   float pressS = press * soilW;
   float wearS = wear * soilW;
   float piledS = piled * soilW * (1.0 - pressS);
-  albedo *= mix(vec3(1.0), vec3(0.86, 0.82, 0.78), pressS) * mix(vec3(1.0), vec3(0.83, 0.77, 0.71), wearS);
+  albedo *= mix(vec3(1.0), vec3(0.87, 0.82, 0.76), pressS) * mix(vec3(1.0), vec3(0.84, 0.76, 0.67), wearS);
   albedo *= 1.0 + 0.12 * piledS;
   float damp = smoothstep(0.3, 0.55, wet);
   rough += (-0.06 * pressS - 0.08 * wearS) * (0.4 + 0.6 * damp) + 0.05 * piledS;
   rough = mix(rough, max(rough, 0.76), soilW * (1.0 - damp));
-  tSpec += (0.02 * pressS + 0.06 * wearS) * damp - 0.05 * piledS;
+  tSpec += (0.02 * pressS + 0.06 * wearS) * damp - 0.04 * wearS * (1.0 - damp) - 0.05 * piledS;
   // dug below the pristine surface: subsoil is darker, redder and holds moisture
   float dug = smoothstep(0.002, 0.025, -dig) * keep * (1.0 - lawnW);
   albedo *= mix(vec3(1.0), vec3(0.94, 0.9, 0.87), dug);
@@ -339,13 +343,15 @@ export const TERRAIN_FRAGMENT_MAIN = /* glsl */ `
     float det = dxz.x * dyz.y - dxz.y * dyz.x;
     vec2 gv = vec2(tvD.x * dyz.y - tvD.y * dxz.y, tvD.y * dxz.x - tvD.x * dyz.x) / (abs(det) > 1e-14 ? det : 1e-14);
     float gvl = length(gv);
+    vec2 cs = TP.rg * 2.0 - 1.0;
+    float csl = length(cs);
     // |grad| = 1 / TR_VREF = 20 inside a print; much steeper in the texel between a print's edge and unprinted
-    // ground (the stored position jumps there) or between two prints, where the pattern would be garbage
-    tAmp *= smoothstep(2.0, 6.0, gvl) * (1.0 - smoothstep(30.0, 45.0, gvl));
+    // ground (the stored position jumps there) or between two prints, where the pattern would be garbage; there the
+    // interpolated phase vector also shrinks (and atan(0, 0) is undefined)
+    tAmp *= smoothstep(2.0, 6.0, gvl) * (1.0 - smoothstep(30.0, 45.0, gvl)) * smoothstep(0.25, 0.5, csl);
     if (tAmp > 0.02) {
       vec2 rgt = gv / gvl;
       vec2 fwd = vec2(rgt.y, -rgt.x);
-      vec2 cs = TP.rg * 2.0 - 1.0;
       float sig = atan(cs.y, cs.x) * (TR_PERIOD / 6.2831853);
       float vv = tvN * TR_VREF;
       // pixel footprint along the tyre's circumference / across it

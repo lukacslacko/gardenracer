@@ -8,11 +8,13 @@
 // Material: MeshPhysicalMaterial (three's lights, shadows, fog, env map) + onBeforeCompile: per-pixel normals from
 // the mip-mapped detail map (gradient of the live height field) combined with procedural micro-normals;
 // height-blended texture-array layers (packed dirt, loose soil, gravel, lawn, worn lawn) driven by the simulated
-// surface fields; wetness / glossy mud / water films in rut floors; cavity AO; per-pixel specular intensity.
+// surface fields; wetness / glossy mud / water films in rut floors; cavity AO; per-pixel specular intensity;
+// the knob print of the last tyre over each soil cell (GroundTextures tyre-print layer, band-limited by distance).
 // Shadows: receives all; casts into the sun shadow (rut self-shadowing at low sun) and, near the camera, into spot
 // shadows (headlights), with a matching displaced depth material.
 // Texture units used by the colour program: heightTex, surfaceTex, wearTex, detailTex, matA, matB (6; the terrain
-// reads grassFlat / wetness from wearTex, so it does not sample surfaceTex2, which grass and water still use).
+// reads grassFlat / wetness from wearTex, so it does not sample surfaceTex2, which grass and water still use; the
+// tyre prints are a second layer of the wearTex array, so they need no unit of their own).
 // Gravel close to the camera gets parallax occlusion (look.parallax, off on low quality).
 import * as THREE from 'three';
 import type { QualitySettings } from '../core/config';
@@ -66,7 +68,8 @@ export class TerrainRenderer {
   };
   /** debug view (URL ?terrainDebug=n): 0 off, 1 LOD levels, 2 normals, 3 layer weights (soil/lawn/gravel),
    *  4 roughness, 5 specular intensity, 6 AO, 7 dig/berm/cavity, 8 wear (press/wear/piled),
-   *  9 skip material layers (perf probe) */
+   *  9 skip material layers (perf probe), 10 tyre print (knob dent / amplitude / crispness).
+   *  A/B perf probe: material.defines.TERRAIN_NO_PRINTS = 1 (+ material.needsUpdate) compiles the prints out. */
   debugView = 0;
 
   private readonly geometry: THREE.InstancedBufferGeometry;
