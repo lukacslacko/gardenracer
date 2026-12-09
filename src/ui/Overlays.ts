@@ -18,6 +18,11 @@ export interface OverlayHost {
 }
 
 const TIME_PRESETS: Array<[string, number]> = [['Morning', 8.5], ['Day', 13], ['Dusk', 19.6], ['Night', 23]];
+/**
+ * A preset's time-of-day transition runs ~3 s (Lighting.transitionSeconds) and may pass through the night: the
+ * clicked preset stays highlighted meanwhile instead of following the day / night state.
+ */
+const PRESET_HOLD_MS = 3600;
 
 const DRIVE_CODES = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']);
 const QUALITY_LEVELS: QualityLevel[] = ['low', 'medium', 'high', 'ultra'];
@@ -44,6 +49,8 @@ export class Overlays {
   private readonly qualityBtns = new Map<QualityLevel, HTMLButtonElement>();
   private readonly timeBtns = new Map<string, HTMLButtonElement>();
   private timePreset = 'Day';
+  /** performance.now() until which the clicked time preset keeps its highlight (see PRESET_HOLD_MS) */
+  private presetHold = 0;
   private readonly kmhBtn: HTMLButtonElement;
   private readonly mphBtn: HTMLButtonElement;
   private readonly lightsSw: Switch;
@@ -96,10 +103,12 @@ export class Overlays {
     const pad = h('div', 'gr-pad', `<div class="gr-sec-title">Gamepad</div>`, this.helpCard);
     const padGrid = h('div', 'gr-pad-grid', undefined, pad);
     for (const r of GAMEPAD_HELP) h('span', '', `${r.keys.map((k) => `<span class="gr-kbd">${esc(k)}</span>`).join('')}${esc(r.label)}`, padGrid);
+    // (sticky at the bottom of the card: "Let's drive" stays visible on short screens while the rest scrolls)
     const foot = h(
       'div',
-      'gr-card-foot',
-      '<span class="gr-foot-hint">Hit <kbd>W</kbd> to start driving · hold <kbd>Shift</kbd> for gentle throttle on loose ground · <kbd>H</kbd> brings this back</span>',
+      'gr-card-foot gr-sticky-foot',
+      '<span class="gr-foot-hint gr-foot-2"><span>Hit <kbd>W</kbd> to start driving · hold <kbd>Shift</kbd> for gentle throttle · <kbd>H</kbd> brings this back</span>' +
+        '<span class="gr-foot-sub">New to RC cars? <b>Settings → Throttle limit 60%</b> tames the launch.</span></span>',
       this.helpCard,
     );
     button('gr-btn gr-primary', `Let's drive ${ICONS.play}`, () => this.closeModal(), foot);
@@ -145,6 +154,7 @@ export class Overlays {
         if (this.host.setTime) this.host.setTime(hours);
         else if ((hours > 20 || hours < 6) !== this.night > 0.5) this.host.action('dayNight');
         this.markTime(name);
+        this.presetHold = performance.now() + PRESET_HOLD_MS;
       }, tSeg));
     }
     this.markTime('Day');
@@ -224,6 +234,11 @@ export class Overlays {
     return this.modal !== null || this.paused;
   }
 
+  /** the help card is up as the first-run welcome (W closes it and drives off) */
+  get firstRun(): boolean {
+    return this.modal === 'help' && this.helpFirstRun;
+  }
+
   openHelp(firstRun: boolean): void {
     this.helpFirstRun = firstRun;
     this.modal = 'help';
@@ -291,11 +306,12 @@ export class Overlays {
   /** reflect game state in the settings controls (cheap; only touches the DOM on change) */
   sync(night: number, headlights: boolean, muted: boolean): void {
     const n = night > 0.5 ? 1 : 0;
-    if (n !== this.night) {
-      this.night = n;
-      // the N key / chip toggles between day and night: keep the highlight consistent with it
-      if (n === 1 && this.timePreset !== 'Night') this.markTime('Night');
-      if (n === 0 && this.timePreset === 'Night') this.markTime('Day');
+    this.night = n;
+    // the N key / chip toggles between day and night: keep the highlight consistent with it — but not while a
+    // clicked preset is still on its way (Morning from Dusk passes through the night), and only once the state
+    // really contradicts the preset (Morning / Day / Dusk are all "day"; a dusk that has turned to night is Night)
+    if (performance.now() >= this.presetHold && (n === 1) !== (this.timePreset === 'Night')) {
+      this.markTime(n === 1 ? 'Night' : 'Day');
     }
     if (headlights !== this.lightsSw.on) this.setSwitch(this.lightsSw, headlights);
     if (!muted !== this.soundSw.on) this.setSwitch(this.soundSw, !muted);

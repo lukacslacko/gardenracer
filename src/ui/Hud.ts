@@ -1,12 +1,19 @@
-// On-screen HUD (DOM overlay): brand, lap panel (clock, per-gate delta vs best, gate progress, next gate, void lap,
-// last / best), next-gate pointer, arc speedometer, toasts for bus 'notify' + 'lap' events, compact lap / best /
-// wrong-way banner, camera label on change, status chips + camera button, help overlay (first start), pause menu,
-// settings (quality, sound, day/night, shake, units, throttle limit, traction assist, ghost, cockpit stabilisation,
-// reset garden with confirmation). Per-frame update only touches the DOM when something changed.
+// On-screen HUD (DOM overlay): brand, lap panel (clock, per-gate delta vs best, gate progress, next gate, the gate
+// skipped and still open, last / best, this session's laps), next-gate pointer, arc speedometer, toasts for bus
+// 'notify' + 'lap' events, compact lap / best / wrong-way banner, camera label on change, status chips (camera, day /
+// night, headlights, sound, controls — all clickable), help overlay (first start), pause menu, settings (quality,
+// sound, day/night, shake, units, throttle limit, traction assist, ghost, cockpit stabilisation, reset garden with
+// confirmation). Help, settings and confirmation cards pause the game while they are open (if it was running) and
+// resume it on close. Per-frame update only touches the DOM when something changed.
+//
+// Skipped gates (LapTimer): crossing a later gate while one is still open does not void the lap — the timer waits for
+// the open gate ('missed', repeated every few seconds). The HUD says "go back through it" and marks that gate; going
+// back through it continues the lap (it counts). Only crossing the finish line with the gate still open throws the
+// lap away ('missed' at the finish is followed by 'start' in the same tick: "Lap not counted").
 //
 // Game wiring: hud.onAction(a) -> Game.action(a); hud.onQuality(level) -> Game.setQuality(level);
-// hud.qualityLevel = current preset; hud.link({ camera, lapTimer, vehicle, ghost }) once (next-gate pointer, void
-// laps, true ground speed / reverse gear, ghost on/off). Owner: camera-input-hud.
+// hud.qualityLevel = current preset; hud.link({ camera, lapTimer, vehicle, ghost }) once (next-gate pointer, open
+// gate, true ground speed / reverse gear, ghost on/off). Owner: camera-input-hud.
 import type * as THREE from 'three';
 import type { QualityLevel } from '../core/config';
 import { bus } from '../core/events';
@@ -29,7 +36,7 @@ import { Speedometer } from './Speedometer';
 export interface HudLinks {
   /** the rendering camera (next-gate pointer projection) */
   camera: THREE.PerspectiveCamera;
-  /** lap timer: active track + state; lapValid / missedGate mark a void lap */
+  /** lap timer: active track + state; missedGate = the skipped gate the lap is waiting for (-1 = none) */
   lapTimer: { readonly track: TrackDef | null; readonly state: LapState; readonly lapValid?: boolean; readonly missedGate?: number };
   /** physics state: ground speed and the ESC's reverse gear for the speedometer, car position for the pointer */
   vehicle: VehicleState;
@@ -79,9 +86,9 @@ export class Hud {
   private readonly camPill: HTMLDivElement;
   private readonly camText: HTMLSpanElement;
   private readonly fpsEl: HTMLSpanElement;
-  private readonly lightsChip: HTMLDivElement;
-  private readonly soundChip: HTMLDivElement;
-  private readonly timeChip: HTMLDivElement;
+  private readonly lightsChip: HTMLButtonElement;
+  private readonly soundChip: HTMLButtonElement;
+  private readonly timeChip: HTMLButtonElement;
   private readonly padChip: HTMLDivElement;
   private readonly pauseBtn: HTMLButtonElement;
   private readonly pointer: GatePointer;
@@ -100,15 +107,22 @@ export class Hud {
   private lapRef: LapState | null = null;
   private knownBest: number | null = null;
   private readonly debug: boolean;
-  /** gate missed in the current lap (-1 = none) — the lap will not count */
+  /** gate skipped in the current lap that the timer waits for (-1 = none) */
   private voidGate = -1;
-  /** seconds since the lap became void (a miss and the line crossing in one tick get one toast) */
-  private voidAge = 0;
+  /** 'missed' event of this frame, toasted in update() unless the finish line threw the lap away in the same tick */
+  private pendingMiss = -1;
+  /** first gate skipped (and gone back for) in the running lap, for the session list (-1 = none) */
+  private lapMissed = -1;
+  /** the game was paused by opening a card (help / settings / confirm): resume when it closes */
+  private autoPaused = false;
+  /** active track id (the session list is per track) */
+  private trackId: string | null | undefined = undefined;
   /** lap state as of the previous frame (lap events arrive between two HUD updates) */
   private prevRunning = false;
   private prevNextGate = 0;
   private prevLapTime = 0;
   private nextKey = -2;
+  private nextBack = -2;
   private nextTrack: TrackDef | null = null;
   /** re-measure the panels the gate pointer keeps clear of (s) */
   private avoidTimer = 0;
@@ -154,15 +168,12 @@ export class Hud {
     // bottom-left status chips
     const bl = h('div', 'gr-bl', undefined, this.el);
     button('gr-chip gr-iconly gr-panel gr-chipbtn', ICONS.camera, () => this.act('camera'), bl, 'Next camera (C)');
-    this.timeChip = h('div', 'gr-chip gr-iconly gr-panel', ICONS.sun, bl);
-    this.lightsChip = h('div', 'gr-chip gr-iconly gr-panel', ICONS.headlights, bl);
-    this.soundChip = h('div', 'gr-chip gr-iconly gr-panel', ICONS.soundOn, bl);
+    this.timeChip = button('gr-chip gr-iconly gr-panel gr-chipact', ICONS.sun, () => this.act('dayNight'), bl, 'Day / night (N)');
+    this.lightsChip = button('gr-chip gr-iconly gr-panel gr-chipact', ICONS.headlights, () => this.act('headlights'), bl, 'Headlights (L)');
+    this.soundChip = button('gr-chip gr-iconly gr-panel gr-chipact', ICONS.soundOn, () => this.act('mute'), bl, 'Sound (K)');
     this.padChip = h('div', 'gr-chip gr-iconly gr-panel gr-hidesmall', ICONS.gamepad, bl);
     this.padChip.style.display = 'none';
-    h('div', 'gr-chip gr-panel gr-hidesmall', '<kbd>H</kbd>Controls', bl);
-    this.timeChip.title = 'Day / night (N)';
-    this.lightsChip.title = 'Headlights (L)';
-    this.soundChip.title = 'Sound (K)';
+    button('gr-chip gr-panel gr-hidesmall gr-chipact', '<kbd>H</kbd>Controls', () => this.overlays.toggleHelp(), bl, 'Controls (H)');
 
     this.speedo = new Speedometer(this.el);
 
@@ -191,16 +202,24 @@ export class Hud {
     bus.on('notify', (n) => this.toasts.show(n.text, n.kind === 'good' ? 'good' : n.kind === 'warn' ? 'warn' : 'info', n.duration ?? 2.8));
     bus.on('lap', (e) => this.onLap(e));
     bus.on('cameraMode', (c) => this.showCamera(c.label));
-    bus.on('trackChanged', () => {
+    bus.on('trackChanged', (e) => {
       this.pointer.invalidate();
       this.nextKey = -2;
       this.setVoid(-1);
+      this.pendingMiss = -1;
+      this.lapMissed = -1;
+      if (e.id !== this.trackId) {
+        if (this.trackId !== undefined) this.lapPanel.clearHistory();
+        this.trackId = e.id;
+      }
     });
 
     if (!params.test) {
+      // (the first-run card does not pause: nothing runs yet and W closes it and drives off)
       if (!getFlag('helpSeen')) this.overlays.openHelp(true);
       else this.toasts.show('Press H for controls · M to lay out a track', 'info', 4.5);
     }
+    this.overlays.onChange = () => this.onModalChange();
   }
 
   // ---- public API --------------------------------------------------------------------------------
@@ -242,6 +261,7 @@ export class Hud {
   update(dt: number, d: HudData): void {
     this.lapRef = d.lap;
     this.overlays.setPaused(d.paused);
+    if (this.autoPaused && !d.paused && this.overlays.modal === null) this.autoPaused = false;
     if (d.paused !== this.pausedShown) {
       this.pausedShown = d.paused;
       this.pauseBtn.innerHTML = d.paused ? ICONS.play : ICONS.pause;
@@ -252,7 +272,11 @@ export class Hud {
     if (L?.ghost && L.ghost.visible && (!settings.showGhost || L.ghost.position.distanceToSquared(L.camera.position) < 2.25)) {
       L.ghost.visible = false;
     }
-    this.voidAge += dt;
+    if (this.pendingMiss >= 0) {
+      const g = this.pendingMiss;
+      this.pendingMiss = -1;
+      this.toasts.show(`Missed gate ${g === 0 ? 'S/F' : g} — go back through it`, 'warn', 3.4);
+    }
     this.trackVoid(d.lap);
     if (!this.visible) {
       this.knownBest = d.lap ? d.lap.bestLap : null;
@@ -328,21 +352,43 @@ export class Hud {
     this.prevLapTime = lap ? lap.lapTime : 0;
   }
 
-  /** Void-lap state from the lap timer itself when linked (events are the fallback). */
+  /** Open (skipped) gate from the lap timer itself when linked (events are the fallback). */
   private trackVoid(lap: LapState | null): void {
     const t = this.links?.lapTimer;
     if (!lap || !lap.running) {
       if (this.voidGate >= 0) this.setVoid(-1);
       return;
     }
-    if (t && t.lapValid !== undefined) this.setVoid(t.lapValid ? -1 : (t.missedGate ?? 0));
+    if (t && t.missedGate !== undefined) this.setVoid(t.missedGate >= 0 ? t.missedGate : -1);
   }
 
   private setVoid(gate: number): void {
     if (gate === this.voidGate) return;
     this.voidGate = gate;
-    this.voidAge = 0;
     this.lapPanel.setVoid(gate);
+  }
+
+  /**
+   * A card opened or closed. Help, settings and confirmations cover the screen, so they pause a running game (the
+   * car would otherwise drive on, and the lap clock run, behind the card) and resume it when closed. Cards opened
+   * from the pause menu leave the pause alone, and the first-run help does not pause (W closes it and drives off).
+   */
+  private onModalChange(): void {
+    const ov = this.overlays;
+    if (ov.modal !== null) {
+      if (!this.autoPaused && !ov.paused && !ov.firstRun && this.onAction) {
+        this.autoPaused = true;
+        this.onAction('pause');
+        ov.setPaused(true);
+      }
+    } else if (this.autoPaused) {
+      this.autoPaused = false;
+      if (ov.paused && this.onAction) {
+        this.onAction('pause');
+        // hide the pause card now, not on the next update (no one-frame flash of it)
+        ov.setPaused(false);
+      }
+    }
   }
 
   /** Next-gate pointer + the "Next: ..." line in the lap panel. */
@@ -366,8 +412,13 @@ export class Hud {
     if (key !== this.nextKey || track !== this.nextTrack) {
       this.nextKey = key;
       this.nextTrack = track;
+      this.nextBack = -2;
+    }
+    const back = key >= 0 && key === this.voidGate ? 1 : 0;
+    if (back !== this.nextBack) {
+      this.nextBack = back;
       const g = track && key >= 0 && key < track.gates.length ? track.gates[key] : null;
-      this.lapPanel.setNext(g ? `${key === 0 ? 'Finish' : key} · ${gateLabel(g)}` : null);
+      this.lapPanel.setNext(g ? `${key === 0 ? 'Finish' : key} · ${gateLabel(g)}` : null, back === 1);
     }
   }
 
@@ -385,20 +436,31 @@ export class Hud {
   private onLap(e: LapEvent): void {
     const lap = this.links?.lapTimer.state ?? this.lapRef;
     switch (e.type) {
-      case 'start':
-        if (this.voidGate >= 0) {
-          // the line was crossed with a gate missed: the timer restarts without recording the lap
-          if (this.voidAge > 0.05) this.toasts.show(`Lap not counted — missed gate ${this.voidGate === 0 ? 'S/F' : this.voidGate}`, 'warn', 3);
-          this.setVoid(-1);
+      case 'start': {
+        // crossed the finish with a gate still open (warned before, or just now in the same tick): the timer starts
+        // a new lap without recording this one
+        const open = this.pendingMiss >= 0 ? this.pendingMiss : this.voidGate;
+        this.pendingMiss = -1;
+        this.lapMissed = -1;
+        if (open >= 0 && this.prevRunning) {
+          this.toasts.show(`Lap not counted — gate ${open === 0 ? 'S/F' : open} was skipped`, 'warn', 3.2);
+          this.lapPanel.addVoidLap(this.prevLapTime, open);
         } else if (this.prevRunning && this.prevNextGate === 1 && this.prevLapTime > 4) {
           // came back through the start / finish without passing gate 1: the timer silently restarts the lap
           this.toasts.show('Missed gate 1 — lap restarted', 'warn', 3);
         } else if (this.prevRunning) this.toasts.show('Timing restarted', 'info', 1.6);
         else this.toasts.show('Timing started — go!', 'good', 2.2);
+        this.setVoid(-1);
         break;
+      }
       case 'gate': {
-        // no delta from the timer = no comparison (no best yet, or a void lap): show the plain split
-        if (this.voidGate >= 0) break;
+        // the skipped gate taken on the way back: the lap goes on (and counts)
+        if (e.gate === this.voidGate) {
+          this.setVoid(-1);
+          this.pendingMiss = -1;
+          this.toasts.show('Back on track — this lap still counts', 'good', 1.8);
+        }
+        // no delta from the timer = no comparison (no best yet): show the plain split
         this.lapPanel.showDelta(e.delta ?? null, e.time);
         break;
       }
@@ -410,19 +472,26 @@ export class Hud {
         const lapNo = lap ? lap.lap : 0;
         this.banner.lap(lapNo, t, delta, best);
         this.lapPanel.showDelta(delta, t);
+        this.lapPanel.addLap(lapNo, t, this.lapMissed);
+        this.lapMissed = -1;
         if (best) this.knownBest = t;
         this.setVoid(-1);
         break;
       }
       case 'missed':
+        // a later gate was crossed while e.gate is still open: the lap waits for it (toast in update(); at the
+        // finish line a 'start' follows in the same tick and says the lap is lost instead)
         this.setVoid(e.gate);
-        this.toasts.show(`Missed gate ${e.gate === 0 ? 'S/F' : e.gate} — this lap won't count`, 'warn', 3.2);
+        this.pendingMiss = e.gate;
+        if (this.lapMissed < 0) this.lapMissed = e.gate;
         break;
       case 'wrongWay':
         this.banner.wrongWay();
         break;
       case 'reset':
         this.setVoid(-1);
+        this.pendingMiss = -1;
+        this.lapMissed = -1;
         this.toasts.show('Lap restarted', 'info', 1.8);
         break;
     }

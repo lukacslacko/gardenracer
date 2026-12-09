@@ -74,6 +74,23 @@ export const HUD_CSS = /* css */ `
 .gr-gatebar i.gr-fin:not(.gr-on):not(.gr-next) { background: repeating-linear-gradient(90deg, rgba(255,255,255,.55) 0 3px, rgba(0,0,0,.35) 3px 6px); }
 .gr-nextgate { display: flex; align-items: baseline; gap: 7px; margin-top: 6px; font-size: 12px; color: var(--gr-text); white-space: nowrap; overflow: hidden; }
 .gr-nextgate .gr-label { flex: none; color: #ffd21a; }
+.gr-nextgate.gr-back .gr-label { color: var(--gr-bad); animation: gr-pulse 1.1s ease-in-out infinite; }
+.gr-hist { margin-top: 8px; padding-top: 6px; border-top: 1px solid rgba(255,255,255,.09); }
+.gr-hist-btn { pointer-events: auto; cursor: pointer; display: flex; align-items: center; justify-content: space-between; width: 100%; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-shadow: inherit; }
+.gr-hist-btn:focus-visible { outline: 2px solid var(--gr-accent); outline-offset: 2px; }
+.gr-hist-chev { font-size: 15px; line-height: 1; color: var(--gr-dim); transition: transform .2s; }
+.gr-hist-chev.gr-open { transform: rotate(90deg); }
+.gr-hist-list { display: flex; flex-direction: column; gap: 1px; margin-top: 4px; }
+.gr-hist-list:empty { display: none; }
+.gr-hist-row { display: grid; grid-template-columns: 22px auto 1fr auto; align-items: baseline; gap: 6px; font-size: 12px; line-height: 1.35; color: var(--gr-dim); }
+.gr-hist-n { text-align: right; font-size: 11px; color: var(--gr-faint); }
+.gr-hist-t { font-weight: 700; color: var(--gr-text); }
+.gr-hist-note { font-size: 10.5px; font-weight: 700; color: #ffd21a; }
+.gr-hist-d { grid-column: 4; text-align: right; font-size: 11.5px; font-weight: 700; }
+.gr-hist-best .gr-hist-t, .gr-hist-star { color: var(--gr-best); }
+.gr-hist-star { font-size: 10px; letter-spacing: .12em; text-transform: uppercase; }
+.gr-hist-void .gr-hist-t { text-decoration: line-through; color: var(--gr-faint); font-weight: 600; }
+.gr-hist-void .gr-hist-d { grid-column: 3 / 5; color: var(--gr-bad); font-size: 10.5px; }
 .gr-nextgate b { font-weight: 650; overflow: hidden; text-overflow: ellipsis; }
 .gr-gatetext { font-size: 11.5px; font-weight: 700; color: var(--gr-dim); min-width: 44px; text-align: right; }
 .gr-hint { font-size: 12px; color: var(--gr-dim); margin-top: 7px; }
@@ -149,10 +166,12 @@ export const HUD_CSS = /* css */ `
 .gr-chip.gr-lit { color: var(--gr-sun); }
 .gr-chip.gr-muted svg { color: var(--gr-bad); }
 .gr-chip.gr-iconly { width: 30px; padding: 0; justify-content: center; }
-.gr-chipbtn { pointer-events: auto; cursor: pointer; color: var(--gr-text); font: inherit; transition: transform .15s, background .15s; }
-.gr-chipbtn:hover { transform: translateY(-1px); background: rgba(40, 48, 42, .7); }
-.gr-chipbtn:active { transform: scale(.95); }
-.gr-chipbtn:focus-visible { outline: 2px solid var(--gr-accent); outline-offset: 2px; }
+.gr-chipbtn { color: var(--gr-text); }
+.gr-chipbtn, .gr-chipact { pointer-events: auto; cursor: pointer; font: inherit; text-shadow: inherit; transition: transform .15s, background .15s, color .15s; }
+.gr-chipbtn:hover, .gr-chipact:hover { transform: translateY(-1px); background: rgba(40, 48, 42, .7); }
+.gr-chipact:hover:not(.gr-lit) { color: var(--gr-text); }
+.gr-chipbtn:active, .gr-chipact:active { transform: scale(.95); }
+.gr-chipbtn:focus-visible, .gr-chipact:focus-visible { outline: 2px solid var(--gr-accent); outline-offset: 2px; }
 .gr-chip kbd { margin-right: 2px; }
 
 /* ---- speedometer -------------------------------------------------------------------------------- */
@@ -210,7 +229,14 @@ export const HUD_CSS = /* css */ `
 .gr-tip svg { width: 18px; height: 18px; flex: none; color: var(--gr-accent); margin-top: 1px; }
 .gr-tip b { color: var(--gr-text); display: block; font-size: 13px; margin-bottom: 2px; }
 .gr-card-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 16px; }
+/* the help card's footer stays at the bottom of the (scrolling) card: "Let's drive" is never below the fold */
+.gr-card-foot.gr-sticky-foot { position: sticky; bottom: -18px; z-index: 1; margin: 12px -26px -18px; padding: 12px 26px 16px;
+  background: linear-gradient(180deg, rgba(14, 17, 15, 0), rgba(14, 17, 15, .96) 16px); border-radius: 0 0 22px 22px; }
 .gr-foot-hint { font-size: 12.5px; color: var(--gr-dim); display: flex; align-items: center; gap: 6px; }
+.gr-foot-hint.gr-foot-2 { flex-direction: column; align-items: flex-start; gap: 4px; }
+.gr-foot-hint.gr-foot-2 > span { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.gr-foot-sub { font-size: 12px; color: var(--gr-dim); }
+.gr-foot-sub b { color: var(--gr-text); font-weight: 650; }
 .gr-btn {
   pointer-events: auto; display: inline-flex; align-items: center; justify-content: center; gap: 8px; height: 40px; padding: 0 18px;
   border-radius: 12px; border: 1px solid rgba(255,255,255,.14); background: rgba(255,255,255,.08); color: var(--gr-text);
@@ -265,6 +291,16 @@ export const HUD_CSS = /* css */ `
   .gr-card.gr-settings { width: min(900px, 94vw); }
   .gr-settings .gr-set { display: grid; grid-template-columns: 1fr 1fr; column-gap: 34px; }
   .gr-settings .gr-set-row:last-child { border-bottom: 1px solid rgba(255,255,255,.07); }
+}
+@media (max-height: 700px) {
+  /* small laptop windows: tighter help card (the sticky footer keeps "Let's drive" in view) */
+  .gr-card { padding-top: 14px; padding-bottom: 12px; }
+  .gr-card-foot.gr-sticky-foot { bottom: -12px; margin-bottom: -12px; padding-bottom: 12px; }
+  .gr-lead { margin: 4px 0 10px; font-size: 13.5px; line-height: 1.42; }
+  .gr-row { padding: 2.5px 0; }
+  .gr-tips { margin-top: 10px; }
+  .gr-tip { padding: 7px 10px; }
+  .gr-pad { margin-top: 10px; padding-top: 9px; }
 }
 @media (max-width: 760px) {
   .gr-cols, .gr-tips { grid-template-columns: 1fr; }
