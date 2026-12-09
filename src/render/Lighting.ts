@@ -82,8 +82,10 @@ export const DEFAULT_TUNING: LightingTuning = {
   nightFloor: [0.00022, 0.0003, 0.00055],
   envGain: 1.0,
   hemiGain: 0.3,
-  exposureKey: 1.42,
-  exposureAdapt: 0.3,
+  // noon ~1.0, morning ~1.36, dusk ~1.95: at a low sun most of the garden is in the shade of the fence, hedges and
+  // trees, so the "camera" adapts more (0.3 left shaded dusk views murky, half the pixels < 20/255)
+  exposureKey: 1.87,
+  exposureAdapt: 0.55,
   exposureMin: 0.3,
   exposureMax: 2.3,
   nightExposure: 3.3,
@@ -103,9 +105,13 @@ export const DEFAULT_TUNING: LightingTuning = {
 const LAT = 47 * DEG;
 const SUN_DEC = 14 * DEG;
 const SOLAR_NOON = 13.35;
-/** waxing gibbous moon: transits ~9.3 h after the sun, lower declination */
-const MOON_LAG_H = 9.35;
-const MOON_DEC = -8 * DEG;
+/**
+ * (almost) full moon: transits ~11.2 h after the sun on the celestial equator, so it rises in the east-south-east
+ * around dusk (~18.6 h), is ~39 deg up in the south-south-east at 23 h and sets only after sunrise (~6.5 h). The garden
+ * therefore never goes black between moonset and dawn (a waxing gibbous moon set at ~3.5 h, leaving 4-5.5 h unlit).
+ */
+const MOON_LAG_H = 11.2;
+const MOON_DEC = 0 * DEG;
 
 function celestialDir(hours: number, noon: number, dec: number, out: THREE.Vector3): THREE.Vector3 {
   const H = (hours - noon) * 15 * DEG;
@@ -183,6 +189,8 @@ export class Lighting {
   private pmremTarget: THREE.WebGLCubeRenderTarget | null = null;
 
   private anim: { from: number; delta: number; t: number } | null = null;
+  /** day-cycle time (hours) accumulated but not yet applied (see update) */
+  private pendingHours = 0;
   private skyDirty = true;
   private envDirty = true;
   private envAge = 1e9;
@@ -262,6 +270,7 @@ export class Lighting {
   /** hours 0..24. instant=false animates smoothly (forward in time) over `transitionSeconds`. */
   setTimeOfDay(hours: number, instant = false): void {
     const h = ((hours % 24) + 24) % 24;
+    this.pendingHours = 0;
     if (instant) {
       this.anim = null;
       this.applyHours(h);
@@ -337,7 +346,13 @@ export class Lighting {
         this.envAge = 1e9; // force a final env refresh
       }
     } else if (this.timeScale !== 0 && dt > 0) {
-      this.applyHours((((this.timeOfDay + this.timeScale * dt) % 24) + 24) % 24);
+      // automatic day cycle: recompute (CPU quadrature + sky cube re-bake) only once the sun has moved ~0.02 deg
+      // instead of every frame; steps that small are invisible in shadows and sky
+      this.pendingHours += this.timeScale * dt;
+      if (Math.abs(this.pendingHours) >= 1 / 720) {
+        this.applyHours((((this.timeOfDay + this.pendingHours) % 24) + 24) % 24);
+        this.pendingHours = 0;
+      }
     }
 
     // clouds drift

@@ -46,7 +46,7 @@ const AO_FRAG = /* glsl */ `
 ${DEPTH_GLSL}
 uniform vec2 uFullTexel;
 uniform vec2 uHalfRes;
-uniform float uRadius, uIntensity, uBias, uProjScale, uMaxDistance, uFrame;
+uniform float uRadius, uIntensity, uBias, uProjScale, uMaxDistance;
 varying vec2 vUv;
 float ign(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
 // snap to the centre of the full-resolution depth texel so position and depth always agree
@@ -73,7 +73,8 @@ void main() {
   float fade = 1.0 - smoothstep(uMaxDistance * 0.6, uMaxDistance, z);
   if (rPx < 1.0 || fade <= 0.0) { gl_FragColor = vec4(1.0, z, 0.0, 1.0); return; }
   rPx = min(rPx, 90.0);
-  float rnd = ign(gl_FragCoord.xy + uFrame * 5.588238) * 6.2831853;
+  // static (not per-frame) rotation noise: without temporal accumulation an animated pattern only adds flicker
+  float rnd = ign(gl_FragCoord.xy) * 6.2831853;
   float jitter = ign(gl_FragCoord.yx * 1.37 + 11.0);
   float r2 = uRadius * uRadius;
   float occ = 0.0;
@@ -129,7 +130,6 @@ export class AOPass {
   private readonly quad = new FullScreenQuad();
   private readonly aoMat: THREE.ShaderMaterial;
   private readonly blurMat: THREE.ShaderMaterial;
-  private frame = 0;
   private halfW = 1;
   private halfH = 1;
 
@@ -151,7 +151,6 @@ export class AOPass {
       uBias: { value: this.bias },
       uProjScale: { value: 1 },
       uMaxDistance: { value: this.maxDistance },
-      uFrame: { value: 0 },
     }, { SAMPLES: samples });
     this.blurMat = makeMaterial('post.aoBlur', AO_BLUR_FRAG, { tAO: { value: null }, uDir: { value: new THREE.Vector2() } });
   }
@@ -181,7 +180,6 @@ export class AOPass {
     u.uIntensity.value = this.intensity;
     u.uBias.value = this.bias;
     u.uMaxDistance.value = this.maxDistance;
-    u.uFrame.value = this.frame++ % 64;
     this.quad.material = this.aoMat;
     renderer.setRenderTarget(this.rtA);
     this.quad.render(renderer);
