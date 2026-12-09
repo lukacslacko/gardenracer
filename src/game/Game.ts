@@ -25,15 +25,36 @@ import { CarModel } from '../vehicle/CarModel';
 import { VehiclePhysics } from '../vehicle/VehiclePhysics';
 import { DEFAULT_SPEC } from '../vehicle/VehicleSpec';
 import { Garden } from '../world/Garden';
-import { SPAWN } from '../world/layout';
+import { PUDDLES, SPAWN } from '../world/layout';
 import { Autopilot } from './Autopilot';
 import { CameraRig } from './CameraRig';
+import { ProgramWatch, requestAllShadows, SceneExposure } from './gpuWarmup';
 import { Input, type GameAction } from './Input';
 
 const QUALITY_KEY = 'gardenracer.quality';
 /** night factor (0 day .. 1 night) above which the headlights come on by themselves, and below which they go off */
 const HEADLIGHTS_ON_NIGHT = 0.06;
 const HEADLIGHTS_OFF_NIGHT = 0.02;
+/**
+ * R (put the car back on its wheels where it is) is a rescue, not a brake: it works only when the car is tilted
+ * beyond RESCUE_TILT_COS (cos 60°) or on its roof, nearly at rest (< RESCUE_SPEED m/s), or stalled (has not moved
+ * STALL_RADIUS m for RESCUE_STALL_S s: wedged, beached, rocking on a berm).
+ */
+const RESCUE_TILT_COS = 0.5;
+const RESCUE_SPEED = 0.5;
+const STALL_RADIUS = 0.4;
+const RESCUE_STALL_S = 1;
+/** while a lap runs, the righted car is held this long (the marshal's time: the clock keeps running) */
+const MARSHAL_S = 0.7;
+/** lamp / car light combinations [lamps, car lights] every program and pipeline is warmed for */
+const LIGHT_COMBOS: ReadonlyArray<readonly [boolean, boolean]> = [[false, false], [true, false], [false, true], [true, true]];
+/**
+ * Order in which the warm-up draws the light combinations: every ordered pair of states (a toggle from any state to
+ * any other, and a state held) appears as two consecutive draws. A frame's shadow passes still see the previous
+ * frame's light counts (three.js renders shadow maps before it sets up the frame's lights), so the first frame after
+ * a toggle needs the new state's shadow casters drawn with depth programs keyed on the OLD state's counts.
+ */
+const WARM_SEQUENCE: readonly number[] = [0, 0, 1, 1, 2, 2, 3, 3, 0, 2, 1, 3, 2, 0, 3, 1, 0];
 
 export class Game {
   ready = false;
@@ -71,17 +92,30 @@ export class Game {
   private acc = 0;
   private lampsVisible = true;
   private carLightsVisible = true;
-  private prewarmed = false;
-  /** light states (bit 1 lamps, bit 2 car lights) still to be drawn once as warm-up frames */
-  private readonly warmStates: number[] = [];
+  /** true while prewarmGpu() cycles the sky / lights (automatic headlights ignore those day/night changes) */
+  private prewarming = false;
+  /** ?debug=1: logs programs compiled after the warm-up */
+  private programWatch: ProgramWatch | null = null;
   /** devicePixelRatio the pipeline was last sized for */
   private dpr = 1;
   /** frames since the track planner opened (0 = closed) */
   private plannerFrames = 0;
-  /** driver hints: time upside down / stuck with throttle, and the pause before the next hint */
+  /**
+   * driver hints: time on its side / roof, time pushing forward / backward without moving (both decay slowly, so
+   * "tried both ways" is remembered for a few seconds), and the pause before the next hint
+   */
   private upsideT = 0;
   private stuckT = 0;
+  private stuckRevT = 0;
   private hintCooldown = 0;
+  private lastHint: 'tilted' | 'wedged' | 'blocked' | '' = '';
+  private refuseCooldown = 0;
+  /** stall detector for R: time the car has stayed within STALL_RADIUS of (stallX, stallZ) */
+  private stallT = 0;
+  private stallX = 0;
+  private stallZ = 0;
+  /** > 0 while the righted car is held (marshal), see respawn() */
+  private marshalT = 0;
   /** true while TrackEditor.activate() runs ("Race this track"): its onTrackChanged puts the car on the start line */
   private activating = false;
   private reloading = false;
@@ -205,12 +239,14 @@ export class Game {
     this.syncRenderState(1);
 
     // initial look
-    this.lighting.setTimeOfDay(this.parseTime(this.params.time ?? 'day'), true);
+    const startHours = this.parseTime(this.params.time ?? 'day');
+    this.lighting.setTimeOfDay(startHours, true);
     // headlights switch on automatically at dusk (blue hour is already dark under the trees) and off after dawn.
     // Edge-triggered, so a player who switches them by hand (L) keeps their choice until the next dusk / dawn.
     let lastNight = this.lighting.night;
     this.car.setHeadlights(lastNight > HEADLIGHTS_ON_NIGHT);
     bus.on('nightChanged', ({ night }) => {
+      if (this.prewarming) return; // the warm-up's day / night is not the player's
       if (night > HEADLIGHTS_ON_NIGHT && lastNight <= HEADLIGHTS_ON_NIGHT && !this.car.headlightsOn) this.car.setHeadlights(true);
       if (night < HEADLIGHTS_OFF_NIGHT && lastNight >= HEADLIGHTS_OFF_NIGHT && this.car.headlightsOn) this.car.setHeadlights(false);
       lastNight = night;
@@ -241,7 +277,14 @@ export class Game {
     // settle camera
     for (let i = 0; i < 30; i++) this.cameraRig.update(1 / 30, this.renderState, this.car);
 
-    console.log(`[game] init ${(performance.now() - t0).toFixed(0)} ms, quality=${q.level}`);
+    const tw = performance.now();
+    try {
+      await this.prewarmGpu(startHours);
+    } catch (e) {
+      console.warn('[game] GPU warm-up failed', e);
+    }
+    if (this.params.debug) this.programWatch = new ProgramWatch(renderer);
+    console.log(`[game] init ${(performance.now() - t0).toFixed(0)} ms (GPU warm-up ${(performance.now() - tw).toFixed(0)} ms), quality=${q.level}`);
     this.lastFrame = performance.now();
     renderer.setAnimationLoop((t) => this.frame(t));
     this.ready = true;
@@ -256,11 +299,26 @@ export class Game {
       const c = this.input.control;
       if (Math.abs(c.throttle) > 0.1 || Math.abs(c.steer) > 0.3) this.autopilot.setMode('off');
     }
-    const ctl = this.autopilot.mode !== 'off' ? this.autopilot.drive(this.physics.state, this.apControl, TICK_DT) : this.input.control;
-    this.physics.step(TICK_DT, ctl);
+    if (this.marshalT > 0) {
+      // the marshal is putting the car back on its wheels: it stays where it is while the lap clock runs on
+      this.marshalT -= TICK_DT;
+    } else {
+      const ctl = this.autopilot.mode !== 'off' ? this.autopilot.drive(this.physics.state, this.apControl, TICK_DT) : this.input.control;
+      this.physics.step(TICK_DT, ctl);
+    }
     this.ground.tick(TICK_DT);
     this.lapTimer.tick(TICK_DT, this.physics.prevPosition, this.physics.state.position, this.physics.state.quaternion);
     this.time += TICK_DT;
+    // stall detector (see canRight)
+    const p = this.physics.state.position;
+    const dx = p.x - this.stallX, dz = p.z - this.stallZ;
+    if (dx * dx + dz * dz > STALL_RADIUS * STALL_RADIUS) {
+      this.stallX = p.x;
+      this.stallZ = p.z;
+      this.stallT = 0;
+    } else {
+      this.stallT += TICK_DT;
+    }
   }
 
   /** Run `seconds` of simulation instantly (used by ?warp= and tests). */
@@ -314,11 +372,6 @@ export class Game {
     }
     const frozen = this.paused || planning;
 
-    // warm-up frame (see prewarmLightStates): extra, still dark lights are on for the whole frame (every render in
-    // it, e.g. the puddle reflection, then sees the same light state)
-    const warm = this.warmStates.length > 0 ? this.warmStates.pop()! : 0;
-    if (warm) this.beginWarmFrame(warm);
-
     this.input.poll(dt);
     if (!frozen) {
       this.acc += dt;
@@ -355,11 +408,7 @@ export class Game {
     this.updateHud(dt, night);
     this.applyLightVisibility(night);
     this.pipeline.render(cam, dt, night);
-    if (warm) this.setLightState(this.lampsVisible, this.carLightsVisible);
-    if (!this.prewarmed) {
-      this.prewarmed = true;
-      void this.prewarmLightStates();
-    }
+    this.programWatch?.check();
   }
 
   private updatePlanner(dt: number): void {
@@ -383,37 +432,81 @@ export class Game {
   }
 
   /**
-   * A player who has rolled the car (or is stuck spinning the wheels) gets told how to put it back on its wheels.
-   * Not while the autopilot drives: it recovers by itself.
+   * Hints for a player in trouble (not while the autopilot drives: it recovers by itself). On its side or roof: R.
+   * Pushing into the fence / a trunk / the shed with the wheels digging: back out (R would only right the car where
+   * it is, still facing the obstacle). Blocked both ways (wedged, beached): R.
    */
   private updateDriverHints(dt: number): void {
     if (dt <= 0) return;
-    const p = this.physics;
-    const s = p.state;
-    const driving = this.autopilot.mode === 'off';
-    const upside = driving && p.upsideDown;
-    const stuck = driving && !upside && Math.abs(s.forwardSpeed) < 0.2 && Math.abs(this.input.control.throttle) > 0.5;
-    this.upsideT = upside ? this.upsideT + dt : 0;
-    this.stuckT = stuck ? this.stuckT + dt : Math.max(0, this.stuckT - 2 * dt);
+    const s = this.physics.state;
+    const driving = this.autopilot.mode === 'off' && this.marshalT <= 0;
+    const tilted = driving && this.tilted();
+    const slow = Math.abs(s.forwardSpeed) < 0.2;
+    const thr = this.input.control.throttle;
+    this.upsideT = tilted ? this.upsideT + dt : 0;
+    const blockedFwd = driving && !tilted && slow && thr > 0.5;
+    const blockedRev = driving && !tilted && slow && thr < -0.5;
+    this.stuckT = blockedFwd ? Math.min(6, this.stuckT + dt) : Math.max(0, this.stuckT - 0.25 * dt);
+    this.stuckRevT = blockedRev ? Math.min(6, this.stuckRevT + dt) : Math.max(0, this.stuckRevT - 0.25 * dt);
     this.hintCooldown = Math.max(0, this.hintCooldown - dt);
-    if (this.hintCooldown > 0) return;
-    const key = this.input.device === 'gamepad' ? 'B' : 'R';
+    this.refuseCooldown = Math.max(0, this.refuseCooldown - dt);
+    // blocked both ways (wedged, beached): the follow-up to a "back out" hint comes at once
+    const wedged = this.stuckT > 1.2 && this.stuckRevT > 1.2;
+    if (this.hintCooldown > 0 && !(wedged && this.lastHint === 'blocked')) return;
+    const pad = this.input.device === 'gamepad';
+    const keyReset = pad ? 'B' : 'R';
+    const restart = this.lapTimer.track && this.lapTimer.track.gates.length > 0 ? ` (or ${pad ? 'RB' : 'T'} to restart the lap)` : '';
     if (this.upsideT > 1.5) {
-      bus.emit('notify', { text: `Upside down? Press ${key} to flip the car back`, kind: 'warn', duration: 3.5 });
+      const roof = this.upY() < 0;
+      bus.emit('notify', {
+        text: roof ? `Upside down? Press ${keyReset} to flip the car back` : `On its side? Press ${keyReset} to put the car back on its wheels`,
+        kind: 'warn',
+        duration: 3.5,
+      });
       this.hintCooldown = 8;
-    } else if (this.stuckT > 2.5) {
-      bus.emit('notify', { text: `Stuck? Press ${key} to put the car back on its wheels`, kind: 'info', duration: 3 });
-      this.hintCooldown = 12;
+      this.lastHint = 'tilted';
+    } else if (wedged) {
+      bus.emit('notify', { text: `Wedged? Press ${keyReset} to put the car back on its wheels`, kind: 'info', duration: 3.5 });
+      this.hintCooldown = 10;
+      this.lastHint = 'wedged';
+      this.stuckT = this.stuckRevT = 0;
+    } else if (this.stuckT > 2.5 || this.stuckRevT > 2.5) {
+      const fwd = this.stuckT > 2.5;
+      const how = fwd ? `back out with ${pad ? 'LT' : 'S'}` : `drive out with ${pad ? 'RT' : 'W'}`;
+      bus.emit('notify', { text: `Blocked — ${how}${restart}`, kind: 'info', duration: 3.5 });
+      this.hintCooldown = 10;
+      this.lastHint = 'blocked';
     }
+  }
+
+  /** world-up component of the car's up axis (1 upright, 0 on its side, < 0 on its roof) */
+  private upY(): number {
+    const q = this.physics.state.quaternion;
+    return 1 - 2 * (q.x * q.x + q.z * q.z);
+  }
+
+  /** on its roof or tilted beyond 60° */
+  private tilted(): boolean {
+    return this.physics.upsideDown || this.upY() < RESCUE_TILT_COS;
+  }
+
+  /**
+   * May R right the car now? Only as a rescue: rolled or tilted, nearly at rest, or stalled. Never at speed on its
+   * wheels, where an instant stop would be a free brake / spin-catcher.
+   */
+  canRight(): boolean {
+    const s = this.physics.state;
+    return this.tilted() || s.velocity.lengthSq() < RESCUE_SPEED * RESCUE_SPEED || this.stallT > RESCUE_STALL_S;
   }
 
   // ---- light visibility ----------------------------------------------------------------------
   //
   // Every light costs shading time in every lit material even at intensity 0 (the grass alone pays several ms).
   // So lamp lights exist only at night and the car's lights only while they are on. Toggling `visible` changes the
-  // renderer's light state, which would recompile every program; prewarmLightStates() compiles all four light
-  // combinations right after startup (asynchronously, then a few warm-up frames), so later toggles just switch to
-  // cached programs. Lamp lights are hidden only once their fade-out has finished (no pop of the pools at dawn).
+  // renderer's light state, which would recompile every program; prewarmGpu() builds all four light combinations
+  // (programs, shadow-depth programs, driver pipeline states, by day and by night) behind the loading screen, so
+  // later toggles just switch to cached state. Lamp lights are hidden only once their fade-out has finished (no pop
+  // of the pools at dawn).
 
   private applyLightVisibility(night: number): void {
     let lamps = night > 0.02;
@@ -443,66 +536,110 @@ export class Game {
   }
 
   /**
-   * Switch on the extra lights of a warm-up state for this frame and redraw their shadow maps. Shadow depth programs
-   * are keyed on the scene's light counts too, and three.js renders the shadow maps before it sets up the frame's
-   * lights, so a shadow pass sees the light state of the previous render: each state is held for two frames.
-   */
-  private beginWarmFrame(state: number): void {
-    const lamps = this.lampsVisible || (state & 1) !== 0;
-    const carOn = this.carLightsVisible || (state & 2) !== 0;
-    if (lamps === this.lampsVisible && carOn === this.carLightsVisible) return;
-    this.setLightState(lamps, carOn);
-    if (lamps) for (const l of this.garden.lampLights) requestShadow(l);
-    if (carOn) for (const l of this.car.lights) requestShadow(l);
-  }
-
-  /**
-   * Compile the programs for all lamp/car light combinations so day/night and headlight toggles never hitch.
-   * The scene is drawn into the pipeline's HDR target, and three.js keys programs on the output target (a render
-   * target means linear output and no tone mapping, the screen means sRGB + AgX), so the compile must run with a
-   * render target bound or none of the prewarmed programs would ever be used. compile() reads the bound target and
-   * the light state synchronously, so both are restored right after the call.
+   * Build everything the GPU driver would otherwise build on first use, so day/night and headlight toggles, the first
+   * sunrise, the first look at the puddle and the first dirt at night never stall a frame. Runs once in init(),
+   * before `ready`, behind the loading screen (nothing of it is ever presented: the last draw is a normal frame).
    *
-   * compile() cannot reach what is only built on the first real draw: the shadow depth programs (keyed on the light
-   * counts too) and the driver's per-pipeline state. So once the programs are ready, each combination that adds
-   * lights is drawn for real (two frames each, see beginWarmFrame). Hidden lights are dark then (lamps by day, car
-   * lights while off), so the warm-up frames look exactly like normal ones. Lights are only ever added for a warm-up
-   * frame, never removed, so a start at night (everything lit) skips them.
+   * 1. Programs, for all four lamp/car light combinations, compiled in parallel (compileAsync /
+   *    KHR_parallel_shader_compile). The scene is drawn into the pipeline's HDR target, and three.js keys programs
+   *    on the output target (a render target means linear output and no tone mapping, the screen sRGB + AgX), so the
+   *    compile runs with a render target bound. compile() reads the bound target and the light state synchronously.
+   * 2. Real draws, which build what compile() cannot reach: the shadow-depth programs (keyed on the light counts
+   *    too, built inside the shadow pass), the driver's pipeline state per program and target format (the 4x MSAA
+   *    scene target, the puddle's reflection target, the depth-only shadow maps), and texture uploads. With
+   *    SceneExposure every renderable is drawn whatever the camera sees (culling off, hidden objects and empty
+   *    particle pools included), by day (sun) and by night (moon), in every light combination; lights are added
+   *    AND removed, so a start at night is covered too. Each state is drawn twice: three.js renders the shadow maps
+   *    before it sets up the frame's lights, so a shadow pass sees the light state of the previous render. Per state
+   *    the puddle reflection is rendered from a camera looking at the puddle, and by day one frame looks into the sun
+   *    (the crepuscular-ray passes only run when the sun is in view). The internal resolution is dropped meanwhile:
+   *    pipeline state does not depend on the target size.
    */
-  private async prewarmLightStates(): Promise<void> {
+  private async prewarmGpu(startHours: number): Promise<void> {
     const r = this.pipeline.renderer;
     const scene = this.pipeline.scene;
-    const cam = this.cameraRig.camera;
+    const rig = this.cameraRig.camera;
     const t0 = performance.now();
     const p0 = r.info.programs?.length ?? 0;
+    this.prewarming = true;
+
+    // 1. programs (asynchronous: the game is not running yet)
     const target = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, depthBuffer: true, stencilBuffer: false });
-    const cur: [boolean, boolean] = [this.lampsVisible, this.carLightsVisible];
-    const combos: Array<[boolean, boolean]> = [[false, false], [true, false], [false, true], [true, true]];
+    const pending: Promise<unknown>[] = [];
+    const prevTarget = r.getRenderTarget();
     try {
-      for (const [a, b] of combos) {
-        if (a === cur[0] && b === cur[1]) continue;
-        const prevTarget = r.getRenderTarget();
-        let p: Promise<unknown>;
-        this.setLightState(a, b);
+      for (const [lamps, carOn] of LIGHT_COMBOS) {
+        this.setLightState(lamps, carOn);
         r.setRenderTarget(target);
-        try {
-          p = r.compileAsync(scene, cam);
-        } finally {
-          r.setRenderTarget(prevTarget);
-          this.setLightState(this.lampsVisible, this.carLightsVisible);
-        }
-        await p;
+        pending.push(r.compileAsync(scene, rig));
       }
-      // queue the warm-up frames, two per state (popped from the end: car lights, lamps, then both)
-      this.warmStates.push(3, 3, 1, 1, 2, 2);
-    } catch (e) {
-      console.warn('[game] prewarm failed', e);
+    } finally {
+      r.setRenderTarget(prevTarget);
+      this.setLightState(this.lampsVisible, this.carLightsVisible);
+    }
+    try {
+      await Promise.all(pending);
     } finally {
       target.dispose();
     }
+    const t1 = performance.now();
+
+    // 2. draws (synchronous: nothing is presented until the final, normal frame)
+    const cam = new THREE.PerspectiveCamera(rig.fov, rig.aspect, rig.near, rig.far);
+    const puddleCam = cam.clone();
+    const exposure = new SceneExposure();
+    const scale0 = this.pipeline.renderScale;
+    this.pipeline.setRenderScale(0.25);
+    exposure.expose(scene);
+    try {
+      for (const nightSky of [false, true]) {
+        this.lighting.setTimeOfDay(nightSky ? 23 : 13, true);
+        const night = this.lighting.night;
+        const reflected = [false, false, false, false];
+        cam.position.set(0, 9, 14);
+        cam.lookAt(0, 0, 0);
+        for (const idx of WARM_SEQUENCE) {
+          const [lamps, carOn] = LIGHT_COMBOS[idx];
+          this.setLightState(lamps, carOn);
+          requestAllShadows(scene);
+          this.pipeline.render(cam, 0, night);
+          if (reflected[idx]) continue;
+          reflected[idx] = true;
+          // the puddle reflection: its own target (no MSAA), rendered only while the puddle is in view
+          for (const p of PUDDLES) {
+            puddleCam.position.set(p.x + 0.6, p.level + 1.6, p.z + 2.2);
+            puddleCam.lookAt(p.x, p.level, p.z);
+            puddleCam.updateMatrixWorld();
+            this.garden.update(0, this.time, night, puddleCam, this.renderState);
+          }
+        }
+        if (!nightSky) {
+          // look into the sun once: the shaft passes compile and get their pipelines
+          cam.position.set(0, 1.5, 0);
+          _fwd.copy(this.lighting.lightDirection);
+          cam.lookAt(_fwd.x, 1.5 + _fwd.y, _fwd.z);
+          this.pipeline.render(cam, 0, night);
+        }
+      }
+    } finally {
+      exposure.restore();
+      this.pipeline.setRenderScale(scale0);
+      this.setLightState(this.lampsVisible, this.carLightsVisible);
+      // the shadow maps saw the exposed scene: redraw them as it really is
+      requestAllShadows(scene);
+      this.lighting.setTimeOfDay(startHours, true);
+      this.prewarming = false;
+    }
+    // a normal frame (also resets the shaft fade and the puddle reflection for the real camera)
+    const rs = this.renderState;
+    this.lighting.update(0, rs.position, rig);
+    this.garden.update(0, this.time, this.lighting.night, rig, rs);
+    this.particles.update(0, rig, this.lighting.night); // (its environment probe has a scene and program of its own)
+    this.applyLightVisibility(this.lighting.night);
+    this.pipeline.render(rig, 0, this.lighting.night);
     if (this.params.debug) {
       const n = (r.info.programs?.length ?? 0) - p0;
-      console.log(`[game] light states prewarmed in ${(performance.now() - t0).toFixed(0)} ms (${n} programs)`);
+      console.log(`[game] GPU warm-up: programs ${(t1 - t0).toFixed(0)} ms, draws ${(performance.now() - t1).toFixed(0)} ms (${n} new programs)`);
     }
   }
 
@@ -553,18 +690,38 @@ export class Game {
   }
 
   /**
-   * Put the car back on its wheels where it is (or at spawn if outside the garden). The running lap is abandoned
-   * (LapTimer restarts on every car reset), so say so instead of silently dropping it.
+   * R: right the car in place, like a marshal at an RC race. Only as a rescue (see canRight: rolled or tilted,
+   * nearly at rest, or stalled); a car that is fine on its wheels is left alone, so R is never a free brake. The
+   * running lap continues (the reset is `inPlace`, which LapTimer ignores); while a lap runs the car is held for
+   * MARSHAL_S with the clock running, so a roll always costs time. Respawns elsewhere (T, track choice) restart it.
    */
   respawn(): void {
+    if (!this.canRight()) {
+      if (this.refuseCooldown <= 0) {
+        const pad = this.input.device === 'gamepad';
+        bus.emit('notify', {
+          text: `The car is on its wheels — ${pad ? 'B' : 'R'} only rights a rolled or stuck car`,
+          kind: 'info',
+          duration: 2.5,
+        });
+        this.refuseCooldown = 2.5;
+      }
+      return;
+    }
     const s = this.physics.state;
     const lapRunning = !!this.lapTimer.track && this.lapTimer.state.running;
     _fwd.set(0, 0, -1).applyQuaternion(s.quaternion);
+    // heading of the car's nose; a car standing on its nose or tail has none: its roof then faces backwards, so the
+    // heading is minus its up axis
+    if (_fwd.x * _fwd.x + _fwd.z * _fwd.z < 0.01) _fwd.set(0, -1, 0).applyQuaternion(s.quaternion);
     const yaw = Math.atan2(-_fwd.x, -_fwd.z);
-    // flip back onto the wheels where it lies; the running lap continues (LapTimer ignores in-place resets)
     this.physics.reset(s.position.x, s.position.z, Number.isFinite(yaw) ? yaw : SPAWN.yaw, true);
-    this.upsideT = this.stuckT = 0;
-    if (lapRunning) bus.emit('notify', { text: 'Back on its wheels — lap continues', kind: 'info' });
+    this.upsideT = this.stuckT = this.stuckRevT = 0;
+    this.stallT = 0;
+    if (lapRunning) {
+      this.marshalT = MARSHAL_S;
+      bus.emit('notify', { text: 'Marshal! Back on its wheels — lap continues', kind: 'info', duration: 2 });
+    }
   }
 
   /** T: back to the start line of the active track for a fresh lap (only the clock is reset without a track). */
@@ -598,7 +755,8 @@ export class Game {
   private placeCar(x: number, z: number, yaw: number): void {
     this.physics.reset(x, z, yaw);
     this.syncRenderState(1);
-    this.upsideT = this.stuckT = 0;
+    this.upsideT = this.stuckT = this.stuckRevT = 0;
+    this.marshalT = 0;
     for (let i = 0; i < 30; i++) this.cameraRig.update(1 / 30, this.renderState, this.car);
   }
 
@@ -746,10 +904,4 @@ function segmentsCross(
   const t = (qx * sz - qz * sx) / den;
   const u = (qx * rz - qz * rx) / den;
   return t >= 0 && t <= 1 && u >= 0 && u <= 1;
-}
-
-/** Ask for one redraw of a light's shadow map (if it casts one). */
-function requestShadow(l: THREE.Light): void {
-  const shadow = (l as THREE.Light & { shadow?: THREE.LightShadow }).shadow;
-  if (l.castShadow && shadow) shadow.needsUpdate = true;
 }
