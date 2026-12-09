@@ -7,6 +7,14 @@
 //
 // Extension (terrain-render): detailTex RGBA16F, mip-mapped, derived on the GPU from heightTex for dirty rects:
 //   R dh/dx, G dh/dz, B height - base (m), A cavity (height - local mean, m). See terrainDetail.ts.
+// Extension (terrain-render): wearTex RGBA8, the terrain's view of the driven state relative to the pristine garden
+//   (the terrain colour program samples it instead of surfaceTex2, so it costs no extra texture unit):
+//   R grassFlat, G wetness, B (compaction - compaction0) / WEAR_REF.comp,
+//   A 0.5 + 0.5 * (loose - loose0) / WEAR_REF.loose
+//
+// heightTex is R32F with linear filtering, which needs OES_texture_float_linear. Without it (some mobile GPUs) a
+// linearly filtered R32F texture is incomplete and samples as 0 (flat ground, no ruts): heightTex then falls back to
+// a half-float (R16F, always filterable in WebGL2) mirror, ~0.1-0.2 mm precision at garden heights.
 //
 // Texel (i, j) <-> cell (i, j); uv = ((x - minX) / width, (z - minZ) / depth); linear filtering; no flipY.
 import * as THREE from 'three';
@@ -61,6 +69,14 @@ export interface GroundDetailUniforms {
 
 const MAX_RECTS = 48;
 
+/** Ranges of the wear texture's pristine-relative channels (see header). */
+export const WEAR_REF = {
+  /** compaction rise above pristine that maps to 255 in wearTex.B */
+  comp: 0.4,
+  /** loose-soil change (m) that maps to 0 / 255 in wearTex.A (128 = unchanged) */
+  loose: 0.012,
+} as const;
+
 interface WebGLTextureProps {
   __webglTexture?: WebGLTexture;
 }
@@ -69,11 +85,17 @@ export class GroundTextures {
   readonly heightTex: THREE.DataTexture;
   readonly surfaceTex: THREE.DataTexture;
   readonly surfaceTex2: THREE.DataTexture;
+  /** Terrain-only: grassFlat, wetness, compaction and loose soil relative to pristine (RGBA8, see header). */
+  readonly wearTex: THREE.DataTexture;
+  /** false when OES_texture_float_linear is missing and heightTex is a half-float mirror */
+  readonly floatHeight: boolean;
   /** Derived gradient / dig depth / cavity (RGBA16F, mip-mapped). */
   readonly detailTex: THREE.Texture;
   /** Shared uniform objects — put them into any material's uniforms (by reference) together with GROUND_GLSL. */
   readonly uniforms: GroundUniforms;
   readonly detailUniforms: GroundDetailUniforms;
+  /** { uTerrainWearTex } for the terrain material */
+  readonly wearUniforms: { [name: string]: THREE.IUniform; uTerrainWearTex: THREE.IUniform<THREE.Texture> };
   readonly detail: TerrainDetailMap;
 
   /** Diagnostics: CPU ms of the last sync and the number of (merged) rects it uploaded. */
@@ -83,6 +105,9 @@ export class GroundTextures {
 
   private readonly surf: Uint8ClampedArray;
   private readonly surf2: Uint8ClampedArray;
+  private readonly surf3: Uint8ClampedArray;
+  /** half-float height mirror (only without OES_texture_float_linear) */
+  private readonly half: Uint16Array | null;
   private readonly nx = GRID.nx;
   private readonly nz = GRID.nz;
   /** merged rect scratch (no per-frame allocation) */
@@ -93,13 +118,25 @@ export class GroundTextures {
     const n = this.nx * this.nz;
     this.surf = new Uint8ClampedArray(n * 4);
     this.surf2 = new Uint8ClampedArray(n * 4);
+    this.surf3 = new Uint8ClampedArray(n * 4);
     for (let i = 0; i < MAX_RECTS; i++) this.rects.push({ i0: 0, j0: 0, i1: 0, j1: 0 });
 
-    this.heightTex = new THREE.DataTexture(ground.height, this.nx, this.nz, THREE.RedFormat, THREE.FloatType);
-    this.heightTex.internalFormat = 'R32F';
+    // (has() also enables the extension; three already does so at startup when it exists)
+    this.floatHeight = renderer.extensions.has('OES_texture_float_linear');
+    if (this.floatHeight) {
+      this.half = null;
+      this.heightTex = new THREE.DataTexture(ground.height, this.nx, this.nz, THREE.RedFormat, THREE.FloatType);
+      this.heightTex.internalFormat = 'R32F';
+    } else {
+      this.half = new Uint16Array(n);
+      this.heightTex = new THREE.DataTexture(this.half, this.nx, this.nz, THREE.RedFormat, THREE.HalfFloatType);
+      this.heightTex.internalFormat = 'R16F';
+      console.info('[ground] OES_texture_float_linear unavailable: using a half-float height texture');
+    }
     this.surfaceTex = new THREE.DataTexture(this.surf, this.nx, this.nz, THREE.RGBAFormat, THREE.UnsignedByteType);
     this.surfaceTex2 = new THREE.DataTexture(this.surf2, this.nx, this.nz, THREE.RGBAFormat, THREE.UnsignedByteType);
-    for (const t of [this.heightTex, this.surfaceTex, this.surfaceTex2]) {
+    this.wearTex = new THREE.DataTexture(this.surf3, this.nx, this.nz, THREE.RGBAFormat, THREE.UnsignedByteType);
+    for (const t of [this.heightTex, this.surfaceTex, this.surfaceTex2, this.wearTex]) {
       t.magFilter = THREE.LinearFilter;
       t.minFilter = THREE.LinearFilter;
       t.wrapS = THREE.ClampToEdgeWrapping;
@@ -111,12 +148,14 @@ export class GroundTextures {
     this.heightTex.name = 'groundHeight';
     this.surfaceTex.name = 'groundSurface';
     this.surfaceTex2.name = 'groundSurface2';
+    this.wearTex.name = 'groundWear';
     // consume whatever is dirty now and build the 8-bit mirrors completely
     ground.takeDirtyRects();
     this.refresh(0, 0, this.nx, this.nz);
     this.heightTex.needsUpdate = true;
     this.surfaceTex.needsUpdate = true;
     this.surfaceTex2.needsUpdate = true;
+    this.wearTex.needsUpdate = true;
 
     this.uniforms = {
       uHeightTex: { value: this.heightTex },
@@ -130,6 +169,7 @@ export class GroundTextures {
     this.detail = new TerrainDetailMap(renderer, this.heightTex, ground.base);
     this.detailTex = this.detail.target.texture;
     this.detailUniforms = { uGroundDetailTex: { value: this.detailTex } };
+    this.wearUniforms = { uTerrainWearTex: { value: this.wearTex } };
     this.detail.queue(0, 0, this.nx, this.nz);
     this.detail.flush();
     this.detail.updateMips(true);
@@ -141,22 +181,42 @@ export class GroundTextures {
     const nx = this.nx;
     const gRef = 255 / SURFACE_REF.gravel;
     const lRef = 255 / SURFACE_REF.loose;
+    const cRef = 255 / WEAR_REF.comp;
+    const dlRef = 127.5 / WEAR_REF.loose;
     const s = this.surf;
     const s2 = this.surf2;
+    const s3 = this.surf3;
     const grass = g.grass, gravel = g.gravel, loose = g.loose, comp = g.compaction;
     const flat = g.grassFlat, fdx = g.flatDirX, fdz = g.flatDirZ, wet = g.wetness;
+    const comp0 = g.compaction0, loose0 = g.loose0;
     for (let j = j0; j < j1; j++) {
       let k = j * nx + i0;
       let o = k * 4;
       for (let i = i0; i < i1; i++, k++, o += 4) {
+        const l = loose[k];
+        const c = comp[k];
         s[o] = grass[k] * 255;
         s[o + 1] = gravel[k] * gRef;
-        s[o + 2] = loose[k] * lRef;
-        s[o + 3] = comp[k] * 255;
+        s[o + 2] = l * lRef;
+        s[o + 3] = c * 255;
         s2[o] = flat[k] * 255;
         s2[o + 1] = fdx[k] * 127.5 + 127.5;
         s2[o + 2] = fdz[k] * 127.5 + 127.5;
         s2[o + 3] = wet[k] * 255;
+        // byte copies (no second float -> clamped conversion)
+        s3[o] = s2[o];
+        s3[o + 1] = s2[o + 3];
+        s3[o + 2] = (c - comp0[k]) * cRef;
+        s3[o + 3] = (l - loose0[k]) * dlRef + 127.5;
+      }
+    }
+    const hf = this.half;
+    if (hf) {
+      const h = g.height;
+      const toHalf = THREE.DataUtils.toHalfFloat;
+      for (let j = j0; j < j1; j++) {
+        const k1 = j * nx + i1;
+        for (let k = j * nx + i0; k < k1; k++) hf[k] = toHalf(h[k]);
       }
     }
   }
@@ -233,9 +293,10 @@ export class GroundTextures {
     const hOk = !!(props.get(this.heightTex) as WebGLTextureProps).__webglTexture;
     const sOk = !!(props.get(this.surfaceTex) as WebGLTextureProps).__webglTexture;
     const s2Ok = !!(props.get(this.surfaceTex2) as WebGLTextureProps).__webglTexture;
+    const s3Ok = !!(props.get(this.wearTex) as WebGLTextureProps).__webglTexture;
     const gl = this.renderer.getContext() as WebGL2RenderingContext;
     const state = this.renderer.state;
-    if (hOk || sOk || s2Ok) {
+    if (hOk || sOk || s2Ok || s3Ok) {
       state.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
       state.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
       state.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
@@ -246,9 +307,13 @@ export class GroundTextures {
         const h = r.j1 - r.j0;
         gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, r.i0);
         gl.pixelStorei(gl.UNPACK_SKIP_ROWS, r.j0);
-        if (hOk) this.upload(this.heightTex, gl.RED, gl.FLOAT, r.i0, r.j0, w, h, this.ground.height);
+        if (hOk) {
+          if (this.half) this.upload(this.heightTex, gl.RED, gl.HALF_FLOAT, r.i0, r.j0, w, h, this.half);
+          else this.upload(this.heightTex, gl.RED, gl.FLOAT, r.i0, r.j0, w, h, this.ground.height);
+        }
         if (sOk) this.upload(this.surfaceTex, gl.RGBA, gl.UNSIGNED_BYTE, r.i0, r.j0, w, h, this.surf);
         if (s2Ok) this.upload(this.surfaceTex2, gl.RGBA, gl.UNSIGNED_BYTE, r.i0, r.j0, w, h, this.surf2);
+        if (s3Ok) this.upload(this.wearTex, gl.RGBA, gl.UNSIGNED_BYTE, r.i0, r.j0, w, h, this.surf3);
       }
       gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
       gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);

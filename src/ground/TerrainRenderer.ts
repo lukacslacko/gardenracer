@@ -11,7 +11,9 @@
 // surface fields; wetness / glossy mud / water films in rut floors; cavity AO; per-pixel specular intensity.
 // Shadows: receives all; casts into the sun shadow (rut self-shadowing at low sun) and, near the camera, into spot
 // shadows (headlights), with a matching displaced depth material.
-// Texture units used by the colour program: heightTex, surfaceTex, surfaceTex2, detailTex, matA, matB (6).
+// Texture units used by the colour program: heightTex, surfaceTex, wearTex, detailTex, matA, matB (6; the terrain
+// reads grassFlat / wetness from wearTex, so it does not sample surfaceTex2, which grass and water still use).
+// Gravel close to the camera gets parallax occlusion (look.parallax, off on low quality).
 import * as THREE from 'three';
 import type { QualitySettings } from '../core/config';
 import type { GroundSim } from './GroundSim';
@@ -47,6 +49,8 @@ export interface TerrainLook {
   stripes: number;
   /** micro normal strength */
   microNormal: number;
+  /** gravel parallax-occlusion strength near the camera (0 = off; off on low quality) */
+  parallax: number;
 }
 
 export class TerrainRenderer {
@@ -57,9 +61,12 @@ export class TerrainRenderer {
   readonly lod: TerrainLod;
   readonly materials: GroundMaterialTextures;
   readonly groundTextures: GroundTextures;
-  readonly look: TerrainLook = { albedoGain: 1, wetDarkening: 0.55, cavityAO: 30, stripes: 0.1, microNormal: 1 };
+  readonly look: TerrainLook = {
+    albedoGain: 1, wetDarkening: 0.55, cavityAO: 55, stripes: 0.1, microNormal: 1, parallax: 1,
+  };
   /** debug view (URL ?terrainDebug=n): 0 off, 1 LOD levels, 2 normals, 3 layer weights (soil/lawn/gravel),
-   *  4 roughness, 5 specular intensity, 6 AO, 7 dig/berm/cavity, 9 skip material layers (perf probe) */
+   *  4 roughness, 5 specular intensity, 6 AO, 7 dig/berm/cavity, 8 wear (press/wear/piled),
+   *  9 skip material layers (perf probe) */
   debugView = 0;
 
   private readonly geometry: THREE.InstancedBufferGeometry;
@@ -73,6 +80,7 @@ export class TerrainRenderer {
     this.groundTextures = textures;
     const detail = Math.max(0.3, quality.terrainDetail);
     const renderer = textures.renderer;
+    if (quality.level === 'low') this.look.parallax = 0;
 
     // ---- LOD configuration
     // Finest (2 cm) range. Distance-only LOD at a 0.6 m eye height makes triangles at the end of each range
@@ -117,6 +125,7 @@ export class TerrainRenderer {
     this.uniforms = {
       ...textures.uniforms,
       ...textures.detailUniforms,
+      ...textures.wearUniforms,
       uTerrainCam: { value: new THREE.Vector3() },
       uTerrainMorph: { value: this.lod.morph },
       uTerrainGridN: { value: gridN },
@@ -125,7 +134,8 @@ export class TerrainRenderer {
       uTileInv: { value: tileInv },
       // x debug view, y micro-normal strength, z height-blend contrast, w height-blend depth
       uTerrainMisc: { value: new THREE.Vector4(0, 1, 0.9, 0.28) },
-      uTerrainLook: { value: new THREE.Vector4(1, 0.55, 30, 0.1) },
+      uTerrainLook: { value: new THREE.Vector4(1, 0.55, 55, 0.1) },
+      uTerrainPom: { value: this.look.parallax },
       // shadow casters are pushed 12 mm into the ground along the normal and 10 mm away from the light
       uCasterOffset: { value: new THREE.Vector2(0.012, 0.01) },
     };
@@ -142,7 +152,8 @@ export class TerrainRenderer {
       Object.assign(shader.uniforms, U);
       shader.vertexShader = shader.vertexShader
         .replace('#include <common>', `#include <common>\n${terrainVertexPars(levelsN)}
-varying vec2 vTerrainXZ;\nvarying vec3 vTerrainN;\nvarying float vTerrainLevel;\nvarying float vTerrainMorphK;`)
+varying vec2 vTerrainXZ;\nvarying vec3 vTerrainN;\nvarying float vTerrainLevel;\nvarying float vTerrainMorphK;
+varying float vTerrainY;`)
         .replace(
           '#include <beginnormal_vertex>',
           `${TERRAIN_VERTEX_MAIN}
@@ -151,6 +162,7 @@ varying vec2 vTerrainXZ;\nvarying vec3 vTerrainN;\nvarying float vTerrainLevel;\
   vTerrainN = tN;
   vTerrainLevel = aNode.w;
   vTerrainMorphK = tMorphK;
+  vTerrainY = tH;
 #ifdef USE_TANGENT
   vec3 objectTangent = vec3(1.0, 0.0, 0.0);
 #endif`,
@@ -261,6 +273,7 @@ varying vec2 vTerrainXZ;\nvarying vec3 vTerrainN;\nvarying float vTerrainLevel;\
     misc.y = this.look.microNormal;
     const lk = this.uniforms.uTerrainLook.value as THREE.Vector4;
     lk.set(this.look.albedoGain, this.look.wetDarkening, this.look.cavityAO, this.look.stripes);
+    this.uniforms.uTerrainPom.value = this.look.parallax;
     this.selectMs = performance.now() - t0;
   }
 
