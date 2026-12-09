@@ -199,7 +199,8 @@ export class PuffPool {
   private sortAndWrite(camera: THREE.Camera): void {
     const n = this.n;
     this.geo.instanceCount = n;
-    this.mesh.visible = n > 0;
+    // (stays visible while empty: zero-instance draws are skipped by three, and the programs compile at startup
+    // instead of stalling the frame in which the first dirt flies)
     if (n === 0) return;
     const e = camera.matrixWorld.elements;
     // camera forward = -Z column

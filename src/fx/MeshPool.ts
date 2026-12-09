@@ -560,7 +560,8 @@ export class MeshPool {
       m[o + 15] = 1;
     }
     this.mesh.count = n;
-    this.mesh.visible = n > 0;
+    // (stays visible while empty: zero-instance draws are skipped by three, and the programs compile at startup
+    // instead of stalling the frame in which the first dirt flies)
     if (n > 0) {
       const im = this.mesh.instanceMatrix;
       this.mRange.start = 0;
