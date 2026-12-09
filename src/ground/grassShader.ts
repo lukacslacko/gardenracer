@@ -406,16 +406,21 @@ const VERT_MAIN = /* glsl */ `
   // bleached tip, the specular sheen at grazing angles, mostly toward the sun or the bright sky) and single straw-
   // coloured blades of a dry patch turn into pale upright whiskers / a frosted look, far brighter than the lawn
   // they stand for. They fade out with distance so the pristine lawn converges to a smooth, slightly varied green
-  // (dry patches to their average tint); pressed blades (the tracks' mowing-stripe sheen) keep theirs.
+  // (dry patches to a muted, uniform tint); pressed blades (the tracks' mowing-stripe sheen) keep theirs.
   float gCalm = smoothstep(2.5, 9.0, gD) * uLook.w;
   float gCalmS = gCalm * (1.0 - gFlat);
   float gDry = gM.b;
   // large-scale lushness follows the mask's height variation (taller = lusher, darker, bluer)
   float gLushV = clamp((gM.g * 2.0 - 1.0) * 5.0, -1.0, 1.0);
-  vec3 gCol = mix(uColLush, uColMid, clamp(gB(gH1, 1) - 0.35 * gLushV, 0.0, 1.0));
-  gCol = mix(gCol, uColYellow, smoothstep(0.55, 1.0, gB(gH3, 2)) * 0.55);
+  // per-blade shade variation; far away pulled 60 % toward its mean (0.5 resp. E[smoothstep(0.55, 1, u)] * 0.55),
+  // so single yellow-green blades do not read as pale strokes either
+  float gVarK = 1.0 - 0.6 * gCalm;
+  vec3 gCol = mix(uColLush, uColMid, clamp(mix(0.5, gB(gH1, 1), gVarK) - 0.35 * gLushV, 0.0, 1.0));
+  gCol = mix(gCol, uColYellow, mix(0.124, smoothstep(0.55, 1.0, gB(gH3, 2)) * 0.55, gVarK));
   gCol *= 1.0 - 0.12 * gLushV;
-  gCol = mix(gCol, uColDry, smoothstep(0.1, 0.8, gDry) * mix(0.3 + 0.7 * gB(gH3, 3), 0.45, gCalm) * 0.9);
+  // (far away the straw colour is also darkened: the terrain under the blades has no dry patches, and straw blades
+  // ~2x brighter than the green would stand out against it one by one)
+  gCol = mix(gCol, uColDry * (1.0 - 0.25 * gCalm), smoothstep(0.1, 0.8, gDry) * mix(0.3 + 0.7 * gB(gH3, 3), 0.3, gCalm) * 0.9);
   float gTipK = gB(gH1, 2) < 0.22 + 0.5 * gDry ? 0.8 : 0.15;
   // pressed blades are bruised rather than sun-bleached at the tips
   gTipK *= (1.0 - 0.8 * gFlat) * (1.0 - 0.85 * gCalm);
