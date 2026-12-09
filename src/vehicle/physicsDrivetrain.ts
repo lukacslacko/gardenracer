@@ -27,11 +27,7 @@ export class Drivetrain {
   motorOmega = 0;
   motorTorque = 0;
 
-  private readonly omegaFree: number;
-
-  constructor(private readonly spec: VehicleSpec) {
-    this.omegaFree = spec.drivetrain.maxMotorRpm * RPM_TO_RADS;
-  }
+  constructor(private readonly spec: VehicleSpec) {}
 
   reset(): void {
     this.mode = 'neutral';
@@ -71,11 +67,12 @@ export class Drivetrain {
         brake = -throttle;
         this.stoppedT = 0;
       } else {
-        // stopped (or rolling backwards): brief brake, then reverse engages
+        // stopped (or rolling backwards): keep braking for a moment (a stop with the brake held stays a stop),
+        // then reverse engages
         this.stoppedT += dt;
         brake = -throttle;
         this.mode = 'brake';
-        if (this.stoppedT > 0.12) {
+        if (this.stoppedT > dtr.reverseDelay) {
           this.mode = 'reverse';
           brake = 0;
           drive = throttle * dtr.reverseScale;
@@ -96,29 +93,41 @@ export class Drivetrain {
     if (Math.abs(this.drive) < 1e-4 && drive === 0) this.drive = 0;
   }
 
-  /** Per substep: wheel drive torques (N m, + forward) and brake capacities from the wheel speeds (rad/s). */
-  computeTorques(omega: ArrayLike<number>): void {
+  /**
+   * Per substep: wheel drive torques (N m, + forward) and brake capacities from the wheel speeds (rad/s).
+   * airborne: no wheel touches the ground. Then neutral throttle lets the wheels freewheel (no drag brake / hold):
+   * their braked angular momentum would otherwise pitch the chassis nose-down hard whenever the driver lifts off
+   * at take-off. An explicit brake (and throttle) still tilts the car in the air.
+   * Handbrake (rally style): the centre diff is decoupled — the rear axle is locked by the handbrake, the motor
+   * drives the front axle only and the front wheels get no drag brake / hold, so they keep rolling (and pulling
+   * with throttle) and steer the car round while the rear slides.
+   */
+  computeTorques(omega: ArrayLike<number>, airborne = false): void {
     const sp = this.spec;
     const d = sp.drivetrain;
-    const f = d.frontBias;
+    const hb = this.handbrake;
+    const f = hb ? 1 : d.frontBias;
     const wF = 0.5 * (omega[0] + omega[1]);
     const wR = 0.5 * (omega[2] + omega[3]);
     const wC = f * wF + (1 - f) * wR;
     const wm = wC * d.gearRatio;
     this.motorOmega = wm;
     const Ts = d.stallTorque;
+    const omegaFree = d.maxMotorRpm * RPM_TO_RADS;
     const u = this.drive;
     let Tm = 0;
+    // overrun braking only while the ESC is still driving (partial throttle); at neutral the decaying motor
+    // current must not brake the wheels (that is the drag brake's job, and in the air it would pitch the car)
     if (u > 1e-4) {
-      Tm = Ts * (u - wm / this.omegaFree);
-      Tm = clamp(Tm, -d.coastTorque * Ts, Ts * u);
+      Tm = Ts * (u - wm / omegaFree);
+      Tm = clamp(Tm, this.driveCmd > 0 ? -d.coastTorque * Ts : 0, Ts * u);
     } else if (u < -1e-4) {
-      Tm = Ts * (u - wm / this.omegaFree);
-      Tm = clamp(Tm, Ts * u, d.coastTorque * Ts);
+      Tm = Ts * (u - wm / omegaFree);
+      Tm = clamp(Tm, Ts * u, this.driveCmd < 0 ? d.coastTorque * Ts : 0);
     }
     this.motorTorque = Tm;
     const Tc = Tm * d.gearRatio * d.efficiency;
-    const vc = d.diffCenter * (wF - wR);
+    const vc = hb ? 0 : d.diffCenter * (wF - wR);
     const TF = f * Tc - vc;
     const TR = (1 - f) * Tc + vc;
     const vf = d.diffFront * (omega[0] - omega[1]);
@@ -132,14 +141,18 @@ export class Drivetrain {
     const B = this.brakeCapacity;
     const bf = 2 * d.brakeFrontShare;
     const br = 2 * (1 - d.brakeFrontShare);
-    let b = this.brakeCmd;
-    if (this.mode === 'neutral' || (this.driveCmd === 0 && b === 0)) b = Math.max(b, d.dragBrake);
-    const base = b * d.brakeTorque;
-    const hold = this.hold ? d.holdTorque : 0;
-    B[0] = base * bf + hold;
-    B[1] = base * bf + hold;
-    B[2] = base * br + hold + (this.handbrake ? d.handbrakeTorque : 0);
-    B[3] = base * br + hold + (this.handbrake ? d.handbrakeTorque : 0);
+    const b = this.brakeCmd;
+    // ESC drag brake at neutral throttle (not in the air: freewheel)
+    const drag = !airborne && (this.mode === 'neutral' || (this.driveCmd === 0 && b === 0)) ? d.dragBrake : 0;
+    const bR = Math.max(b, drag) * d.brakeTorque;
+    const hold = this.hold && !airborne ? d.holdTorque : 0;
+    // handbrake: the front axle (decoupled) only sees the explicit ESC brake
+    const bF = hb ? b * d.brakeTorque : bR;
+    const holdF = hb ? 0 : hold;
+    B[0] = bF * bf + holdF;
+    B[1] = bF * bf + holdF;
+    B[2] = bR * br + hold + (hb ? d.handbrakeTorque : 0);
+    B[3] = bR * br + hold + (hb ? d.handbrakeTorque : 0);
   }
 
   /** Motor speed in rpm (for audio). */

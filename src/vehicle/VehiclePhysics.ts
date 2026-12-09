@@ -17,12 +17,12 @@
 //  * Ground coupling: GroundSim.applyWheel once per tick per wheel with the swept contact patch (tick-averaged
 //    load & slips); a parked, non-slipping wheel is not re-applied (it would dig itself in forever).
 //
-// Public API (contract): state, prevPosition, prevQuaternion, spec, reset(x, z, yaw), step(dt, input).
+// Public API (contract): state, prevPosition, prevQuaternion, spec, reset(x, z, yaw, inPlace?), step(dt, input).
 // Extensions: debug (telemetry, see PhysicsDebug), upsideDown, steerLimit(speed), setForwardSpeed(v) (tests),
 // groundCoupling (tests), gyroScale. Numeric test scenarios: physicsTests.ts (dev-server dynamic import, not bundled).
 import * as THREE from 'three';
 import { GRAVITY, WORLD } from '../core/config';
-import { bus } from '../core/events';
+import { bus, type GameEvents } from '../core/events';
 import { clamp, saturate } from '../core/math';
 import {
   makeSurfaceSample,
@@ -263,8 +263,12 @@ export class VehiclePhysics {
     return this.body.R[4] < 0.2;
   }
 
-  /** Place the car at rest at (x, z) with heading yaw (forward = (-sin yaw, 0, -cos yaw)), upright on the ground. */
-  reset(x: number, z: number, yaw: number): void {
+  /**
+   * Place the car at rest at (x, z) with heading yaw (forward = (-sin yaw, 0, -cos yaw)), upright on the ground.
+   * inPlace: the player put the car back on its wheels where it is (R) rather than respawning it elsewhere; passed on
+   * in the 'carReset' event so a running lap can continue.
+   */
+  reset(x: number, z: number, yaw: number, inPlace = false): void {
     const sp = this.spec;
     const sus = sp.suspension;
     const b = this.body;
@@ -328,7 +332,8 @@ export class VehiclePhysics {
     }
     this.prevPosition.copy(b.pos);
     this.prevQuaternion.copy(b.quat);
-    bus.emit('carReset', {});
+    // (cast: the payload type gained `inPlace` in core/events; keep compiling against either declaration)
+    bus.emit('carReset', { inPlace } as unknown as GameEvents['carReset']);
   }
 
   /** Test helper: set the car's speed along its heading, wheels rolling accordingly. */
@@ -365,9 +370,30 @@ export class VehiclePhysics {
     for (const w of this.ws) wsum += w.omega;
     this.drivetrain.updateEsc(dt, thr, !!input.handbrake, st.forwardSpeed, (wsum / 4) * sp.wheelRadius);
 
-    // steering servo, speed-sensitive range, Ackermann
+    // steering servo, speed-sensitive range, Ackermann. Counter-steering a slide (steering against the car's
+    // rotation, towards where the front axle is actually travelling) may always turn the wheels up to that travel
+    // direction (+ a few degrees), so a sliding car can be caught although the speed-sensitive range is small at speed.
     const st8 = sp.steering;
-    const maxA = this.steerLimit(st.forwardSpeed);
+    let maxA = this.steerLimit(st.forwardSpeed);
+    if (steerIn !== 0 && st.forwardSpeed > 0.5) {
+      const R = b.R;
+      const w = b.angVel;
+      const yawUp = w.x * R[1] + w.y * R[4] + w.z * R[7]; // + = turning left
+      if (steerIn * yawUp >= 0) {
+        const a = sp.wheelbase / 2;
+        // front axle centre velocity (world) = v + w x r, r = a * forward = -a * (R2, R5, R8)
+        const rx = -R[2] * a, ry = -R[5] * a, rz = -R[8] * a;
+        const vx = b.vel.x + w.y * rz - w.z * ry;
+        const vy = b.vel.y + w.z * rx - w.x * rz;
+        const vz = b.vel.z + w.x * ry - w.y * rx;
+        const vLat = vx * R[0] + vy * R[3] + vz * R[6];
+        const vFwd = -(vx * R[2] + vy * R[5] + vz * R[8]);
+        if (vFwd > 0.5 && vLat * steerIn > 0) {
+          const slide = Math.atan2(Math.abs(vLat), vFwd) + st8.counterMargin;
+          if (slide > maxA) maxA = Math.min(st8.maxAngle, slide);
+        }
+      }
+    }
     const target = steerIn * maxA;
     const maxD = st8.servoRate * dt;
     this.steerAngle += clamp(target - this.steerAngle, -maxD, maxD);
@@ -446,17 +472,18 @@ export class VehiclePhysics {
     }
     if (!Number.isFinite(x) || !Number.isFinite(z)) return;
     this.ground.sample(x, z, surf);
-    const gravelW = saturate(surf.gravel / 0.015);
     w.mu = Math.max(0.05, surf.mu) * sp.tire.grip;
-    w.slide = clamp(sp.tire.slideRatio - 0.12 * gravelW - 0.1 * surf.wetness - 4 * surf.loose, 0.5, 0.95);
+    // a wet film makes a sliding tyre lose more; loose soil / gravel do not (the knobs plough through, the force
+    // stays flat past the peak)
+    w.slide = clamp(sp.tire.slideRatio - 0.1 * surf.wetness, 0.5, 0.95);
     w.soft = saturate(surf.softness);
     // mud: soft wet ground bogs the tyres down
     w.rr = Math.max(0, surf.rollingResistance) + 0.12 * w.soft * w.soft * surf.wetness;
     w.water = Math.max(0, Math.min(surf.water, sp.wheelRadius * 1.2));
     // the tyre sinks into soft, wet, loose soil and ploughs it (bulldozing drag ~ v^2 like wading)
     w.mud = Math.min(0.02, Math.max(0, surf.loose) * surf.wetness * surf.wetness * (0.5 + w.soft));
-    // spinning knobs dig into turf, loose soil and mud; packed dirt resists, gravel just rolls away
-    w.dig = saturate(0.15 + 0.7 * w.soft + 25 * Math.max(0, surf.loose) + 0.25 * surf.grass) * (1 - 0.6 * gravelW);
+    // spinning knobs dig into turf, loose soil, gravel and mud; packed dirt resists
+    w.dig = saturate(0.05 + 0.7 * w.soft + 25 * Math.max(0, surf.loose) + 0.25 * surf.grass);
   }
 
   private substep(h: number, H: Float32Array): void {
@@ -479,12 +506,29 @@ export class VehiclePhysics {
       b.addForce(k * v.x, k * v.y, k * v.z);
     }
     b.addTorque(-sp.angularDrag * w.x, -sp.angularDrag * w.y, -sp.angularDrag * w.z);
+    // rear wing: normal force from the vertical airspeed at the wing (pitch damping, weathervane in the air)
+    {
+      const c = sp.wing.center;
+      const rx = R[0] * c[0] + R[1] * c[1] + R[2] * c[2];
+      const ry = R[3] * c[0] + R[4] * c[1] + R[5] * c[2];
+      const rz = R[6] * c[0] + R[7] * c[1] + R[8] * c[2];
+      const vwx = v.x + w.y * rz - w.z * ry;
+      const vwy = v.y + w.z * rx - w.x * rz;
+      const vwz = v.z + w.x * ry - w.y * rx;
+      const vf = -(vwx * R[2] + vwy * R[5] + vwz * R[8]);
+      const vu = vwx * ux + vwy * uy + vwz * uz;
+      const fw = -sp.wing.coef * Math.abs(vf) * vu;
+      if (fw !== 0) b.addForceAt(ux * fw, uy * fw, uz * fw, pos.x + rx, pos.y + ry, pos.z + rz);
+    }
 
+    let grounded = false;
     for (let i = 0; i < 4; i++) {
       this.omegas[i] = this.ws[i].omega;
       this.comp0[i] = this.ws[i].c;
+      if (this.ws[i].contact) grounded = true;
     }
-    this.drivetrain.computeTorques(this.omegas);
+    // airborne = no wheel touched the ground in the previous substep
+    this.drivetrain.computeTorques(this.omegas, !grounded);
 
     let Lx = 0, Ly = 0, Lz = 0; // wheel spin angular momentum (world)
     const kRowBase = this.kRow;
@@ -564,7 +608,7 @@ export class VehiclePhysics {
           const wr = ws.omega * r;
           // tread surface speed in excess of the ground speed (wheelspin either way; a locked wheel skids instead)
           const excess = wr * vLong >= 0 ? Math.abs(wr) - Math.abs(vLong) : Math.abs(wr);
-          let k = (excess / vAbs - 0.3) * 0.667;
+          let k = (excess / vAbs - sp.tire.trenchSlip) * 1.5;
           if (k > 0) {
             if (k > 1) k = 1;
             let lat = vLat * 4;
@@ -708,11 +752,14 @@ export class VehiclePhysics {
         b.addForceAt(gpx, gpy, gpz, Px + ux * rc, Py + uy * rc, Pz + uz * rc);
       }
     }
-    // gyroscopic reaction of the spinning wheels: chassis feels -(w x L)
-    if (this.gyroScale !== 1) {
-      Lx *= this.gyroScale;
-      Ly *= this.gyroScale;
-      Lz *= this.gyroScale;
+    // gyroscopic reaction of the spinning wheels: chassis feels -(w x L). The ground-contact compromise
+    // (wheelGyroScale < 1, see VehicleSpec) is not needed in the air: there the full, physical gyro steadies the
+    // car's roll / yaw over jumps.
+    const gs = grounded ? this.gyroScale : Math.min(1, this.gyroScale / Math.max(1e-6, this.spec.wheelGyroScale));
+    if (gs !== 1) {
+      Lx *= gs;
+      Ly *= gs;
+      Lz *= gs;
     }
     b.addTorque(-(w.y * Lz - w.z * Ly), -(w.z * Lx - w.x * Lz), -(w.x * Ly - w.y * Lx));
 
@@ -1022,7 +1069,7 @@ export class VehiclePhysics {
     _v.set(0, 0, -1).applyQuaternion(okQ ? this.prevQuaternion : _qa.identity());
     const yaw = Math.atan2(-_v.x, -_v.z);
     const sc = this.state.time;
-    this.reset(x, z, Number.isFinite(yaw) ? yaw : 0);
+    this.reset(x, z, Number.isFinite(yaw) ? yaw : 0, true);
     this.state.time = sc;
   }
 }

@@ -30,9 +30,10 @@ export interface VehicleSpec {
   /** per-wheel rotational inertia (kg m^2) */
   wheelInertia: number;
   /**
-   * Scale of the spinning wheels' gyroscopic reaction on the chassis (1 = fully physical). Slightly below 1 because
-   * the hard tyre model lacks the soil digging that, on real dirt, stops a full-lock full-throttle donut from
-   * turning into a gyro-amplified pirouette. Airborne attitude still feels the (scaled) gyro stabilisation.
+   * Scale of the spinning wheels' gyroscopic reaction on the chassis while a wheel touches the ground (1 = fully
+   * physical). Below 1 because the hard tyre model lacks the soil digging that, on real dirt, stops a power slide with
+   * spinning wheels from turning into a gyro-amplified pirouette (yawing spinning wheels roll the car outwards, the
+   * loaded outer wheels then push it round harder). In the air the full, physical gyro applies (jump attitude).
    */
   wheelGyroScale: number;
   wheelbase: number;
@@ -76,6 +77,11 @@ export interface VehicleSpec {
     speedSensitivity: number;
     /** 0 = parallel steer, 1 = full Ackermann (inner wheel turns more) */
     ackermann: number;
+    /**
+     * Counter-steer allowance (rad): steering into a slide may exceed the speed-sensitive range up to the front axle's
+     * travel direction plus this margin (never beyond maxAngle).
+     */
+    counterMargin: number;
   };
   drivetrain: {
     /** brushless motor free speed at full throttle (rpm) */
@@ -90,6 +96,8 @@ export interface VehicleSpec {
     brakeTorque: number;
     /** reverse power fraction */
     reverseScale: number;
+    /** brake held at standstill for this long (s) before the ESC switches to reverse */
+    reverseDelay: number;
     /** drivetrain efficiency */
     efficiency: number;
     /** motor rotor inertia (kg m^2), reflected through the gearing to the wheels */
@@ -144,14 +152,25 @@ export interface VehicleSpec {
     /**
      * Slip-sinkage lateral grip (fraction of load): a spinning tyre digs itself in on deformable ground and its
      * knobs / the trench walls keep resisting sideways sliding even when wheelspin uses up the friction ellipse.
-     * Scaled by how diggable the surface is (lawn, loose soil, mud high; packed dirt low; gravel rolls away).
+     * Scaled by how diggable the surface is (lawn, loose soil, gravel, mud high; packed dirt low).
      */
     trenchGrip: number;
+    /**
+     * Wheelspin (tread speed in excess of the ground speed, / ground speed) at which the slip-sinkage bite starts; it
+     * is fully developed 0.67 above that.
+     */
+    trenchSlip: number;
   };
   /** aero drag coefficient (F = drag * v^2) */
   drag: number;
   /** angular air drag (N m s/rad) */
   angularDrag: number;
+  /**
+   * Rear wing (chassis frame centre, m) and its normal-force slope 0.5 * rho * area * dCL/dalpha (kg/m): the force
+   * along the chassis up axis is -coef * |forward airspeed| * (upward airspeed at the wing). It damps pitching and
+   * turns the car towards its flight path in the air (a truggy's big wing is why it flies level); no static downforce.
+   */
+  wing: { center: [number, number, number]; coef: number };
   /** puddle wading drag per wheel (N per metre of water depth per (m/s)^2) */
   waterDrag: number;
   /** visual/collision body envelope (chassis frame) */
@@ -189,7 +208,7 @@ export const DEFAULT_SPEC: VehicleSpec = {
   wheelRadius: 0.072,
   wheelWidth: 0.068,
   wheelInertia: 0.00035,
-  wheelGyroScale: 0.7,
+  wheelGyroScale: 0.4,
   wheelbase: WB,
   track: TR,
   wheels: [
@@ -205,8 +224,9 @@ export const DEFAULT_SPEC: VehicleSpec = {
     preload: 1.0,
     damperBump: 14,
     damperRebound: 24,
-    antiRollFront: 40,
-    antiRollRear: 22,
+    // roll stiffness split evenly (was front-heavy: a front-stiff bar pushes the car wide at the limit)
+    antiRollFront: 30,
+    antiRollRear: 30,
     damperQuadBump: 6,
     damperQuadRebound: 7,
     bumpStopLength: 0.012,
@@ -215,25 +235,34 @@ export const DEFAULT_SPEC: VehicleSpec = {
     rollCenterFront: 0.012,
     rollCenterRear: 0.022,
   },
-  steering: { maxAngle: 0.52, servoRate: 6.5, speedSensitivity: 0.09, ackermann: 0.7 },
+  // speed-sensitive range: full lock at speed stays near the tyres' peak slip angle instead of scrubbing the front
+  // (keyboard full lock = best turn, not a push); counter-steering a slide may exceed it (counterMargin)
+  steering: { maxAngle: 0.52, servoRate: 6.5, speedSensitivity: 0.18, ackermann: 0.7, counterMargin: 0.1 },
   drivetrain: {
-    maxMotorRpm: 36000,
-    stallTorque: 0.32,
+    // 6S-class brushless: enough power at 8-10 m/s to break the rear loose on dirt (power oversteer), ~70 km/h top
+    maxMotorRpm: 44000,
+    // ESC current limit: the motor still spins the tyres from a standstill, but less violently on lawn / gravel
+    stallTorque: 0.28,
     gearRatio: 14,
-    frontBias: 0.47,
+    // rear-biased centre diff: under power the rear axle reaches its grip limit first (power oversteer, throttle
+    // steers the slide) while the front keeps enough lateral grip to steer / counter-steer
+    frontBias: 0.25,
     brakeTorque: 0.7,
-    reverseScale: 0.5,
+    reverseScale: 0.35,
+    reverseDelay: 0.35,
     efficiency: 0.9,
     motorInertia: 4e-6,
     throttleResponse: 0.035,
-    dragBrake: 0.1,
+    dragBrake: 0.4,
     holdTorque: 0.5,
-    coastTorque: 0.03,
+    coastTorque: 0.06,
     handbrakeTorque: 2.5,
-    brakeFrontShare: 0.55,
-    diffFront: 0.012,
-    diffCenter: 0.03,
-    diffRear: 0.02,
+    brakeFrontShare: 0.5,
+    // centre viscous coupling limits the rear wheelspin of a power slide (progressive, not a snap); soft rear diff
+    // (a stiff one adds a yaw-resisting moment that pushes the car wide)
+    diffFront: 0.008,
+    diffCenter: 0.035,
+    diffRear: 0.01,
   },
   tire: {
     grip: 1.18,
@@ -241,20 +270,26 @@ export const DEFAULT_SPEC: VehicleSpec = {
     peakSlipAngle: 0.16,
     relaxation: 0.05,
     relaxationLong: 0.04,
-    slideRatio: 0.8,
+    // knobby off-road tyre on loose ground: flat past the peak (a slide is progressive and can be held)
+    slideRatio: 0.92,
     longGrip: 1.05,
     latGrip: 1.0,
-    loadSensitivity: 0.15,
+    // the axle with the extra load does not gain grip in proportion (power-on: rear; braking: front)
+    loadSensitivity: 0.25,
     radialStiffness: 5500,
     radialProgressive: 0.01,
     crown: 0.004,
     radialDamping: 18,
     lowSpeedDamping: 45,
     boreRadius: 0.03,
-    trenchGrip: 0.5,
+    // a spinning tyre digs in early: a low-speed power slide on turf / gravel / loose dirt stays a slide (20-40 deg)
+    trenchGrip: 1.0,
+    trenchSlip: 0.05,
   },
   drag: 0.012,
   angularDrag: 0.002,
+  // ~250 x 110 mm wing, low aspect ratio (dCL/dalpha ~3 per rad)
+  wing: { center: [0, 0.12, 0.25], coef: 0.06 },
   waterDrag: 4,
   body: { length: 0.58, width: 0.42, height: 0.17, bottomY: -0.04 },
   hull: { half: [0.12, 0.05, 0.215], center: [0, 0.01, 0.01] },
