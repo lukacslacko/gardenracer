@@ -98,7 +98,7 @@ shader sample the live ground. `sync()` uploads only dirty sub-rectangles (manua
 
 ### VehiclePhysics (`src/vehicle/VehiclePhysics.ts`)
 `state: VehicleState`, `prevPosition/prevQuaternion` (pose before the last step, for interpolation), `spec`,
-`reset(x,z,yaw)`, `step(dt, input: ControlInput)`. Emits `impact` and `bushContact` on the bus. Collides with
+`reset(x,z,yaw,inPlace=false)` (emits `carReset {inPlace}`; in-place flips keep the running lap), `step(dt, input: ControlInput)`. Emits `impact` and `bushContact` on the bus. Collides with
 `OBSTACLES` (cylinders/boxes; bushes are soft) and `FENCE`. Must sample the ground across each tyre's width so ruts and
 berms steer the car; uses `SurfaceSample.mu/rollingResistance/softness`; calls `ground.applyWheel` for wheels in
 contact. ESC: throttle < 0 brakes while moving forward, reverses when stopped.

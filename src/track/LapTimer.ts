@@ -93,9 +93,11 @@ export class LapTimer {
 
   constructor() {
     for (let i = 0; i < 4; i++) this.crossings.push({ gate: 0, tau: 0, sign: 1 });
-    bus.on('carReset', () => {
-      this.restart();
+    bus.on('carReset', (e) => {
+      // R flips the car back onto its wheels where it lies (like a marshal at a real RC race): the lap keeps
+      // running, the lost time is the penalty. Any other reset (respawn elsewhere, new track) restarts the lap.
       this.hasPrevQ = false;
+      if (!(e && (e as { inPlace?: boolean }).inPlace)) this.restart();
     });
   }
 

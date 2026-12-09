@@ -561,10 +561,10 @@ export class Game {
     const lapRunning = !!this.lapTimer.track && this.lapTimer.state.running;
     _fwd.set(0, 0, -1).applyQuaternion(s.quaternion);
     const yaw = Math.atan2(-_fwd.x, -_fwd.z);
-    this.physics.reset(s.position.x, s.position.z, Number.isFinite(yaw) ? yaw : SPAWN.yaw);
-    this.lapTimer.restart();
+    // flip back onto the wheels where it lies; the running lap continues (LapTimer ignores in-place resets)
+    this.physics.reset(s.position.x, s.position.z, Number.isFinite(yaw) ? yaw : SPAWN.yaw, true);
     this.upsideT = this.stuckT = 0;
-    if (lapRunning) bus.emit('lap', { type: 'reset', gate: 0, time: 0 });
+    if (lapRunning) bus.emit('notify', { text: 'Back on its wheels — lap continues', kind: 'info' });
   }
 
   /** T: back to the start line of the active track for a fresh lap (only the clock is reset without a track). */
