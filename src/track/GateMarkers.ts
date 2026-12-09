@@ -173,6 +173,7 @@ export class GateMarkers {
   private ringColor = new Float32Array(0);
   /** fitted tape outlines per anchor id (trunks and posts do not move) */
   private readonly ringFits = new Map<string, RingFit>();
+  private matricesFresh = false;
 
   // beacons on the next gate (2 camera-facing additive quads)
   private readonly beaconGeo = new THREE.BufferGeometry();
@@ -466,6 +467,7 @@ export class GateMarkers {
 
   private build(): void {
     this.ends = [];
+    this.matricesFresh = false;
     this.beaconGate = -1;
     this.beaconGeo.setDrawRange(0, 0);
     const t = this.track;
@@ -524,8 +526,7 @@ export class GateMarkers {
     const seg: number[] = [];
     const reach = o.radius * 1.6 + 0.08;
     const band = RING_BAND * 0.5 + 0.012; // the band edges wobble ~1 cm
-    sectionSegments(meshes, o.x, o.z, reach, y - band, seg);
-    sectionSegments(meshes, o.x, o.z, reach, y + band, seg);
+    sectionSegments(meshes, o.x, o.z, reach, [y - band, y + band], seg);
     let fit: RingFit | null = null;
     const c = outlineCentre(seg);
     if (c && radialProfile(seg, c.x, c.z, r)) {
@@ -559,7 +560,11 @@ export class GateMarkers {
   /** Meshes that may hold an anchor's trunk / post: the garden's bark meshes and small meshes standing on it. */
   private anchorMeshes(o: Obstacle): THREE.Mesh[] {
     const out: THREE.Mesh[] = [];
-    this.scene.updateMatrixWorld();
+    // world matrices may not be computed yet (first track set before the first render); once per build
+    if (!this.matricesFresh) {
+      this.scene.updateMatrixWorld();
+      this.matricesFresh = true;
+    }
     this.scene.traverse((m) => {
       const mesh = m as THREE.Mesh;
       if (!mesh.isMesh || (m as THREE.InstancedMesh).isInstancedMesh || (m as THREE.SkinnedMesh).isSkinnedMesh) return;
@@ -960,11 +965,20 @@ function profileAt(r: Float32Array, a: number): number {
 const _sphere = new THREE.Sphere();
 
 /**
- * Cut the meshes with the horizontal plane y = yc near (cx, cz) (within `reach`): appends the outline segments
- * (x0, z0, x1, z1) of every triangle crossing the plane. World space (matrixWorld applied). One-off per anchor.
+ * Cut the meshes with the horizontal planes y = planes[i] near (cx, cz) (within `reach`): appends the outline segments
+ * (x0, z0, x1, z1) of every triangle crossing a plane. World space (matrixWorld applied). One-off per anchor.
  */
-function sectionSegments(meshes: THREE.Mesh[], cx: number, cz: number, reach: number, yc: number, out: number[]): void {
+function sectionSegments(meshes: THREE.Mesh[], cx: number, cz: number, reach: number, planes: number[], out: number[]): void {
   const r2 = reach * reach;
+  let yMin = Infinity;
+  let yMax = -Infinity;
+  for (const y of planes) {
+    yMin = Math.min(yMin, y);
+    yMax = Math.max(yMax, y);
+  }
+  const ys = [0, 0, 0];
+  const xs = [0, 0, 0];
+  const zs = [0, 0, 0];
   for (const m of meshes) {
     const geo = m.geometry;
     const pa = geo.getAttribute('position') as THREE.BufferAttribute | undefined;
@@ -974,18 +988,17 @@ function sectionSegments(meshes: THREE.Mesh[], cx: number, cz: number, reach: nu
       _sphere.copy(geo.boundingSphere).applyMatrix4(m.matrixWorld);
       const dx = _sphere.center.x - cx;
       const dz = _sphere.center.z - cz;
-      if (dx * dx + dz * dz > (_sphere.radius + reach) ** 2 || Math.abs(_sphere.center.y - yc) > _sphere.radius) continue;
+      const cy = _sphere.center.y;
+      if (dx * dx + dz * dz > (_sphere.radius + reach) ** 2 || cy - _sphere.radius > yMax || cy + _sphere.radius < yMin) continue;
     }
     const p = pa.array as ArrayLike<number>;
     const e = m.matrixWorld.elements;
     const index = geo.index ? (geo.index.array as ArrayLike<number>) : null;
     const nTri = index ? Math.floor(index.length / 3) : Math.floor(pa.count / 3);
-    const ys = [0, 0, 0];
-    const xs = [0, 0, 0];
-    const zs = [0, 0, 0];
     for (let t = 0; t < nTri; t++) {
       let near = false;
-      let above = 0;
+      let lo = Infinity;
+      let hi = -Infinity;
       for (let c = 0; c < 3; c++) {
         const vi = index ? index[t * 3 + c] : t * 3 + c;
         const lx = p[vi * 3];
@@ -997,27 +1010,31 @@ function sectionSegments(meshes: THREE.Mesh[], cx: number, cz: number, reach: nu
         xs[c] = wx;
         ys[c] = wy;
         zs[c] = wz;
-        if (wy > yc) above++;
+        if (wy < lo) lo = wy;
+        if (wy > hi) hi = wy;
         const ddx = wx - cx;
         const ddz = wz - cz;
         if (ddx * ddx + ddz * ddz < r2) near = true;
       }
-      if (!near || above === 0 || above === 3) continue;
-      // the two edges that cross the plane
-      let n = 0;
-      let x0 = 0;
-      let z0 = 0;
-      for (let c = 0; c < 3; c++) {
-        const d = (c + 1) % 3;
-        if (ys[c] > yc === ys[d] > yc) continue;
-        const f = (yc - ys[c]) / (ys[d] - ys[c]);
-        const ix = xs[c] + (xs[d] - xs[c]) * f;
-        const iz = zs[c] + (zs[d] - zs[c]) * f;
-        if (n === 0) {
-          x0 = ix;
-          z0 = iz;
-        } else out.push(x0, z0, ix, iz);
-        n++;
+      if (!near || hi < yMin || lo > yMax) continue;
+      for (const yc of planes) {
+        if (!(lo <= yc && hi > yc)) continue;
+        // the two edges that cross the plane
+        let n = 0;
+        let x0 = 0;
+        let z0 = 0;
+        for (let c = 0; c < 3; c++) {
+          const d = (c + 1) % 3;
+          if (ys[c] > yc === ys[d] > yc) continue;
+          const f = (yc - ys[c]) / (ys[d] - ys[c]);
+          const ix = xs[c] + (xs[d] - xs[c]) * f;
+          const iz = zs[c] + (zs[d] - zs[c]) * f;
+          if (n === 0) {
+            x0 = ix;
+            z0 = iz;
+          } else out.push(x0, z0, ix, iz);
+          n++;
+        }
       }
     }
   }
