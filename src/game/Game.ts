@@ -153,6 +153,7 @@ export class Game {
     this.hud = new Hud(container);
     this.hud.onAction = (a) => this.action(a);
     this.hud.onQuality = (level) => void this.setQuality(level);
+    this.hud.onTimeOfDay = (hours) => this.lighting.setTimeOfDay(hours, false);
     this.hud.qualityLevel = q.level;
     this.input.vehicle = this.physics.state;
     this.audio = new AudioEngine();

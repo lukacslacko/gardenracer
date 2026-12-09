@@ -57,6 +57,8 @@ export class Hud {
   onAction: ((a: GameAction) => void) | null = null;
   /** Quality preset chosen in settings (Game.setQuality reloads the page). */
   onQuality: ((level: QualityLevel) => void) | null = null;
+  /** settings "Time of day" presets (hours); wired by Game to lighting.setTimeOfDay */
+  onTimeOfDay: ((hours: number) => void) | null = null;
   private quality: QualityLevel | null = null;
 
   /** Current quality preset (shown in settings; 'low' also drops the HUD's backdrop blur). */
@@ -173,6 +175,10 @@ export class Hud {
       },
       get qualityLevel() {
         return self.qualityLevel;
+      },
+      setTime: (hours: number) => {
+        if (this.onTimeOfDay) this.onTimeOfDay(hours);
+        else this.act('dayNight');
       },
     });
 

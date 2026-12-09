@@ -13,7 +13,11 @@ export interface OverlayHost {
   action(a: GameAction): void;
   setQuality(level: QualityLevel): void;
   readonly qualityLevel: QualityLevel | null;
+  /** jump to a time of day (hours); optional — falls back to the day/night toggle */
+  setTime?(hours: number): void;
 }
+
+const TIME_PRESETS: Array<[string, number]> = [['Morning', 8.5], ['Day', 13], ['Dusk', 19.6], ['Night', 23]];
 
 const DRIVE_CODES = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']);
 const QUALITY_LEVELS: QualityLevel[] = ['low', 'medium', 'high', 'ultra'];
@@ -38,8 +42,8 @@ export class Overlays {
   private helpFirstRun = false;
 
   private readonly qualityBtns = new Map<QualityLevel, HTMLButtonElement>();
-  private readonly dayBtn: HTMLButtonElement;
-  private readonly nightBtn: HTMLButtonElement;
+  private readonly timeBtns = new Map<string, HTMLButtonElement>();
+  private timePreset = 'Day';
   private readonly kmhBtn: HTMLButtonElement;
   private readonly mphBtn: HTMLButtonElement;
   private readonly lightsSw: Switch;
@@ -136,12 +140,14 @@ export class Overlays {
       this.qualityBtns.set(q, button('', QUALITY_NAMES[q], () => this.pickQuality(q), qSeg));
     }
     const tSeg = h('div', 'gr-seg', undefined, row('Time of day'));
-    this.dayBtn = button('', 'Day', () => {
-      if (this.night > 0.5) this.host.action('dayNight');
-    }, tSeg);
-    this.nightBtn = button('', 'Night', () => {
-      if (this.night <= 0.5) this.host.action('dayNight');
-    }, tSeg);
+    for (const [name, hours] of TIME_PRESETS) {
+      this.timeBtns.set(name, button('', name, () => {
+        if (this.host.setTime) this.host.setTime(hours);
+        else if ((hours > 20 || hours < 6) !== this.night > 0.5) this.host.action('dayNight');
+        this.markTime(name);
+      }, tSeg));
+    }
+    this.markTime('Day');
     this.lightsSw = this.makeSwitch(row('Headlights'), () => this.host.action('headlights'));
     this.soundSw = this.makeSwitch(row('Sound'), () => this.host.action('mute'));
     this.shakeSw = this.makeSwitch(row('Camera shake', 'On impacts and hard landings'), () => {
@@ -277,13 +283,19 @@ export class Overlays {
     this.refresh();
   }
 
+  private markTime(name: string): void {
+    this.timePreset = name;
+    for (const [k, b] of this.timeBtns) b.classList.toggle('gr-on', k === name);
+  }
+
   /** reflect game state in the settings controls (cheap; only touches the DOM on change) */
   sync(night: number, headlights: boolean, muted: boolean): void {
     const n = night > 0.5 ? 1 : 0;
     if (n !== this.night) {
       this.night = n;
-      this.dayBtn.classList.toggle('gr-on', n === 0);
-      this.nightBtn.classList.toggle('gr-on', n === 1);
+      // the N key / chip toggles between day and night: keep the highlight consistent with it
+      if (n === 1 && this.timePreset !== 'Night') this.markTime('Night');
+      if (n === 0 && this.timePreset === 'Night') this.markTime('Day');
     }
     if (headlights !== this.lightsSw.on) this.setSwitch(this.lightsSw, headlights);
     if (!muted !== this.soundSw.on) this.setSwitch(this.soundSw, !muted);
