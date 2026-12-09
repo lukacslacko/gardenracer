@@ -32,7 +32,8 @@ export class SceneExposure {
         this.hidden.push(o);
       }
       const im = o as THREE.InstancedMesh;
-      if (im.isInstancedMesh && im.count === 0 && im.instanceMatrix.count > 0) {
+      if (im.isInstancedMesh && im.count === 0 && im.instanceMatrix.count > 0 && im.boundingSphere === null) {
+        // (only while no bounding sphere is cached: one computed from the stand-in instance would stick)
         im.count = 1;
         this.emptyMeshes.push(im);
       }
@@ -47,7 +48,11 @@ export class SceneExposure {
   restore(): void {
     for (const o of this.culled) o.frustumCulled = true;
     for (const o of this.hidden) o.visible = false;
-    for (const m of this.emptyMeshes) m.count = 0;
+    for (const m of this.emptyMeshes) {
+      m.count = 0;
+      m.boundingSphere = null;
+      m.boundingBox = null;
+    }
     for (const g of this.emptyGeos) g.instanceCount = 0;
     this.culled.length = this.hidden.length = this.emptyMeshes.length = this.emptyGeos.length = 0;
   }

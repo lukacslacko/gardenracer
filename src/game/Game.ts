@@ -278,10 +278,13 @@ export class Game {
     for (let i = 0; i < 30; i++) this.cameraRig.update(1 / 30, this.renderState, this.car);
 
     const tw = performance.now();
+    this.prewarming = true;
     try {
       await this.prewarmGpu(startHours);
     } catch (e) {
       console.warn('[game] GPU warm-up failed', e);
+    } finally {
+      this.prewarming = false;
     }
     if (this.params.debug) this.programWatch = new ProgramWatch(renderer);
     console.log(`[game] init ${(performance.now() - t0).toFixed(0)} ms (GPU warm-up ${(performance.now() - tw).toFixed(0)} ms), quality=${q.level}`);
@@ -548,12 +551,11 @@ export class Game {
    *    too, built inside the shadow pass), the driver's pipeline state per program and target format (the 4x MSAA
    *    scene target, the puddle's reflection target, the depth-only shadow maps), and texture uploads. With
    *    SceneExposure every renderable is drawn whatever the camera sees (culling off, hidden objects and empty
-   *    particle pools included), by day (sun) and by night (moon), in every light combination; lights are added
-   *    AND removed, so a start at night is covered too. Each state is drawn twice: three.js renders the shadow maps
-   *    before it sets up the frame's lights, so a shadow pass sees the light state of the previous render. Per state
-   *    the puddle reflection is rendered from a camera looking at the puddle, and by day one frame looks into the sun
-   *    (the crepuscular-ray passes only run when the sun is in view). The internal resolution is dropped meanwhile:
-   *    pipeline state does not depend on the target size.
+   *    particle pools included), by day (sun) and by night (moon), through the light combinations in WARM_SEQUENCE
+   *    order (lights added AND removed, every toggle from every state, so a start at night is covered too), with
+   *    every shadow map redrawn each time. Per state the puddle reflection is rendered from a camera looking at the
+   *    puddle, and by day one frame looks into the sun (the crepuscular-ray passes only run when the sun is in
+   *    view). The internal resolution is dropped meanwhile: pipeline state does not depend on the target size.
    */
   private async prewarmGpu(startHours: number): Promise<void> {
     const r = this.pipeline.renderer;
@@ -561,7 +563,6 @@ export class Game {
     const rig = this.cameraRig.camera;
     const t0 = performance.now();
     const p0 = r.info.programs?.length ?? 0;
-    this.prewarming = true;
 
     // 1. programs (asynchronous: the game is not running yet)
     const target = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, depthBuffer: true, stencilBuffer: false });
@@ -627,8 +628,8 @@ export class Game {
       this.setLightState(this.lampsVisible, this.carLightsVisible);
       // the shadow maps saw the exposed scene: redraw them as it really is
       requestAllShadows(scene);
+      this.prewarming = false; // (the restored start time may switch the headlights as usual: no edge, no change)
       this.lighting.setTimeOfDay(startHours, true);
-      this.prewarming = false;
     }
     // a normal frame (also resets the shaft fade and the puddle reflection for the real camera)
     const rs = this.renderState;
