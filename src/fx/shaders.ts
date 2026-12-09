@@ -89,6 +89,11 @@ float fxDirect( vec3 N, vec3 V, vec3 L, float wrap, float fwd ) {
   return ndl + fwd * 0.6 * max( min( hg, 14.0 ) - 1.0, 0.0 );
 }
 
+// the sun / moon (directional light 0) as seen by the last fxIrradiance call: its shadowed colour and its direction
+// (view space), for glints
+vec3 fxSunLit = vec3( 0.0 );
+vec3 fxSunL = vec3( 0.0, 1.0, 0.0 );
+
 // irradiance at view-space point P (world W) with normal N, view vector V (both view space)
 vec3 fxIrradiance( vec3 P, vec3 W, vec3 N, vec3 V, float wrap, float fwd ) {
   vec3 E = ambientLightColor + uEnvIrr;
@@ -107,7 +112,12 @@ vec3 fxIrradiance( vec3 P, vec3 W, vec3 N, vec3 V, float wrap, float fwd ) {
       #if defined( FX_DIR_SHADOWS ) && ( UNROLLED_LOOP_INDEX < NUM_DIR_LIGHT_SHADOWS )
       sh = fxShadow( directionalShadowMap[ i ], directionalShadowMatrix[ i ] * vec4( W, 1.0 ), directionalLightShadows[ i ].shadowBias, directionalLightShadows[ i ].shadowIntensity );
       #endif
-      E += directionalLights[ i ].color * ( sh * fxDirect( N, V, directionalLights[ i ].direction, wrap, fwd ) );
+      vec3 Ci = directionalLights[ i ].color * sh;
+      #if UNROLLED_LOOP_INDEX == 0
+      fxSunLit = Ci;
+      fxSunL = directionalLights[ i ].direction;
+      #endif
+      E += Ci * fxDirect( N, V, directionalLights[ i ].direction, wrap, fwd );
     }
   }
   #pragma unroll_loop_end
@@ -145,6 +155,20 @@ vec3 fxIrradiance( vec3 P, vec3 W, vec3 N, vec3 V, float wrap, float fwd ) {
   #pragma unroll_loop_end
   #endif
   return E;
+}
+
+// radiance of the sky dome, what a wet / glossy surface mirrors: image-based ambient plus the hemisphere's sky half
+// (both are irradiances; / PI turns them into an average radiance). Dark at night, like the sky itself.
+vec3 fxSkyRadiance() {
+  vec3 S = ambientLightColor + uEnvIrr;
+  #if NUM_HEMI_LIGHTS > 0
+  #pragma unroll_loop_start
+  for ( int i = 0; i < NUM_HEMI_LIGHTS; i ++ ) {
+    S += hemisphereLights[ i ].skyColor;
+  }
+  #pragma unroll_loop_end
+  #endif
+  return S * RECIPROCAL_PI;
 }
 `;
 
@@ -230,6 +254,7 @@ attribute vec4 iPosSize;   // world xyz, radius
 attribute vec4 iVel;       // world velocity, type + pattern seed (0 soil speck, 1 droplet, 2 grain parcel, 3 water sheet)
 attribute vec4 iColor;     // albedo, opacity
 uniform float uShutter;
+uniform float uTime;
 uniform float uPixelScale; // projection[1][1] * viewport height / 2
 uniform vec3 uCamVel;      // camera velocity (world, m/s): motion blur is relative to the (chasing) camera
 varying vec2 vQ;
@@ -242,8 +267,8 @@ void main() {
   float seed = iVel.w - typ;
   float drop = typ == 1.0 ? 1.0 : 0.0;
   float water = ( typ == 1.0 || typ == 3.0 ) ? 1.0 : 0.0;
-  // streak length (motion blur) per kind: spray sheets smear into long jets
-  vec3 D = ( iVel.xyz - uCamVel ) * ( uShutter * ( typ == 3.0 ? 6.0 : typ == 2.0 ? 1.4 : 1.0 ) );
+  // streak length (motion blur) per kind: spray sheets smear into short arcs (~1/85 s of flight, not long rods)
+  vec3 D = ( iVel.xyz - uCamVel ) * ( uShutter * ( typ == 3.0 ? 2.6 : typ == 2.0 ? 1.4 : 1.0 ) );
   vec4 mv0 = viewMatrix * vec4( P - D, 1.0 );
   vec4 mv1 = viewMatrix * vec4( P, 1.0 );
   float z = max( -mv1.z, 0.05 );
@@ -270,10 +295,24 @@ void main() {
   #include <fog_vertex>
   vec3 V = normalize( -mv1.xyz );
   vec3 N = normalize( vec3( position.xy * 0.7, 0.0 ) + V );
-  vec3 E = fxIrradiance( mv1.xyz, P, N, V, 0.4, 0.25 + 0.35 * water );
+  // Soil scatters like a dusty surface (a little forward glow when back-lit). Muddy water is mostly transparent:
+  // its diffuse part is only the suspended silt (mud-tan instance albedo, low for single drops; hardly any forward
+  // scattering), and what makes it read as water is a thin Fresnel sheen of the sky it mirrors (sphere average
+  // ~6 %) and the odd glint of the sun. The night sky is dark and the moon dim, so night spray stays dark unless a
+  // lamp or headlight catches it.
+  vec3 E = fxIrradiance( mv1.xyz, P, N, V, 0.4, mix( 0.25, 0.1, water ) );
   vec3 col = iColor.rgb * E * RECIPROCAL_PI;
-  // droplets: a little extra sparkle from the brightest light around (specular of a tiny sphere); sheets a hint
-  col += ( drop * 0.12 + ( water - drop ) * 0.04 ) * E;
+  if ( water > 0.5 ) {
+    col += fxSkyRadiance() * ( drop > 0.5 ? 0.06 : 0.08 );
+    if ( drop > 0.5 ) {
+      // a drop wobbles as it flies: now and then (re-rolled ~15 times a second) a facet mirrors the sun / moon at the
+      // camera. Fresnel makes the glint far stronger when looking towards the light.
+      vec3 Hs = normalize( fxSunL + V );
+      float Fs = 0.02 + 0.98 * pow( 1.0 - clamp( dot( fxSunL, Hs ), 0.0, 1.0 ), 5.0 );
+      float hs = fract( sin( dot( vec2( seed * 91.7, mod( floor( uTime * 15.0 + seed * 13.0 ), 251.0 ) ), vec2( 12.9898, 78.233 ) ) ) * 43758.5453 );
+      col += fxSunLit * ( step( 0.95, hs ) * ( 0.3 + 3.0 * Fs ) );
+    }
+  }
   vColor = vec4( col, alpha );
   vQ = position.xy;
   // grains are ~2 px per pattern cell at full contrast: blend them into an even haze before they alias
@@ -317,13 +356,13 @@ void main() {
     // the haze of fines scatters light (looks paler), the grains are solid soil and shade each other
     col *= mix( 1.25, 0.8, gr );
   } else {
-    // a sheet of water spray smeared into a jet along its motion: thin filaments that catch the light
-    float fil = 0.5 + 0.5 * sin( ( vQ.y * 2.7 + vMisc.y * 2.0 ) * 3.14159 );
-    fil *= fil;
-    fil = mix( 0.4, fil * fil, vMisc.z );
-    float env = ( 1.0 - smoothstep( 0.35, 1.0, abs( vQ.y ) ) ) * ( 1.0 - smoothstep( 0.45, 1.0, abs( vQ.x ) ) );
-    a = vColor.a * env * ( 0.25 + 0.75 * fil );
-    col *= 0.8 + 0.7 * fil;
+    // a translucent sheet of muddy spray, smeared a little along its motion: soft edges and tapered ends (no hard
+    // rods), a faint streakiness where it breaks up into ligaments
+    float fil = 0.5 + 0.5 * sin( ( vQ.y * 2.2 + vMisc.y * 2.0 ) * 3.14159 );
+    fil = mix( 0.5, fil * fil, vMisc.z );
+    float env = ( 1.0 - smoothstep( 0.1, 1.0, abs( vQ.y ) ) ) * ( 1.0 - smoothstep( 0.15, 1.0, abs( vQ.x ) ) );
+    a = vColor.a * env * ( 0.55 + 0.45 * fil );
+    col *= 0.92 + 0.16 * fil;
   }
   if ( a < 0.004 ) discard;
   gl_FragColor = vec4( col, a );
@@ -354,7 +393,7 @@ export function makePuffMaterial(tex: THREE.Texture): THREE.ShaderMaterial {
 
 export function makeSpriteMaterial(): THREE.ShaderMaterial {
   const m = new THREE.ShaderMaterial({
-    uniforms: baseUniforms({ uShutter: { value: 1 / 220 }, uPixelScale: { value: 600 }, uCamVel: { value: new THREE.Vector3() } }),
+    uniforms: baseUniforms({ uShutter: { value: 1 / 220 }, uTime: { value: 0 }, uPixelScale: { value: 600 }, uCamVel: { value: new THREE.Vector3() } }),
     vertexShader: SPRITE_VERT,
     fragmentShader: SPRITE_FRAG,
     lights: true,

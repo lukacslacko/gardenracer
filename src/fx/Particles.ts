@@ -10,7 +10,7 @@ import * as THREE from 'three';
 import type { QualitySettings } from '../core/config';
 import { bus } from '../core/events';
 import { clamp, saturate, smoothstep } from '../core/math';
-import type { Ejecta, ImpactEvent, MaterialKind } from '../core/types';
+import type { Ejecta, ImpactEvent, MaterialKind, VehicleState } from '../core/types';
 import type { GroundSim } from '../ground/GroundSim';
 import { OBSTACLE_BY_ID } from '../world/layout';
 import { makeCardGeometry, makeCardTexture, makeClodGeometry, makePuffTexture, makeStoneGeometry } from './assets';
@@ -24,11 +24,11 @@ import { SpritePool, SpriteType } from './SpritePool';
 const K_DIRT = KIND_INDEX.dirt;
 const K_GRAVEL = KIND_INDEX.gravel;
 const K_GRASS = KIND_INDEX.grass;
-
-/** silt suspended in the puddle (linear RGB), mixed into droplets and spray sheets */
-const MUD_R = 0.22;
-const MUD_G = 0.15;
-const MUD_B = 0.08;
+/**
+ * Single drops of puddle water are mostly transparent: their diffuse albedo (the silt) is well below that of the
+ * spray sheets (many interfaces, a little whitewater), i.e. PAL.WATER_MUD x this. Their sparkle comes from the shader.
+ */
+const DROP_DARK = 0.55;
 
 /** quadratic drag (1/m) of a sphere of radius r and density rho: a = 3 rho_air Cd / (8 rho r) |v| v */
 const sphereKq = (r: number, rho: number, cd = 0.6): number => (3 * 1.2 * cd) / (8 * rho * Math.max(r, 2e-4));
@@ -57,6 +57,11 @@ export class Particles {
   readonly object = new THREE.Group();
   /** current wind at ground level (m/s), also handy for other effects */
   readonly wind = new THREE.Vector2(0.4, 0.15);
+  /**
+   * The car (Game wires `physics.state`): its tyres' lugs flick loose soil, grit and water off the tread every
+   * frame (visual only; the material the ground model digs out still arrives through spawn()). Null = no flick.
+   */
+  vehicle: VehicleState | null = null;
 
   private readonly world: ParticleWorld;
   private readonly clods: MeshPool;
@@ -82,8 +87,17 @@ export class Particles {
   private explicitDustT = 0;
   private dustAcc = 0;
   private dustTokens = 16;
-  private dropTokens = 400;
+  private dropTokens = 120;
+  private mistAcc = 0;
+  private night = 0;
   private leafAcc = 0;
+  /** tread flick emission accumulators, per wheel: [specks, parcels, crumbs, dust] */
+  private readonly flickAcc = new Float32Array(16);
+  /**
+   * the wheel being flicked: heading (hx, hz), lateral (lx, lz), patch velocity along / across it, tread surface
+   * speed, loaded radius, contact point, and the weights of the three throw modes (lug flick, plough, side push)
+   */
+  private readonly wf = new Float32Array(16);
   private impactBudget = 8;
   private readonly impactCool = new Map<string, number>();
   private seed = 0xc0ffee;
@@ -99,6 +113,10 @@ export class Particles {
   private vx = 0;
   private vy = 0;
   private vz = 0;
+  /** emission point written by flickVel */
+  private ex = 0;
+  private ey = 0;
+  private ez = 0;
 
   constructor(scene: THREE.Scene, private readonly ground: GroundSim, quality: QualitySettings) {
     this.scene = scene;
@@ -212,8 +230,10 @@ export class Particles {
     const t0 = performance.now();
     this.time += dt;
     this.impactBudget = 8;
+    this.night = night;
     this.dustTokens = Math.min(24, this.dustTokens + dt * 150 * this.qScale);
-    this.dropTokens = Math.min(600, this.dropTokens + dt * 2600 * this.qScale);
+    // spray drops: a puddle run is a few clustered fans behind / beside the tyres, not a field of spray
+    this.dropTokens = Math.min(160, this.dropTokens + dt * 900 * this.qScale);
     if (this.explicitDustT > 0) this.explicitDustT -= dt;
     const t = this.time;
     // light, gusty breeze from the west-south-west
@@ -240,10 +260,12 @@ export class Particles {
     this.camY = ce[13];
     this.camZ = ce[14];
 
+    if (dt > 0) this.treadFlick(dt);
     const w = this.world;
     this.clods.update(dt, w, wx, wz, 0.8, 3.2);
     this.stones.update(dt, w, wx, wz, 2.5, 7);
     this.cards.update(dt, w, wx, wz, 3, 9);
+    this.sprites.material.uniforms.uTime.value = t % 3600;
     this.sprites.update(dt, w, wx, wz);
     this.puffs.update(dt, w, wx, wz, camera);
     this.clods.writeInstances(this.camX, this.camY, this.camZ);
@@ -403,7 +425,8 @@ export class Particles {
     const S = this.sizes;
     let wsum = 0;
     for (let i = 0; i < nClod; i++) {
-      const r = i < lump ? 0.007 + 0.004 * this.rnd() : clamp(meanR * (i < base ? 1 : 0.75) * Math.exp(0.55 * this.gauss()), 0.0015, 0.008);
+      // (mud comes off the tread in smaller gobs: big sticky lumps read as rocks flying at the chase camera)
+      const r = i < lump ? 0.0065 + 0.003 * this.rnd() : clamp(meanR * (i < base ? 1 : 0.75) * Math.exp(0.55 * this.gauss()), 0.0015, mud ? 0.0062 : 0.008);
       S[i] = r;
       wsum += r * r * r;
     }
@@ -463,7 +486,7 @@ export class Particles {
       );
       if (!ok) break;
     }
-    const nPar = Math.min(14, this.sround((0.8 + cm3 * 3.2) * fineK * (grass > 0.5 ? 0.6 : 1) * (mud ? 1.1 : 1)));
+    const nPar = Math.min(14, this.sround((0.8 + cm3 * 3.2) * fineK * (grass > 0.5 ? 0.6 : 1) * (mud ? 0.6 : 1)));
     for (let i = 0; i < nPar; i++) {
       this.fling(e.vx, e.vy, e.vz, 0.2, 0.3, 0.7, 1.2, 1.15, 1.6, 0.3);
       // dry fines look lighter than the clods (more scattering); mud splatters dark and stays together
@@ -477,8 +500,8 @@ export class Particles {
       }
       const ok = this.sprites.add(
         e.x + (this.rnd() - 0.5) * 0.04, y0 + 0.004 + this.rnd() * 0.01, e.z + (this.rnd() - 0.5) * 0.04, this.vx, this.vy, this.vz,
-        0.008 + 0.01 * this.rnd(), 0.12 + 0.18 * this.rnd(), 0.5 + 0.5 * this.rnd(), (mud ? 0.9 : 0.8) * (0.85 + 0.3 * this.rnd()),
-        C[0], C[1], C[2], SpriteType.Grains, 0, K_DIRT, (mud ? 0.015 : 0.03) + 0.04 * this.rnd(),
+        0.008 + 0.01 * this.rnd(), 0.12 + 0.18 * this.rnd(), 0.5 + 0.5 * this.rnd(), (mud ? 0.75 : 0.8) * (0.85 + 0.3 * this.rnd()),
+        C[0], C[1], C[2], SpriteType.Grains, 0, K_DIRT, mud ? 0.008 + 0.012 * this.rnd() : 0.03 + 0.04 * this.rnd(),
       );
       if (!ok) break;
     }
@@ -639,53 +662,309 @@ export class Particles {
     }
   }
 
+  /**
+   * Muddy puddle water thrown up at (x, y, z) with velocity (vx, vy, vz): a fan of drops around that direction, a
+   * couple of translucent spray sheets and now and then a faint silty mist (all visual only). `count` = the
+   * ground's splash strength (2..12 per wheel event, ~60 events per second per wheel).
+   */
   private spawnWater(x: number, y: number, z: number, vx: number, vy: number, vz: number, count: number, size: number): void {
     const sc = this.visScale(x, y, z, this.sprites.fill);
-    let n = Math.min(90, Math.floor(this.dropTokens), this.sround(Math.max(1, count) * 4 * sc));
+    const cnt = Math.max(1, count);
+    let n = Math.min(14, Math.floor(this.dropTokens), this.sround(cnt * 1.1 * sc));
     if (!(n > 0)) n = 0;
     this.dropTokens -= n;
     const C = this.col;
     const gy = this.world.heightAt(x, z);
     const y0 = Math.max(y, Math.max(gy, this.world.waterLevel) + 0.005);
     const rm = clamp(size > 0 ? size * 1.6 : 0.003, 0.002, 0.006);
-    // garden puddle water is muddy: drops and sheets carry its brown, but still show the sky they reflect
     for (let i = 0; i < n; i++) {
-      this.jitter(vx, vy, vz, 0.35, 0.5, 1.3, 0.4);
+      // a directional fan around the throw direction (bow wave to the side, tail behind), not a radial burst
+      this.jitter(vx, vy, vz, 0.13, 0.6, 1.1, 0.3);
       const u = this.rnd();
       const r = Math.max(0.0012, rm * (0.3 + 0.7 * u * u));
-      PAL.pick(PAL.WATER, this.rnd(), 0.05, 1, C, 0);
-      const m = 0.6;
+      PAL.pick(PAL.WATER_MUD, this.rnd(), 0.12, DROP_DARK, C, 0);
       const ok = this.sprites.add(
-        x + (this.rnd() - 0.5) * 0.05, y0, z + (this.rnd() - 0.5) * 0.05, this.vx, this.vy, this.vz,
-        r, sphereKq(r, 1000, 0.47), 3, 0.65, C[0] * (1 - m) + MUD_R * m, C[1] * (1 - m) + MUD_G * m, C[2] * (1 - m) + MUD_B * m,
-        SpriteType.Water, 0, K_DIRT,
+        x + (this.rnd() - 0.5) * 0.04, y0, z + (this.rnd() - 0.5) * 0.04, this.vx, this.vy, this.vz,
+        r, sphereKq(r, 1000, 0.47), 2, 0.5, C[0], C[1], C[2], SpriteType.Water, 0, K_DIRT,
       );
       if (!ok) break;
     }
     // spray sheets: the bow wave a tyre throws up, a translucent arc of muddy water (visual only)
     const hs = Math.sqrt(vx * vx + vz * vz);
-    const nSheet = n > 0 ? Math.min(10, this.sround((0.8 + 0.5 * Math.max(0, count)) * clamp(hs / 3.5, 0.25, 1.6) * sc)) : 0;
+    const nSheet = n > 0 ? Math.min(3, this.sround((0.25 + 0.12 * cnt) * clamp(hs / 3.5, 0.25, 1.4) * sc)) : 0;
     for (let i = 0; i < nSheet; i++) {
-      this.fling(vx, vy, vz, 0.1, 0.15, 0.8, 1.15, 1.1, 1.35, 0.6);
-      PAL.pick(PAL.WATER, this.rnd(), 0.05, 1, C, 0);
-      const m = 0.6;
+      this.fling(vx, vy, vz, 0.08, 0.1, 0.8, 1.05, 0.8, 1.0, 0.4);
+      PAL.pick(PAL.WATER_MUD, this.rnd(), 0.08, 1, C, 0);
       const ok = this.sprites.add(
         x + (this.rnd() - 0.5) * 0.04, y0, z + (this.rnd() - 0.5) * 0.04, this.vx, this.vy, this.vz,
-        0.006 + 0.007 * this.rnd(), 0.3 + 0.25 * this.rnd(), 0.9, 0.45 + 0.15 * this.rnd(),
-        C[0] * (1 - m) + MUD_R * m, C[1] * (1 - m) + MUD_G * m, C[2] * (1 - m) + MUD_B * m,
-        SpriteType.Sheet, 0, K_DIRT, 0.025 + 0.03 * this.rnd(),
+        0.008 + 0.007 * this.rnd(), 0.3 + 0.25 * this.rnd(), 0.5, 0.48 + 0.1 * this.rnd(),
+        C[0], C[1], C[2], SpriteType.Sheet, 0, K_DIRT, 0.012 + 0.016 * this.rnd(),
       );
       if (!ok) break;
     }
-    // fine mist
-    const nm = n > 0 ? this.sround(Math.max(0, count) * 0.2 * sc) : 0;
-    for (let i = 0; i < Math.min(nm, 4); i++) {
-      PAL.pick(PAL.MIST, this.rnd(), 0.03, 1, C, 0);
+    // a faint silty mist, now and then (nothing lights it at night: rarer, fainter and shorter-lived then)
+    const nf = 1 - 0.7 * this.night;
+    this.mistAcc += n > 0 ? cnt * 0.035 * sc * nf : 0;
+    if (this.mistAcc >= 1) {
+      this.mistAcc -= 1;
+      if (this.mistAcc > 1) this.mistAcc = 1;
+      PAL.pick(PAL.MIST_MUD, this.rnd(), 0.05, 1, C, 0);
       this.puffs.add(
         x + (this.rnd() - 0.5) * 0.06, y0 + 0.03, z + (this.rnd() - 0.5) * 0.06,
-        vx * 0.3 + this.gauss() * 0.2, 0.25 + this.rnd() * 0.3, vz * 0.3 + this.gauss() * 0.2,
-        0.03, 0.09 + 0.1 * this.rnd(), 0.3, 0.6 + 0.5 * this.rnd(), 0.1, C[0], C[1], C[2], 3, 0.65,
+        vx * 0.3 + this.gauss() * 0.15, 0.15 + this.rnd() * 0.2, vz * 0.3 + this.gauss() * 0.15,
+        0.03, 0.07 + 0.06 * this.rnd(), 0.3, (0.4 + 0.3 * this.rnd()) * (1 - 0.4 * this.night), 0.06 * nf,
+        C[0], C[1], C[2], 3, 0.15,
       );
+    }
+  }
+
+  // ---- tread flick (visual only) -----------------------------------------------------------------------------
+
+  /**
+   * Every tyre rolling on loose ground throws some of it. The lugs lift soil out of the contact patch and fling it
+   * off the tread: it leaves 10..35 deg behind the patch with part of the tread's surface speed (tangential), so
+   * even a gripping tyre throws a low rooster tail (backwards relative to the car) and wheelspin a big one. A
+   * braking / skidding tyre ploughs a low spray ahead of itself, a sliding one shoves it out sideways. Rates scale
+   * with tread speed, motor torque on that axle, slip and the loose material under the tyre (packed bare dirt only
+   * gives a few crumbs; lawn none). In standing water the tread lifts muddy water instead.
+   * Visual only: the material the ground model digs out still arrives (with its volume) through spawn().
+   */
+  private treadFlick(dt: number): void {
+    const V = this.vehicle;
+    if (!V || V.airborne || V.wheels.length < 4) return;
+    const q = V.quaternion;
+    const qx = q.x, qy = q.y, qz = q.z, qw = q.w;
+    // on its side / roof: nothing to flick
+    if (!(1 - 2 * (qx * qx + qz * qz) > 0.4)) return;
+    // chassis right (+X) and forward (-Z) in world space, flattened onto the ground
+    let rX = 1 - 2 * (qy * qy + qz * qz);
+    let rZ = 2 * (qx * qz - qw * qy);
+    let fX = -2 * (qx * qz + qw * qy);
+    let fZ = -(1 - 2 * (qx * qx + qy * qy));
+    let l = Math.sqrt(rX * rX + rZ * rZ) || 1;
+    rX /= l;
+    rZ /= l;
+    l = Math.sqrt(fX * fX + fZ * fZ) || 1;
+    fX /= l;
+    fZ /= l;
+    const A = this.flickAcc;
+    const wf = this.wf;
+    const load = saturate(V.motorLoad);
+    const P = V.position, Vv = V.velocity, Wv = V.angularVelocity;
+    for (let i = 0; i < 4; i++) {
+      const w = V.wheels[i];
+      const o = i * 4;
+      if (!w.contact) {
+        A[o] = A[o + 1] = A[o + 2] = A[o + 3] = 0;
+        continue;
+      }
+      const s = w.surface;
+      const cp = w.contactPoint;
+      // wheel heading (chassis forward turned by the steer angle, + = right) and its ground lateral axis
+      const cs = Math.cos(w.steer), sn = Math.sin(w.steer);
+      const hx = fX * cs + rX * sn, hz = fZ * cs + rZ * sn;
+      const lx = -hz, lz = hx;
+      // contact patch velocity of the rigid body: v + omega x (cp - pos)
+      const ox = cp.x - P.x, oy = cp.y - P.y, oz = cp.z - P.z;
+      const pvx = Vv.x + Wv.y * oz - Wv.z * oy;
+      const pvz = Vv.z + Wv.x * oy - Wv.y * ox;
+      const vLong = pvx * hx + pvz * hz;
+      const vLat = pvx * lx + pvz * lz;
+      const cx = w.center.x - cp.x, cy = w.center.y - cp.y, cz = w.center.z - cp.z;
+      const R = clamp(Math.sqrt(cx * cx + cy * cy + cz * cz), 0.04, 0.1);
+      const ts = w.omega * R;
+      const tsA = Math.abs(ts), vA = Math.abs(vLong);
+      const same = ts * vLong >= 0;
+      const excess = same ? Math.max(0, tsA - vA) : tsA;
+      const deficit = same ? Math.max(0, vA - tsA) : vA;
+      // drive torque on this wheel (rear-biased 4WD: the front axle gets about a third of the rear's)
+      const torque = load * (i < 2 ? 0.33 : 1) * (V.braking ? 0.2 : 1);
+      // weights of the three throw modes: lug flick, plough, side push
+      const lug = Math.min(12, tsA * (0.08 + 0.92 * torque) + 2.5 * excess);
+      const plough = Math.min(8, deficit * (V.braking ? 1 : 0.4) * (i < 2 ? 1 : 0.6));
+      const side = Math.min(6, Math.max(0, Math.abs(vLat) - 0.35) * 1.2);
+      const tot = lug + plough + side;
+      if (!(tot > 0.1)) continue;
+      wf[0] = hx; wf[1] = hz; wf[2] = lx; wf[3] = lz;
+      wf[4] = vLong; wf[5] = vLat; wf[6] = ts; wf[7] = R;
+      wf[8] = cp.x; wf[9] = cp.y; wf[10] = cp.z;
+      wf[11] = lug; wf[12] = plough; wf[13] = side;
+      // outward side of this wheel (0 FL, 1 FR, 2 RL, 3 RR) and front flag: a front tyre's roost goes out past the
+      // chassis side instead of straight into it
+      wf[14] = i & 1 ? 1 : -1;
+      wf[15] = i < 2 ? 1 : 0;
+      const sc = this.visScale(cp.x, cp.y, cp.z, this.sprites.fill);
+      const wet = saturate(s.wetness);
+      if (s.water > 0.003) {
+        const k = tot * smoothstep(0.003, 0.02, s.water) * sc * dt;
+        A[o] += k * 25; // drops
+        A[o + 1] += k * 1.5; // spray sheets
+        A[o + 2] = A[o + 3] = 0;
+        this.flickWater(o, wet);
+        continue;
+      }
+      const bare = 1 - smoothstep(0.25, 0.7, s.grass);
+      const grav = smoothstep(0.004, 0.02, s.gravel);
+      const soil = bare * (1 - grav) * (0.12 + 0.88 * smoothstep(0.0003, 0.0035, s.loose));
+      if (!(soil + grav > 0.02)) continue;
+      const mud = wet > 0.55;
+      // (per second and unit throw weight: a full-throttle launch on the dirt patch, weight ~4-5 on each rear tyre,
+      // throws a few hundred specks, ~60 grain parcels and ~20 crumbs per second per rear tyre)
+      A[o] += tot * (soil * 55 + grav * 20) * sc * dt;
+      A[o + 1] += tot * (soil * (mud ? 3 : 13) + grav * 2) * sc * dt;
+      A[o + 2] += tot * (soil * (mud ? 9 : 7) + grav * 2.5) * this.visScale(cp.x, cp.y, cp.z, this.clods.pressure) * dt;
+      // dry loose dirt: a dust plume rises off the tyre (the most visible part of a roost against dirt)
+      if (!mud) A[o + 3] += tot * soil * (1 - smoothstep(0.25, 0.5, wet)) * smoothstep(0.0005, 0.003, s.loose) * 1.6 * dt;
+      this.flickSoil(o, soil, grav, s.loose, wet);
+    }
+  }
+
+  /** Whole particles due from accumulator j (at most `cap`; the remainder, kept in [0, 1), carries over). */
+  private take(j: number, cap: number): number {
+    const A = this.flickAcc;
+    const a = A[j];
+    if (!(a >= 1)) {
+      if (!(a >= 0)) A[j] = 0; // (NaN-proof)
+      return 0;
+    }
+    const n = Math.floor(a);
+    A[j] = a - n;
+    return Math.min(n, cap);
+  }
+
+  /**
+   * Launch velocity (-> vx, vy, vz) and emission point (-> ex, ey, ez) of one flicked particle from the wheel in
+   * `wf`, picking the throw mode by its weight. `speedF`: fraction of the tread speed it leaves with (+ 0..0.4),
+   * `late`: spread of the release angle (lumps cling to the tread longer than fines).
+   */
+  private flickVel(speedF: number, late: number): void {
+    const wf = this.wf;
+    const hx = wf[0], hz = wf[1], lx = wf[2], lz = wf[3];
+    const vLong = wf[4], vLat = wf[5], ts = wf[6], R = wf[7];
+    const u = this.rnd() * (wf[11] + wf[12] + wf[13]);
+    let vF: number, vL: number, vU: number, oF: number, oL: number, oU: number;
+    if (u < wf[11]) {
+      // lug flick: tangential release `th` behind the patch (ahead of it when the tread runs backwards)
+      const th = 0.18 + late * this.rnd();
+      const vt = ts * (speedF + 0.4 * this.rnd());
+      const c = Math.cos(th), s = Math.sin(th);
+      const avt = Math.abs(vt);
+      vF = vLong - vt * c;
+      vU = avt * s * (0.9 + 0.5 * this.rnd()) + 0.15;
+      vL = vLat * 0.8 + this.gauss() * (0.1 * avt + 0.08) + wf[14] * wf[15] * avt * (0.15 + 0.25 * this.rnd());
+      oF = (ts >= 0 ? -1 : 1) * R * s * 0.9;
+      oU = R * (1 - c) + 0.004;
+      oL = (this.rnd() - 0.5) * 0.04;
+    } else if (u < wf[11] + wf[12]) {
+      // plough: pushed ahead of a braking / skidding tyre, slower than the car, low
+      const sp = Math.min(Math.abs(vLong), 6);
+      vF = vLong * (0.45 + 0.45 * this.rnd());
+      vU = 0.15 + (0.1 + 0.12 * this.rnd()) * sp;
+      vL = vLat * 0.6 + this.gauss() * (0.18 * sp + 0.1);
+      oF = (vLong >= 0 ? 1 : -1) * R * 0.7;
+      oU = 0.006;
+      oL = (this.rnd() - 0.5) * 0.04;
+    } else {
+      // side push: the sidewall of a sliding tyre shoves the loose stuff out ahead of the slide
+      vF = vLong * (0.55 + 0.35 * this.rnd());
+      vL = vLat * (0.45 + 0.5 * this.rnd());
+      vU = 0.15 + Math.abs(vLat) * (0.2 + 0.35 * this.rnd());
+      oF = (this.rnd() - 0.5) * R;
+      oU = 0.005;
+      oL = vLat >= 0 ? 0.025 : -0.025;
+    }
+    this.vx = hx * vF + lx * vL;
+    this.vy = vU;
+    this.vz = hz * vF + lz * vL;
+    this.ex = wf[8] + hx * oF + lx * oL;
+    this.ey = wf[9] + oU;
+    this.ez = wf[10] + hz * oF + lz * oL;
+  }
+
+  /** Soil specks, grain parcels, crumbs (or grit / pebbles on gravel) and a little dust off one tyre. */
+  private flickSoil(o: number, soil: number, grav: number, loose: number, wet: number): void {
+    const C = this.col;
+    const mud = wet > 0.55;
+    const dark = 1 - 0.5 * wet;
+    const pal = loose > 0.008 || mud ? PAL.SOIL_DARK : PAL.SOIL;
+    const pg = grav / (soil + grav + 1e-6);
+    const nS = this.take(o, 10);
+    for (let k = 0; k < nS; k++) {
+      const grit = this.rnd() < pg;
+      this.flickVel(0.55, 0.4);
+      const r = grit ? 0.001 + 0.0012 * this.rnd() : 0.0008 + 0.0012 * this.rnd();
+      // (the lugs dig into the moister soil under the sun-dried crust: fresh crumbs are darker than the surface)
+      if (grit) PAL.pick(PAL.GRAVEL, this.rnd(), 0.1, 1 - 0.35 * wet, C, 0);
+      else PAL.pick(PAL.SOIL_DARK, this.rnd(), 0.15, dark * 0.9, C, 0);
+      if (!this.sprites.add(this.ex, this.ey, this.ez, this.vx, this.vy, this.vz, r, sphereKq(r, grit ? 2000 : 1300), 2, 1, C[0], C[1], C[2], SpriteType.Soil, 0, K_DIRT)) break;
+    }
+    const nP = this.take(o + 1, 4);
+    for (let k = 0; k < nP; k++) {
+      const grit = this.rnd() < pg;
+      this.flickVel(0.5, 0.35);
+      if (grit) PAL.pick(this.rnd() < 0.5 ? PAL.GRAVEL : PAL.DUST_GRAVEL, this.rnd(), 0.08, 0.9 - 0.35 * wet, C, 0);
+      else {
+        PAL.pick(pal, this.rnd(), 0.12, dark * (mud ? 0.85 : 0.95), C, 0);
+        if (!mud) {
+          // dry fines look a little lighter than the crumbs (more scattering)
+          const f = 0.1 + 0.15 * this.rnd();
+          PAL.pick(PAL.DUST_SOIL, this.rnd(), 0.05, dark, C, 3);
+          C[0] += (C[3] - C[0]) * f;
+          C[1] += (C[4] - C[1]) * f;
+          C[2] += (C[5] - C[2]) * f;
+        }
+      }
+      const ok = this.sprites.add(
+        this.ex, this.ey, this.ez, this.vx, this.vy, this.vz,
+        0.006 + 0.008 * this.rnd(), 0.15 + 0.2 * this.rnd(), 0.45 + 0.4 * this.rnd(), (grit ? 0.45 : 0.7) * (0.85 + 0.3 * this.rnd()),
+        C[0], C[1], C[2], SpriteType.Grains, 0, grit ? K_GRAVEL : K_DIRT, mud ? 0.006 + 0.01 * this.rnd() : 0.025 + 0.035 * this.rnd(),
+      );
+      if (!ok) break;
+    }
+    const nC = this.take(o + 2, 2);
+    for (let k = 0; k < nC; k++) {
+      this.flickVel(0.45, 0.55);
+      if (this.rnd() < pg) {
+        const r = 0.0018 + 0.0014 * this.rnd();
+        const idx = this.stones.add(this.ex, this.ey, this.ez, this.vx, this.vy, this.vz, r, 0.8 + 0.4 * this.rnd(), 0.65 + 0.35 * this.rnd(), 0.8 + 0.4 * this.rnd(),
+          sphereKq(r, 2600, 0.5), 0.45, 0.45, 0.55, 6, 0, K_GRAVEL);
+        if (idx < 0) break;
+        PAL.pick(PAL.GRAVEL, this.rnd(), 0.12, 1 - 0.35 * wet, C, 0);
+        this.setColor(this.stones, idx, C);
+      } else {
+        const r = (0.0014 + 0.0018 * this.rnd()) * (mud ? 1.3 : 1);
+        const idx = this.clods.add(this.ex, this.ey, this.ez, this.vx, this.vy, this.vz, r, 0.75 + 0.5 * this.rnd(), 0.6 + 0.5 * this.rnd(), 0.75 + 0.5 * this.rnd(),
+          sphereKq(r, mud ? 1800 : 1400), mud ? 0.03 : 0.3, mud ? 1.3 : 0.75, mud ? 0 : 0.15, 6, 0, K_DIRT);
+        if (idx < 0) break;
+        PAL.pick(pal, this.rnd(), 0.14, dark, C, 0);
+        this.setColor(this.clods, idx, C);
+      }
+    }
+    if (this.take(o + 3, 1) > 0) {
+      this.flickVel(0.3, 0.3);
+      this.spawnDust(this.ex, this.ey + 0.01, this.ez, this.vx * 0.35, 0.1, this.vz * 0.35, 1, 0.045, grav > soil ? 'gravel' : 'dirt', 1);
+    }
+  }
+
+  /** Muddy water lifted by the tread in the puddle: a rooster tail of drops and a thin spray sheet now and then. */
+  private flickWater(o: number, wet: number): void {
+    const C = this.col;
+    const nD = Math.min(this.take(o, 8), Math.floor(this.dropTokens));
+    if (nD > 0) this.dropTokens -= nD;
+    const dark = 1 - 0.15 * wet;
+    for (let k = 0; k < nD; k++) {
+      this.flickVel(0.6, 0.45);
+      const u = this.rnd();
+      const r = 0.0012 + 0.0028 * u * u;
+      PAL.pick(PAL.WATER_MUD, this.rnd(), 0.12, DROP_DARK * dark, C, 0);
+      if (!this.sprites.add(this.ex, this.ey, this.ez, this.vx, this.vy, this.vz, r, sphereKq(r, 1000, 0.47), 2, 0.5, C[0], C[1], C[2], SpriteType.Water, 0, K_DIRT)) break;
+    }
+    const nS = this.take(o + 1, 1);
+    for (let k = 0; k < nS; k++) {
+      this.flickVel(0.55, 0.3);
+      PAL.pick(PAL.WATER_MUD, this.rnd(), 0.08, dark, C, 0);
+      if (!this.sprites.add(this.ex, this.ey, this.ez, this.vx, this.vy, this.vz, 0.007 + 0.006 * this.rnd(), 0.3 + 0.25 * this.rnd(), 0.45, 0.46 + 0.1 * this.rnd(),
+        C[0], C[1], C[2], SpriteType.Sheet, 0, K_DIRT, 0.012 + 0.016 * this.rnd())) break;
     }
   }
 
