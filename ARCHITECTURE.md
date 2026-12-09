@@ -121,10 +121,10 @@ option `{ghost: true}` (translucent, no lights, no shadows).
 - **GPU warm-up (Game.prewarmGpu, before `ready`, behind the loading screen):** (1) `compileAsync` of the scene for
   all four lamp/car light combinations in parallel, with a render target bound (programs for render targets differ
   from screen programs); (2) real off-screen draws at ¼ internal resolution with `SceneExposure` (gpuWarmup.ts:
-  frustum culling off, hidden objects shown, empty instanced pools given one instance), by day (sun) and by night
-  (moon), through the light combinations in an order that contains every ordered pair of states (a frame's shadow
-  passes still use the previous frame's light counts, so each toggle needs its own shadow-depth programs), every
-  shadow map redrawn each time; per state the puddle reflection is rendered from a camera over the puddle, and by
+  frustum culling off, hidden objects shown, empty instanced pools given one instance), by day (sun) through the
+  light combinations in an order that contains every ordered pair of states (a frame's shadow passes still use the
+  previous frame's light counts, so each toggle needs its own shadow-depth programs) and by night (moon) through each
+  combination once, every shadow map redrawn each time; per state the puddle reflection is rendered from a camera over the puddle, and by
   day one frame looks into the sun (shaft passes). This builds programs, shadow-depth programs, the driver's
   pipeline state per target format (MSAA scene target, reflection target, shadow maps) and texture uploads, so
   day/night and headlight toggles, the first sunrise and the first dirt at night do not stall (worst frame ≈ the

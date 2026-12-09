@@ -55,6 +55,7 @@ const LIGHT_COMBOS: ReadonlyArray<readonly [boolean, boolean]> = [[false, false]
  * a toggle needs the new state's shadow casters drawn with depth programs keyed on the OLD state's counts.
  */
 const WARM_SEQUENCE: readonly number[] = [0, 0, 1, 1, 2, 2, 3, 3, 0, 2, 1, 3, 2, 0, 3, 1, 0];
+const NIGHT_SEQUENCE: readonly number[] = [0, 1, 2, 3];
 
 export class Game {
   ready = false;
@@ -551,11 +552,12 @@ export class Game {
    *    too, built inside the shadow pass), the driver's pipeline state per program and target format (the 4x MSAA
    *    scene target, the puddle's reflection target, the depth-only shadow maps), and texture uploads. With
    *    SceneExposure every renderable is drawn whatever the camera sees (culling off, hidden objects and empty
-   *    particle pools included), by day (sun) and by night (moon), through the light combinations in WARM_SEQUENCE
-   *    order (lights added AND removed, every toggle from every state, so a start at night is covered too), with
-   *    every shadow map redrawn each time. Per state the puddle reflection is rendered from a camera looking at the
-   *    puddle, and by day one frame looks into the sun (the crepuscular-ray passes only run when the sun is in
-   *    view). The internal resolution is dropped meanwhile: pipeline state does not depend on the target size.
+   *    particle pools included), by day (sun) through the light combinations in WARM_SEQUENCE order (lights added
+   *    AND removed, every toggle from every state, so a start at night is covered too) and by night (moon) through
+   *    each combination once, with every shadow map redrawn each time. Per state the puddle reflection is rendered
+   *    from a camera looking at the puddle, and by day one frame looks into the sun (the crepuscular-ray passes only
+   *    run when the sun is in view). The internal resolution is dropped meanwhile: pipeline state does not depend on
+   *    the target size.
    */
   private async prewarmGpu(startHours: number): Promise<void> {
     const r = this.pipeline.renderer;
@@ -599,7 +601,8 @@ export class Game {
         const reflected = [false, false, false, false];
         cam.position.set(0, 9, 14);
         cam.lookAt(0, 0, 0);
-        for (const idx of WARM_SEQUENCE) {
+        // (programs and pipelines do not depend on the sky: by night each state once is enough)
+        for (const idx of nightSky ? NIGHT_SEQUENCE : WARM_SEQUENCE) {
           const [lamps, carOn] = LIGHT_COMBOS[idx];
           this.setLightState(lamps, carOn);
           requestAllShadows(scene);
@@ -856,7 +859,10 @@ export class Game {
     if (p.time) this.lighting.setTimeOfDay(this.parseTime(p.time), true);
     if (q.has('apSpeed')) this.autopilot.targetSpeed = p.apSpeed;
     if (p.autopilot) this.autopilot.setMode(p.autopilot, this.lapTimer.track);
-    if (p.spawn) this.physics.reset(p.spawn[0], p.spawn[1], p.spawn[2]);
+    if (p.spawn) {
+      this.physics.reset(p.spawn[0], p.spawn[1], p.spawn[2]);
+      this.marshalT = 0;
+    }
     if (q.has('hud')) this.hud.setVisible(p.hud);
     if (q.has('pause')) this.paused = p.pause;
     if (q.has('editor')) {
