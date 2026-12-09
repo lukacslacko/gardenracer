@@ -199,22 +199,29 @@ export const TERRAIN_FRAGMENT_MAIN = /* glsl */ `
   // flattened grass shows lighter, yellower, slightly glossy blade backs
   albedo = mix(albedo, albedo * vec3(1.32, 1.24, 0.86), flatG * lawnW * 0.75);
   rough -= flatG * lawnW * 0.12;
-  // compaction: the driving line darkens and polishes
-  albedo *= 1.0 - 0.1 * comp * soilW;
-  rough -= 0.1 * comp * soilW * (1.0 - looseAmt);
-  tSpec += 0.12 * comp * soilW * (1.0 - looseAmt);
+  // compaction: the driving line darkens and polishes. Pristine garden soil is at most ~0.6 compacted, so the
+  // extra response above that makes repeatedly driven lines read from the chase / standing / top cameras.
+  float drive = smoothstep(0.6, 0.98, comp) * soilW * (1.0 - looseAmt);
+  albedo *= 1.0 - 0.07 * comp * soilW - 0.13 * drive;
+  rough -= 0.06 * comp * soilW * (1.0 - looseAmt) + 0.16 * drive;
+  tSpec += 0.08 * comp * soilW * (1.0 - looseAmt) + 0.1 * drive;
   // dug below the pristine surface: subsoil is darker, redder and holds moisture
   float dug = smoothstep(0.004, 0.03, -dig) * keep * (1.0 - lawnW);
   albedo *= mix(vec3(1.0), vec3(0.94, 0.9, 0.87), dug);
   wet = clamp(wet + dug * wet * 0.5, 0.0, 1.0);
 
   // ---- wetness: darker, glossier, smoother mud; water pools in rut floors
-  float wetS = smoothstep(0.22, 0.85, wet);
+  // A smooth moisture gradient would read as a soft dark blob: break the drying front up into irregular damp
+  // patches and let crumb / stone tops dry first (only inside the transition band; puddles and dry soil stay put).
+  float wetBand = smoothstep(0.1, 0.35, wet) * (1.0 - smoothstep(0.8, 1.0, wet));
+  float wetN = wet + wetBand * ((N2.g - 0.5) * 0.45 + (N2.a - 0.5) * 0.35 - (hMicro - 0.45) * 0.4);
+  float wetS = smoothstep(0.22, 0.85, wetN);
   float porosity = mix(1.0, 0.35, wGrav) * mix(1.0, 0.55, lawnW);
   albedo *= 1.0 - uTerrainLook.y * wetS * porosity;
   float wetRough = mix(0.55, 0.36, smoothstep(0.6, 1.0, wet));
   rough = mix(rough, min(rough, wetRough), wetS * mix(1.0, 0.4, lawnW));
-  float microK = 1.0 - 0.6 * wetS * keep * (1.0 - lawnW);
+  // pressed driving lines are smoother; wet soil slumps
+  float microK = (1.0 - 0.6 * wetS * keep * (1.0 - lawnW)) * (1.0 - 0.35 * drive);
   // standing water only where it is very wet AND locally concave (rut floors, tyre scoops), filling the
   // micro-relief from the bottom up
   float pool = smoothstep(0.7, 0.98, wet) * clamp(-cav / 0.003 - dig / 0.08, 0.0, 1.0);

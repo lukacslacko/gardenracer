@@ -132,7 +132,8 @@ export class TerrainLod {
     const t0 = performance.now();
     camera.updateMatrixWorld();
     this.projView.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
-    this.frustum.setFromProjectionMatrix(this.projView, camera.coordinateSystem);
+    // same plane extraction as three's own culling (a reversed depth buffer swaps the near/far rows)
+    this.frustum.setFromProjectionMatrix(this.projView, camera.coordinateSystem, camera.reversedDepth);
     const m = this.opt.cullMargin;
     for (let i = 0; i < 6; i++) {
       const p = this.frustum.planes[i];

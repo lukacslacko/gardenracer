@@ -86,6 +86,8 @@ export class TerrainDetailMap {
       colorSpace: THREE.NoColorSpace,
     });
     this.target.texture.name = 'terrainDetail';
+    // ruts seen at grazing angles (chase camera, 0.6 m up) would otherwise blur into coarse mips
+    this.target.texture.anisotropy = Math.min(4, renderer.capabilities.getMaxAnisotropy());
     // mips are rebuilt by updateMips() (throttled), not after every flush
     this.target.texture.mipmapsAutoUpdate = false;
 

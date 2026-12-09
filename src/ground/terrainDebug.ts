@@ -7,6 +7,9 @@
 //   terrainEnv=1|2                 test sky environment map (1 day, 2 night) when lighting provides none
 //   terrainSun=elevDeg,azimDeg      move the scene's directional light (test low-sun rut self-shadowing)
 //   terrainNoCast=1                terrain casts no shadows (A/B test)
+//   terrainBench=1                 once, ~1.5 s after start: GPU-synced render loop (readPixels fence) with and without
+//                                  the terrain / its shadow casting / its material layers, plus detail-map passes;
+//                                  logs "[terrain-bench] {...}" (ms per frame; robust where timer queries are not)
 //   terrainCarve=1                 test fixture: carve a realistic lap of tyre ruts, berms, spoil, a wheelspin hole
 //                                  and muddy wet ruts into the sim fields (to judge rendering with the stub sim)
 // terrainCam heights are relative to the ground under the camera / target.
@@ -39,6 +42,7 @@ export class TerrainDebug {
   private detailGpuMs = -1;
   private sunDir: THREE.Vector3 | null = null;
   private readonly scene: THREE.Scene;
+  private benchFrames = -1;
 
   constructor(
     scene: THREE.Scene,
@@ -98,14 +102,19 @@ export class TerrainDebug {
         this.gpuExt = ext;
         const mesh = terrain.object;
         let pending: WebGLQuery | null = null;
-        mesh.onBeforeRender = () => {
+        // chain the renderer's own hooks (override-material skip)
+        const before = mesh.onBeforeRender.bind(mesh);
+        const after = mesh.onAfterRender.bind(mesh);
+        mesh.onBeforeRender = (r, s, c, g, m, grp) => {
+          before(r, s, c, g, m, grp);
           if (pending) return;
           const qq = gl.createQuery();
           if (!qq) return;
           gl.beginQuery(ext.TIME_ELAPSED_EXT, qq);
           pending = qq;
         };
-        mesh.onAfterRender = () => {
+        mesh.onAfterRender = (r, s, c, g, m, grp) => {
+          after(r, s, c, g, m, grp);
           if (!pending) return;
           gl.endQuery(ext.TIME_ELAPSED_EXT);
           this.queries.push(pending);
@@ -127,7 +136,8 @@ export class TerrainDebug {
         console.log('[terrain] EXT_disjoint_timer_query_webgl2 not available');
       }
     }
-    this.active = this.statsOn || !!this.pose || lights > 0 || !!this.gpuExt || !!this.sunDir;
+    if (q.get('terrainBench') === '1') this.benchFrames = 0;
+    this.active = this.statsOn || !!this.pose || lights > 0 || !!this.gpuExt || !!this.sunDir || this.benchFrames >= 0;
   }
 
   update(camera: THREE.Camera): void {
@@ -158,6 +168,7 @@ export class TerrainDebug {
       h.shadow.needsUpdate = true;
     }
     this.pollGpu();
+    if (this.benchFrames >= 0 && ++this.benchFrames === 90) this.bench(camera);
     if (!this.statsOn) return;
     const now = performance.now();
     if (this.lastT > 0) {
@@ -187,6 +198,75 @@ export class TerrainDebug {
       };
       console.log('[terrain] ' + JSON.stringify(out));
     }, 0);
+  }
+
+  /** GPU-synced timing: n renders between two readPixels fences (the GPU must finish everything queued). */
+  private bench(camera: THREE.Camera): void {
+    const r = this.renderer;
+    const gl = r.getContext() as WebGL2RenderingContext;
+    const px = new Uint8Array(4);
+    const scene = this.scene;
+    const t = this.terrain;
+    const mesh = t.object;
+    const fence = (): void => {
+      r.setRenderTarget(null);
+      gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    };
+    const loop = (n: number): number => {
+      fence();
+      const t0 = performance.now();
+      for (let i = 0; i < n; i++) r.render(scene, camera);
+      fence();
+      return (performance.now() - t0) / n;
+    };
+    const med = (f: () => number): number => {
+      const a: number[] = [];
+      for (let k = 0; k < 7; k++) a.push(f());
+      a.sort((x, y) => x - y);
+      return Math.round(a[3] * 1000) / 1000;
+    };
+    t.update(camera);
+    loop(10);
+    const full = med(() => loop(15));
+    mesh.visible = false;
+    loop(5);
+    const none = med(() => loop(15));
+    mesh.visible = true;
+    mesh.castShadow = false;
+    loop(5);
+    const noCast = med(() => loop(15));
+    mesh.castShadow = true;
+    const prevDbg = t.debugView;
+    t.debugView = 9;
+    t.update(camera);
+    loop(5);
+    const noLayers = med(() => loop(15));
+    t.debugView = prevDbg;
+    t.update(camera);
+    const det = t.groundTextures.detail;
+    const detLoop = (n: number, i0: number, j0: number, i1: number, j1: number, mips: boolean): number => {
+      fence();
+      const t0 = performance.now();
+      for (let i = 0; i < n; i++) {
+        det.queue(i0, j0, i1, j1);
+        det.flush();
+        if (mips) det.updateMips(true);
+      }
+      fence();
+      return (performance.now() - t0) / n;
+    };
+    const detFull = med(() => detLoop(5, 0, 0, 1400, 1000, false));
+    const detCar = med(() => detLoop(20, 400, 300, 440, 340, false));
+    const detCarMips = med(() => detLoop(20, 400, 300, 440, 340, true));
+    const s = t.stats();
+    const out = {
+      frameMs: full, frameNoTerrainMs: none, terrainMs: Math.round((full - none) * 1000) / 1000,
+      terrainCastMs: Math.round((full - noCast) * 1000) / 1000, terrainLayersMs: Math.round((full - noLayers) * 1000) / 1000,
+      detailFullMs: detFull, detailCarRectMs: detCar, detailCarRectPlusMipsMs: detCarMips,
+      instances: s.instances, triangles: s.triangles, selectMs: s.selectMs,
+      size: [r.domElement.width, r.domElement.height],
+    };
+    console.log('[terrain-bench] ' + JSON.stringify(out));
   }
 
   /** height-field statistics of a world rectangle (diagnostics) */

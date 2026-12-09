@@ -220,6 +220,14 @@ varying vec2 vTerrainXZ;\nvarying vec3 vTerrainN;\nvarying float vTerrainLevel;\
     mesh.onAfterShadow = () => {
       geo.instanceCount = lod.count;
     };
+    // A pass rendering with scene.overrideMaterial (e.g. a normal/depth pre-pass for SSAO) cannot displace the
+    // terrain: it would draw undisplaced grids stacked at the origin. Skip the terrain there instead.
+    mesh.onBeforeRender = (_r, _s, _c, _g, material) => {
+      if (material !== mat) geo.instanceCount = 0;
+    };
+    mesh.onAfterRender = () => {
+      geo.instanceCount = lod.count;
+    };
     this.object = mesh;
     scene.add(mesh);
 

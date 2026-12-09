@@ -155,7 +155,7 @@ Mat layerLoose(vec2 uv) {
   if (b2 + base * 0.5 + 0.03 * tex > h) { h = b2 + base * 0.5 + 0.03 * tex; inf = i2; lvl = 2.0; }
   if (b1 + base * 0.4 + 0.05 * tex > h) { h = b1 + base * 0.4 + 0.05 * tex; inf = i1; lvl = 3.0; }
   m.h = saturate(h);
-  vec3 dry = lin(vec3(0.49, 0.405, 0.32));
+  vec3 dry = lin(vec3(0.45, 0.37, 0.29));
   vec3 moist = lin(vec3(0.36, 0.285, 0.215));
   vec3 fines = lin(vec3(0.32, 0.255, 0.195));
   vec3 c = lvl > 0.5 ? mix(moist, dry, 0.25 + 0.6 * inf.x) : fines;
@@ -175,7 +175,7 @@ Mat layerPacked(vec2 uv) {
   float broad = fbm(uv, 4.0, 5, 50.0);
   float mid = fbm(uv, 24.0, 4, 56.0);
   float grain = fbm(uv, 280.0, 2, 51.0);
-  float mott = fbm(uv, 10.0, 4, 52.0);
+  float mott = fbm(uv, 6.0, 5, 52.0);
   vec4 ic;
   float cr = blobs(warp(uv, 12.0, 0.007, 58.0), 52.0, 59.0, 0.5, 0.3, 0.55, 0.08, 0.2, 1.0, ic);
   vec4 is;
@@ -187,7 +187,9 @@ Mat layerPacked(vec2 uv) {
   float h = hb;
   vec3 soil = lin(vec3(0.385, 0.315, 0.245));
   vec3 damp = lin(vec3(0.31, 0.25, 0.19));
-  vec3 c = mix(soil, damp, smoothstep(-0.1, 0.4, mott) * 0.55);
+  // gentle, continuous moisture mottling: a thresholded mottle reads as a camouflage pattern from the standing
+  // and top cameras; larger-scale variation comes from the terrain shader's macro noise
+  vec3 c = mix(soil, damp, saturate(0.5 + 1.6 * mott) * 0.44);
   c *= 0.94 + 0.08 * mid + 0.06 * grain;
   float rough = 0.82 + 0.06 * grain;
   float ao = 1.0;
