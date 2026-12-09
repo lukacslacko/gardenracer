@@ -241,19 +241,22 @@ export const DEFAULT_SPEC: VehicleSpec = {
   drivetrain: {
     // 6S-class brushless: enough power at 8-10 m/s to break the rear loose on dirt (power oversteer), ~70 km/h top
     maxMotorRpm: 44000,
-    // ESC current limit: the motor still spins the tyres from a standstill, but less violently on lawn / gravel
-    stallTorque: 0.28,
+    // full-throttle launches break traction on every garden surface incl. the grippy dirt patch (wheelspin, roost);
+    // the keyboard spin trap (full lock at low speed) is handled by the Input's traction assist, not by a weaker motor
+    stallTorque: 0.32,
     gearRatio: 14,
     // rear-biased centre diff: under power the rear axle reaches its grip limit first (power oversteer, throttle
     // steers the slide) while the front keeps enough lateral grip to steer / counter-steer
     frontBias: 0.25,
-    brakeTorque: 0.7,
+    // strong ESC brake: full brake locks the wheels on loose dirt too (the front axle carries ~14 N under braking)
+    brakeTorque: 1.1,
     reverseScale: 0.35,
     reverseDelay: 0.35,
     efficiency: 0.9,
     motorInertia: 4e-6,
     throttleResponse: 0.035,
-    dragBrake: 0.4,
+    // ~0.28 N m per wheel at neutral throttle (lift-off coast-down 8-15 m from 10 m/s)
+    dragBrake: 0.25,
     holdTorque: 0.5,
     coastTorque: 0.06,
     handbrakeTorque: 2.5,

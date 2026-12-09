@@ -100,8 +100,19 @@ const LONG = [-0.95, -0.8, -0.58, -0.3, 0, 0.3, 0.58, 0.8, 0.95];
  * so a car can still steer out of a 3 cm mud rut). Uniform slopes, camber, undulation and the jump (all wider than
  * the tyre) are unaffected; only features narrower than the tyre (ruts, berms, wheelspin holes) push harder.
  * Longitudinal slopes (steps, bumps) are untouched.
+ *
+ * slideFade (m/s): the steep sub-grid wall is soil, not rock. A tyre sliding sideways across the ground (power slide,
+ * drift, a slide across someone else's rut) shears / bulldozes it instead of being held by it, so the extra wall gain
+ * fades with the wheel's sideways speed: hold = 1 / (1 + (v / slideFade)^2) (see sampleFootprint's wallHold). Without
+ * this the rear tyres ride the front tyres' fresh 1-3 mm tracks like rails and a car on fresh dirt cannot slide.
  */
-export const FOOTPRINT = { normalSpan: GRID.cell * 0.5, wallGain: 2.8, wallSlope: 0.5, refSpan: 0.06 };
+export const FOOTPRINT = { normalSpan: GRID.cell * 0.5, wallGain: 2.8, wallSlope: 0.5, refSpan: 0.06, slideFade: 0.35 };
+
+/** Share (0..1) of the sub-grid rut wall gain that still holds a wheel moving sideways at `vSide` m/s. */
+export function wallHold(vSide: number): number {
+  const q = vSide / FOOTPRINT.slideFade;
+  return 1 / (1 + q * q);
+}
 const MAX_PEN = 0.035;
 const _g: HeightGrad = { h: 0, nx: 0, ny: 1, nz: 0 };
 
@@ -111,6 +122,7 @@ const _g: HeightGrad = { h: 0, nx: 0, ny: 1, nz: 0 };
  * (ax,ay,az): axle direction (right). kRow: radial stiffness of one footprint row (N/m); prog: progressive depth.
  * crown: how much higher (m) the tread shoulder (tyre edge) sits than the centre line (parabolic profile): a rounded
  * tyre settles into a rut like a ball in a groove and climbs its wall with a growing restoring force.
+ * hold: 0..1 share of the sub-grid wall gain that applies (wallHold(sideways speed); 1 = full).
  */
 export function sampleFootprint(
   H: Float32Array,
@@ -120,6 +132,7 @@ export function sampleFootprint(
   ax: number, ay: number, az: number,
   radius: number, width: number, kRow: number, prog: number, crown: number,
   out: FootprintContact,
+  hold = 1,
 ): FootprintContact {
   out.fx = out.fy = out.fz = 0;
   out.sum = 0;
@@ -131,7 +144,7 @@ export function sampleFootprint(
   const span = FOOTPRINT.normalSpan;
   // horizontal axle direction for the sub-grid rut wall slope (skipped when the wheel lies nearly flat)
   const ahl = Math.sqrt(ax * ax + az * az);
-  const gain = ahl > 0.5 ? FOOTPRINT.wallGain - 1 : 0;
+  const gain = ahl > 0.5 ? (FOOTPRINT.wallGain - 1) * hold : 0;
   const invWall = 1 / FOOTPRINT.wallSlope;
   const ahx = gain !== 0 ? ax / ahl : 0;
   const ahz = gain !== 0 ? az / ahl : 0;

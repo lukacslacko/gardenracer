@@ -36,7 +36,7 @@ import type { GroundSim } from '../ground/GroundSim';
 import { RigidBody } from './physicsBody';
 import { CollisionSystem } from './physicsCollision';
 import { Drivetrain } from './physicsDrivetrain';
-import { footprintStaticDeflection, heightAt, makeFootprintContact, sampleFootprint, type FootprintContact } from './physicsTerrain';
+import { footprintStaticDeflection, heightAt, makeFootprintContact, sampleFootprint, wallHold, type FootprintContact } from './physicsTerrain';
 import { TireState, type TireParams } from './physicsTire';
 import { DEFAULT_SPEC, type VehicleSpec } from './VehicleSpec';
 
@@ -564,7 +564,10 @@ export class VehiclePhysics {
       const fp = ws.fp;
       if (uy > 0.15) {
         const kRow = kRowBase * (1 - 0.45 * ws.soft);
-        sampleFootprint(H, Cx, Cy, Cz, ux, uy, uz, fwx, fwy, fwz, awx, awy, awz, r, sp.wheelWidth, kRow, sp.tire.radialProgressive, sp.tire.crown, fp);
+        // sideways speed of the tyre across the ground (along its axle): a tyre sliding or running at a big slip
+        // angle cuts / bulldozes the soft rut walls (its own fresh track included) at that rate instead of riding them
+        const vSide = vCx * awx + vCy * awy + vCz * awz;
+        sampleFootprint(H, Cx, Cy, Cz, ux, uy, uz, fwx, fwy, fwz, awx, awy, awz, r, sp.wheelWidth, kRow, sp.tire.radialProgressive, sp.tire.crown, fp, wallHold(vSide));
         contact = fp.count > 0;
       } else fp.count = 0;
       const tire = ws.tire;
