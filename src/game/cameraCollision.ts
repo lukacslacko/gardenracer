@@ -10,6 +10,8 @@ import { FENCE, OBSTACLES } from '../world/layout';
 
 /** horizontal clearance kept from dome obstacles (m) */
 const CAM_MARGIN = 0.32;
+/** bushes: clearance kept from the visual foliage envelope (m) */
+const BUSH_MARGIN = 0.22;
 
 interface ColPrim {
   id: string;
@@ -36,12 +38,21 @@ interface ColPrim {
   /** dome: full-height radius and outer radius (incl. camera margin) */
   r0: number;
   r1: number;
+  /**
+   * bushes: the dome is the foliage ellipsoid (centre height cy, top y1, horizontal radius r1 incl. margin) instead of
+   * the smoothstep mound used for rocks — leaf cards stand out to the bush's equator, so a smooth mound that tapers
+   * from the middle let the camera sit inside the leaves.
+   */
+  ell: boolean;
+  cy: number;
 }
 
 /** Result scratch of a sweep: t (0..1 along the segment) of the first hit, 1 = free. */
 export interface SweepHit {
   t: number;
   id: string;
+  /** the first hit is a soft dome (bush / rock) */
+  dome?: boolean;
 }
 
 export class CameraCollision {
@@ -60,6 +71,7 @@ export class CameraCollision {
           hx: (o.halfX ?? 1) + 0.18, hz: (o.halfZ ?? 1) + 0.18,
           c: Math.cos(rot), s: Math.sin(rot),
           y0: base - 0.5, y1: base + o.height + 0.25, occluder: true, soft: false, dome: false, r0: 0, r1: 0,
+          ell: false, cy: 0,
         });
         continue;
       }
@@ -67,6 +79,10 @@ export class CameraCollision {
       let y1 = base + o.height;
       let occluder = true;
       let dome = false;
+      let ell = false;
+      let r0 = 0;
+      let r1 = 0;
+      let cy = 0;
       switch (o.kind) {
         case 'tree':
           // trunk (+ bark / root flare); canopy foliage is see-through enough
@@ -77,20 +93,32 @@ export class CameraCollision {
           r = Math.max(o.radius, 0.07);
           occluder = false;
           break;
-        case 'bush':
-          r = o.radius * 0.88;
-          y1 = base + o.height * 0.95 + 0.06;
+        case 'bush': {
+          // the *visual* foliage (world/Bushes.ts): leaf cards centred on a lumpy ellipsoid out to ~1.3 R (lump 1.2 x
+          // jitter 1.08) and up to ~1.15 H, each 0.3-0.55 m across. The physics radius R is far inside the leaves.
+          const R = o.canopyRadius ?? o.radius;
+          r = R * 1.28 + 0.1;
+          y1 = base + o.height * 1.12 + 0.08;
+          cy = base + o.height * 0.48;
           dome = true;
+          ell = true;
+          r0 = r;
+          r1 = r + BUSH_MARGIN;
           break;
+        }
         case 'rock':
           r = o.radius * 1.05;
           y1 = base + o.height + 0.04;
           dome = true;
           break;
       }
+      if (dome && !ell) {
+        r0 = r * 0.5;
+        r1 = r + CAM_MARGIN;
+      }
       this.prims.push({
         id: o.id, box: false, x: o.x, z: o.z, r, hx: 0, hz: 0, c: 1, s: 0,
-        y0: base - 0.5, y1, occluder, soft: !!o.soft, dome, r0: r * 0.5, r1: r + CAM_MARGIN,
+        y0: base - 0.5, y1, occluder, soft: !!o.soft, dome, r0, r1, ell, cy,
       });
     }
     let top = 0;
@@ -109,6 +137,7 @@ export class CameraCollision {
   ): SweepHit {
     out.t = 1;
     out.id = '';
+    out.dome = false;
     const dx = bx - ax;
     const dy = by - ay;
     const dz = bz - az;
@@ -186,6 +215,7 @@ export class CameraCollision {
       if (lo < out.t) {
         out.t = lo;
         out.id = p.id;
+        out.dome = p.dome;
       }
     }
     if (withFence) {
@@ -205,15 +235,19 @@ export class CameraCollision {
         if (ye < groundTop + m) {
           out.t = Math.max(0, te);
           out.id = 'fence';
+          out.dome = false;
         }
       }
     }
     return out;
   }
 
-  /** true if the straight line A-B is blocked by an occluder (trunks, shed, bushes, rocks). */
-  blocked(ax: number, ay: number, az: number, bx: number, by: number, bz: number): boolean {
-    this.sweep(ax, ay, az, bx, by, bz, 0, _hit, true, false, true);
+  /**
+   * true if the straight line A-B is blocked by an occluder (trunks, shed, bushes, rocks). `m` (m) also counts near
+   * misses (a trunk right next to the line of sight still fills the middle of a zoomed view).
+   */
+  blocked(ax: number, ay: number, az: number, bx: number, by: number, bz: number, m = 0): boolean {
+    this.sweep(ax, ay, az, bx, by, bz, m, _hit, true, false, true);
     return _hit.t < 0.97;
   }
 
@@ -287,14 +321,37 @@ export class CameraCollision {
       const dz = z - q.z;
       const d2 = dx * dx + dz * dz;
       if (d2 >= q.r1 * q.r1) continue;
-      const d = Math.sqrt(d2);
-      const t = d <= q.r0 ? 1 : 1 - (d - q.r0) / (q.r1 - q.r0);
-      const k = t * t * (3 - 2 * t);
-      const y = q.y0 + 0.5 + (q.y1 - q.y0 - 0.5) * k;
+      let y: number;
+      if (q.ell) {
+        // foliage ellipsoid (radius r1 incl. margin) over a skirt down to the ground
+        y = q.cy + (q.y1 - q.cy) * Math.sqrt(1 - d2 / (q.r1 * q.r1));
+      } else {
+        const d = Math.sqrt(d2);
+        const t = d <= q.r0 ? 1 : 1 - (d - q.r0) / (q.r1 - q.r0);
+        const k = t * t * (3 - 2 * t);
+        y = q.y0 + 0.5 + (q.y1 - q.y0 - 0.5) * k;
+      }
       if (y > top) top = y;
     }
     return top;
   }
+
+  /** true if (x, y, z) lies inside a bush's foliage envelope grown by `m` (m). */
+  inFoliage(x: number, y: number, z: number, m = 0): boolean {
+    for (let i = 0; i < this.prims.length; i++) {
+      const q = this.prims[i];
+      if (!q.ell) continue;
+      const rr = q.r + m;
+      const dx = x - q.x;
+      const dz = z - q.z;
+      const d2 = dx * dx + dz * dz;
+      if (d2 >= rr * rr) continue;
+      const ry = q.y1 - q.cy + m;
+      const ey = (y - q.cy) / ry;
+      if (y < q.cy || d2 / (rr * rr) + ey * ey < 1) return true;
+    }
+    return false;
+  }
 }
 
-const _hit: SweepHit = { t: 1, id: '' };
+const _hit: SweepHit = { t: 1, id: '', dome: false };

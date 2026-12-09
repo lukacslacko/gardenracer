@@ -109,8 +109,8 @@ export class Speedometer {
     this.q = -1;
   }
 
-  /** speed in m/s (signed forward speed) */
-  set(speed: number, units: 'kmh' | 'mph'): void {
+  /** speed: ground speed in m/s (>= 0); reverse: the ESC is in reverse gear (REV badge) */
+  set(speed: number, units: 'kmh' | 'mph', reverse = false): void {
     this.setUnits(units);
     const v = Math.abs(speed) * (units === 'kmh' ? 3.6 : 2.23694);
     this.num.set(v);
@@ -120,7 +120,7 @@ export class Speedometer {
       this.fill.setAttribute('stroke-dashoffset', this.offsets[q]);
       this.tip.setAttribute('transform', this.rotations[q]);
     }
-    const rev = speed < -0.35;
+    const rev = reverse;
     if (rev !== this.rev) {
       this.rev = rev;
       this.gearEl.style.display = rev ? '' : 'none';

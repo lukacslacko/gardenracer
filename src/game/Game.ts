@@ -138,6 +138,7 @@ export class Game {
 
     this.trackStore = new TrackStore();
     this.lapTimer = new LapTimer();
+    this.hud.link({ camera: this.cameraRig.camera, lapTimer: this.lapTimer, vehicle: this.physics.state, ghost: this.ghost.root });
     this.gateMarkers = new GateMarkers(scene, this.ground);
     this.editor = new TrackEditor(container, this.ground, this.trackStore);
     this.editor.onTrackChanged = (t) => {

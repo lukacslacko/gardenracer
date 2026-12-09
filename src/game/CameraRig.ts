@@ -1,12 +1,14 @@
 // Camera modes:
 //  - chase    cinematic spring-damped follow cam behind the car (drift-aware yaw, speed-dependent distance / FOV,
-//             look-ahead, gentle banking), never inside the fence, trunks, shed, rocks, bushes or the ground.
-//             Sub-view 1 = high chase.
-//  - cockpit  "sitting in the car": rigidly attached at car.cockpitEye (bumps and body roll are felt, slight neck
-//             stabilisation, looks into turns). Sub-view 1 = bumper cam at car.hoodEye.
+//             look-ahead, gentle banking), never inside the fence, trunks, shed, rocks, bushes or the ground. Swings
+//             round to look along the direction of travel when reversing for a while. Sub-view 1 = high chase.
+//  - cockpit  "sitting in the car": attached at car.cockpitEye, yaw rigid (steering stays direct); pitch and roll are
+//             low-passed and partly levelled (setting 'stableCockpit'), so bumps and body roll are felt without the
+//             suspension chatter. Looks into turns. Sub-view 1 = bumper cam at car.hoodEye. Switching between the two
+//             is a cut (a blend would fly through the dashboard); leaving the car starts from just behind it.
 //  - standing a spectator at a layout VIEWPOINT tracking the car with human-like lag, zooming in as the car gets far
 //             away (like watching your RC car from the patio). view = 0..N-1 fixed, N = auto (nearest spot with
-//             line of sight, TV-style cuts).
+//             line of sight, TV-style cuts). When a trunk / bush / the shed hides the car the spectator steps aside.
 //  - orbit    mouse / touch / right-stick orbit around the car, wheel / pinch zoom, collision aware.
 //  - top      debug view from high above the car (used by tests).
 // Mode / view switches blend smoothly (car-relative start pose, eased, slight arc). Mouse drag / right stick look
@@ -97,6 +99,15 @@ export class CameraRig {
 
   // cockpit
   private cockLook = 0;
+  /** low-passed car pitch / roll (rad) for the stabilised driver / bumper view */
+  private readonly cockPitch = new Spring(20);
+  private readonly cockRoll = new Spring(20);
+  private cockInit = true;
+
+  // chase: reversing for a while swings the camera round to look along the direction of travel (0..1)
+  private revT = 0;
+  private revOn = false;
+  private readonly revBlend = new Spring(3);
 
   // standing
   private readonly standYaw = new AngleSpring(4.2);
@@ -106,6 +117,14 @@ export class CameraRig {
   private autoTimer = 0;
   private noLosTime = 0;
   private betterTime = 0;
+  /** spectator sidestep: smoothed offset from the viewpoint and its target (m), re-checked every 0.2 s */
+  private readonly standOff = new THREE.Vector3();
+  private readonly standOffT = new THREE.Vector3();
+  private readonly standOffX = new Spring(2.4);
+  private readonly standOffZ = new Spring(2.4);
+  private standCheck = 0;
+  private standClear = 0;
+  private standSide = 1;
 
   // orbit
   /** orbit azimuth relative to the lazily followed car heading */
@@ -196,7 +215,12 @@ export class CameraRig {
 
   setMode(m: CameraMode, sub = 0): void {
     if (m === this.mode && sub === this.sub) return;
-    this.beginBlend();
+    if (m === 'cockpit' && this.mode === 'cockpit') {
+      // driver <-> bumper: a cut (a blend would fly through the dashboard and chassis)
+      this.blendT = 1;
+      this.blendDur = 0;
+      this.blendPending = false;
+    } else this.beginBlend();
     this.mode = m;
     this.sub = clamp(sub, 0, SUBVIEWS[m] - 1);
     this.modeInit = true;
@@ -364,6 +388,18 @@ export class CameraRig {
     this.blendFov = cam.fov;
     this.blendNear = cam.near;
     this.blendFrom = this.mode;
+    if (this.mode === 'cockpit') {
+      // leaving the car: start from just behind and above it (a cut), never fly out through the dash and body
+      const hd = this.lastHeading;
+      this.blendOff.set(Math.sin(hd) * 1.0, 0.45, Math.cos(hd) * 1.0);
+      this.lookAtQuat(this.v1.copy(this.lastCarPos).add(this.blendOff), this.v2.copy(this.lastCarPos).setY(this.lastCarPos.y + 0.1), this.blendQuat);
+      this.blendFov = 60;
+      this.blendNear = NEAR.chase;
+      this.blendFrom = 'chase';
+      this.aimOffset(this.v1, this.blendQuat, this.lastCarPos, this.blendAim);
+      this.blendPending = true;
+      return;
+    }
     this.aimOffset(cam.position, cam.quaternion, this.lastCarPos, this.blendAim);
     this.blendPending = true;
   }
@@ -463,6 +499,9 @@ export class CameraRig {
         this.chaseDist.reset(this.chaseBaseDist());
         this.chaseH.reset(this.chaseBaseHeight());
         this.aheadSm = 0.2;
+        this.revT = 0;
+        this.revOn = false;
+        this.revBlend.reset(0);
         this.v4.set(
           p.x + Math.sin(heading) * this.chaseDist.x,
           p.y + this.chaseH.x,
@@ -472,6 +511,7 @@ export class CameraRig {
         break;
       case 'cockpit':
         this.cockLook = 0;
+        this.cockInit = true;
         break;
       case 'standing': {
         if (this.isAutoView) {
@@ -481,6 +521,7 @@ export class CameraRig {
           this.autoTimer = 0.3;
           this.labelDirty = true;
         }
+        this.resetStandOffset();
         this.snapStandingAim(s);
         break;
       }
@@ -578,6 +619,14 @@ export class CameraRig {
       const slip = wrapAngle(yawOf(v.x, v.z) - heading);
       desired = heading + slip * 0.5 * smoothstep(1, 6, vh) * (1 - smoothstep(1.3, 2.1, Math.abs(slip)));
     }
+    // reversing for more than a second: swing round to look along the direction of travel (and back once driving
+    // forwards again) — otherwise the player backs blindly towards the camera
+    if (s.forwardSpeed < -1.5 && !s.airborne) this.revT = Math.min(1.5, this.revT + dt);
+    else if (s.forwardSpeed > 0.5) this.revT = Math.max(0, this.revT - 5 * dt);
+    if (!this.revOn && this.revT > 1.0) this.revOn = true;
+    else if (this.revOn && this.revT < 0.4) this.revOn = false;
+    const rb = clamp(this.revBlend.update(this.revOn ? 1 : 0, dt), 0, 1);
+    desired += Math.PI * rb;
     let omega = 3.0 + 0.22 * Math.min(this.speedSm, 14);
     if (s.airborne) omega *= 0.35;
     if (upY < 0.35) omega *= 0.3; // on its side / roof: hold the view steady
@@ -589,8 +638,9 @@ export class CameraRig {
 
     const dist = this.chaseDist.update(this.chaseBaseDist(), dt);
     const h = this.chaseH.update(this.chaseBaseHeight(), dt);
-    // vertical follow: filters bumps, feed-forward keeps up with jumps
-    const fy = this.chaseY.update(p.y, dt, this.vySm, s.airborne ? 5 : 7);
+    // vertical follow: filters bumps, feed-forward keeps up with jumps (as stiff in the air: a soft spring left the
+    // camera high at touchdown, looking steeply down with the car at the bottom edge)
+    const fy = this.chaseY.update(p.y, dt, this.vySm, 7);
 
     // camera on a sphere around the pivot (user look orbits it)
     const pivotY = fy + 0.16;
@@ -611,10 +661,14 @@ export class CameraRig {
     const ly = this.lookYawSm.x;
     this.lookYawSm.update(ly + wrapAngle(desired - ly) * (1 - spin), dt, this.yawRateSm * 0.5 * (1 - spin), 6);
     const fwdYaw = this.lookYawSm.x;
-    let aheadT = s.forwardSpeed >= -0.3 ? Math.min(0.22 + 0.045 * this.speedSm, 0.8) : -Math.min(0.1 + 0.04 * this.speedSm, 0.35);
+    let aheadT = s.forwardSpeed >= -0.3 ? Math.min(0.22 + 0.045 * this.speedSm, 0.8) : -Math.min(0.1 + 0.04 * this.speedSm, 0.35) * (1 - 2 * rb);
     aheadT *= 1 - spin; // spinning: look at the car itself
     this.aheadSm += (aheadT - this.aheadSm) * damp(2.5, dt);
     const tgt = this.v2.set(p.x - Math.sin(fwdYaw) * this.aheadSm, fy + 0.09, p.z - Math.cos(fwdYaw) * this.aheadSm);
+    // keep the car in the frame when the smoothed height lags (landings, drops): never look down at a point more
+    // than ~12 deg above the car (the car stays above the lower quarter of the screen)
+    const hd = Math.max(0.3, Math.hypot(tgt.x - pos.x, tgt.z - pos.z));
+    tgt.y = Math.min(tgt.y, p.y + 0.09 + hd * 0.21);
     this.lookAtQuat(pos, tgt, this.tQuat);
 
     // subtle bank into turns
@@ -645,17 +699,40 @@ export class CameraRig {
     const lookT = clamp(-s.steer * 0.11 + this.yawRateSm * 0.05, -0.3, 0.3) * (this.sub === 0 ? 1 : 0.5);
     this.cockLook += (lookT - this.cockLook) * damp(4.5, dt);
 
-    // neck stabilisation: partially level pitch / roll (only while the car is roughly upright)
+    // neck stabilisation: yaw stays rigid (steering is direct); pitch and roll are low-passed (~3 Hz, filters the
+    // suspension chatter and lawn lumpiness, keeps the slow body motion: squat, dive, lean) and partly levelled
     const heading = this.heading(s);
     const upY = this.upY(s);
-    this.q2.setFromAxisAngle(_Y, heading);
-    const stab = (this.sub === 0 ? 0.22 : 0.06) * smoothstep(0.3, 0.8, upY);
-    this.tQuat.copy(q).slerp(this.q2, stab);
+    const upright = smoothstep(0.3, 0.8, upY);
+    if (settings.stableCockpit) {
+      const f = this.v3.set(0, 0, -1).applyQuaternion(q);
+      const pitch = Math.asin(clamp(f.y, -1, 1));
+      const r = this.v4.set(1, 0, 0).applyQuaternion(q);
+      const roll = Math.asin(clamp(r.y / Math.max(Math.cos(pitch), 0.2), -1, 1));
+      if (this.cockInit) {
+        this.cockPitch.reset(pitch);
+        this.cockRoll.reset(roll);
+      }
+      const keep = 1 - (this.sub === 0 ? 0.45 : 0.3) * upright;
+      const pf = this.cockPitch.update(pitch, dt) * keep;
+      const rf = this.cockRoll.update(roll, dt) * keep;
+      this.e1.set(pf, heading, rf, 'YXZ');
+      this.q2.setFromEuler(this.e1);
+      // tumbling (on its side / roof): the angle decomposition breaks down, hand over to the rigid view
+      const b = smoothstep(0.35, 0.6, upY);
+      if (b < 1) this.tQuat.copy(q).slerp(this.q2, b);
+      else this.tQuat.copy(this.q2);
+    } else {
+      this.q2.setFromAxisAngle(_Y, heading);
+      this.tQuat.copy(q).slerp(this.q2, (this.sub === 0 ? 0.22 : 0.06) * upright);
+    }
+    this.cockInit = false;
     this.e1.set(this.lookPitch * 0.7, this.cockLook + this.lookYaw, 0, 'YXZ');
     this.tQuat.multiply(this.q1.setFromEuler(this.e1));
 
+    // driver view: a natural lens (wider showed the cab frame and both front tyres all the time, the garden a strip)
     const k = smoothstep(2, 16, this.speedSm);
-    this.tFov = this.sub === 0 ? 77 + 4 * k : 70 + 6 * k;
+    this.tFov = this.sub === 0 ? 64 + 6 * k : 68 + 6 * k;
     this.tNear = NEAR.cockpit;
   }
 
@@ -708,6 +785,7 @@ export class CameraRig {
       this.noLosTime = 0;
       this.betterTime = 0;
       this.labelDirty = true;
+      this.resetStandOffset();
       this.snapStandingAim(s);
     }
   }
@@ -733,14 +811,74 @@ export class CameraRig {
     return clamp((2 * Math.atan(frame / 2 / Math.max(dist, 0.5))) / DEG, 9, 60);
   }
 
+  private resetStandOffset(): void {
+    this.standOff.set(0, 0, 0);
+    this.standOffT.set(0, 0, 0);
+    this.standOffX.reset(0);
+    this.standOffZ.reset(0);
+    this.standCheck = 0;
+    this.standClear = 0;
+  }
+
+  /** true if a trunk, bush, rock or the shed hides (or nearly hides) the car from an eye at (x, y, z) */
+  private standBlocked(x: number, y: number, z: number, p: THREE.Vector3): boolean {
+    return this.col.blocked(x, y, z, p.x, p.y + 0.08, p.z, 0.12);
+  }
+
+  /**
+   * Spectator sidestep: when the car is hidden from the viewpoint, step sideways (up to ~1.8 m, keeping the side
+   * already chosen) to a spot with a clear view; walk back once the viewpoint itself is clear again for a moment.
+   */
+  private updateStandOffset(dt: number, vx: number, vy: number, vz: number, p: THREE.Vector3): void {
+    this.standCheck -= dt;
+    if (this.standCheck <= 0) {
+      this.standCheck = 0.2;
+      const T = this.standOffT;
+      const baseClear = !this.standBlocked(vx, vy, vz, p);
+      if (baseClear) {
+        this.standClear += 0.2;
+        if (this.standClear > 1.0) T.set(0, 0, 0);
+      } else {
+        this.standClear = 0;
+        if (T.lengthSq() < 1e-6 || this.standBlocked(vx + T.x, vy, vz + T.z, p)) {
+          // perpendicular to the line of sight
+          const dx = p.x - vx;
+          const dz = p.z - vz;
+          const l = Math.hypot(dx, dz) || 1;
+          const px = -dz / l;
+          const pz = dx / l;
+          let found = false;
+          for (let k = 1; k <= 3 && !found; k++) {
+            for (let side = 0; side < 2; side++) {
+              const sg = side === 0 ? this.standSide : -this.standSide;
+              const c = this.v5.set(vx + px * 0.6 * k * sg, vy, vz + pz * 0.6 * k * sg);
+              this.col.pushOut(c, 0.3);
+              if (!this.standBlocked(c.x, vy, c.z, p)) {
+                T.set(c.x - vx, 0, c.z - vz);
+                this.standSide = sg;
+                found = true;
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+    this.standOff.set(this.standOffX.update(this.standOffT.x, dt), 0, this.standOffZ.update(this.standOffT.z, dt));
+  }
+
   private updateStanding(dt: number, s: VehicleState): void {
     if (this.isAutoView) this.updateAutoView(dt, s);
     const vp = VIEWPOINTS[this.standingIndex()];
     const t = this.time;
+    const eye0 = this.col.groundAt(vp.x, vp.z) + vp.eye;
+    this.updateStandOffset(dt, vp.x, eye0, vp.z, s.position);
     // a real person: breathing, a little sway
-    const ex = vp.x + 0.012 * noise2(t * 0.35, 1.7);
-    const ez = vp.z + 0.012 * noise2(t * 0.31, 5.3);
-    const ey = this.col.groundAt(vp.x, vp.z) + vp.eye + 0.006 * Math.sin(t * 1.35);
+    const ox = vp.x + this.standOff.x;
+    const oz = vp.z + this.standOff.z;
+    const ex = ox + 0.012 * noise2(t * 0.35, 1.7);
+    const ez = oz + 0.012 * noise2(t * 0.31, 5.3);
+    const ey = this.col.groundAt(ox, oz) + vp.eye + 0.006 * Math.sin(t * 1.35);
     this.tPos.set(ex, ey, ez);
 
     const p = s.position;

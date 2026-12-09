@@ -1,5 +1,5 @@
-// Toast stack (top centre) and the big centre banner (lap complete / new best / wrong way).
-// Owner: camera-input-hud.
+// Toast stack (top centre) and the compact top banner (lap complete / new best / wrong way). The banner sits at the
+// top edge, clear of the road ahead, and pushes the toasts down while it shows. Owner: camera-input-hud.
 import { h, esc } from './dom';
 import { fmtDelta, fmtTime } from './format';
 import { ICONS } from './icons';
@@ -81,8 +81,10 @@ export class Banner {
     this.card = h('div', `gr-banner-card gr-panel ${cls}`, html, this.el);
     this.left = duration;
     this.out = false;
+    this.el.parentElement?.classList.add('gr-hasbanner');
   }
 
+  /** Lap complete. Short laps get a short banner (it should never cover the approach to the next gates for long). */
   lap(lapNo: number, time: number, delta: number | null, best: boolean): void {
     const kicker = best ? 'New best lap' : `Lap ${lapNo}`;
     const sub =
@@ -94,7 +96,7 @@ export class Banner {
     this.open(
       best ? 'gr-isbest' : '',
       `<div class="gr-banner-kicker">${esc(kicker)}</div><div class="gr-banner-time gr-num">${fmtTime(time, 3)}</div>${sub}`,
-      best ? 3.6 : 2.8,
+      Math.min(best ? 2.4 : 1.8, Math.max(1.2, 0.35 * time)),
     );
   }
 
@@ -110,6 +112,7 @@ export class Banner {
       this.out = true;
       this.left = 0.42;
       this.card.classList.add('gr-out');
+      this.el.parentElement?.classList.remove('gr-hasbanner');
     } else {
       this.card.remove();
       this.card = null;

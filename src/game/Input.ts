@@ -2,14 +2,17 @@
 //
 // Keyboard: digital keys are turned into smooth analog-like controls — throttle ramps up (and drops quickly),
 // steering builds at a speed-dependent rate (quick at walking pace, calmer at speed) and returns to centre on
-// release; counter-steering snaps through centre. Shift = gentle 50 % throttle for slippery dirt.
+// release; counter-steering snaps through centre. Shift = gentle 50 % throttle for slippery dirt. A traction assist
+// (setting, on by default) feathers the keyboard throttle like an RC driver's trigger finger: less while steering
+// hard at low speed, on wheelspin in a turn and when the tail steps out. The throttle limit setting (transmitter
+// EPA) scales forward throttle for keyboard and gamepad.
 // Gamepad (standard mapping): RT throttle, LT brake/reverse, left stick steer (deadzone + response curve),
 // buttons -> actions on the rising edge, right stick -> camera look (inputShared.lookInput), rumble on impacts.
 // Keys typed into text fields are ignored; arrows/space/backspace/F1 never reach the browser while playing.
 // Owner: camera-input-hud.
 import { bus } from '../core/events';
 import { clamp, lerp, smoothstep } from '../core/math';
-import { makeControlInput, type ControlInput } from '../core/types';
+import { makeControlInput, type ControlInput, type VehicleState } from '../core/types';
 import { requestConfirm, uiBridge } from '../ui/bridge';
 import { settings } from '../ui/settings';
 import {
@@ -61,10 +64,12 @@ export class Input {
   /** when false (e.g. editor has focus) driving keys are ignored; only M (map) still works */
   enabled = true;
   /**
-   * Optional reference to the car's state for speed-dependent keyboard steering (Game may set it to
-   * physics.state). Without it a moderate speed is assumed.
+   * Optional reference to the car's state for speed-dependent keyboard steering and the traction assist (Game sets
+   * it to physics.state). Without it a moderate speed is assumed and the assist only uses steering and speed.
    */
-  vehicle: { forwardSpeed: number } | null = null;
+  vehicle: (Partial<VehicleState> & { forwardSpeed: number }) | null = null;
+  /** current traction-assist throttle cap (1 = not intervening); HUD / tests may read it */
+  assistCap = 1;
   /** device that produced the latest driving input (HUD may show matching glyphs) */
   device: 'keyboard' | 'gamepad' = 'keyboard';
 
@@ -183,7 +188,11 @@ export class Input {
     const speed = Math.abs(this.vehicle ? this.vehicle.forwardSpeed : 3);
 
     // throttle: ramp in (~0.18 s to full), drop / reverse quickly
-    const tTarget = ((up ? 1 : 0) - (down ? 1 : 0)) * (gentle ? 0.5 : 1);
+    let tTarget = ((up ? 1 : 0) - (down ? 1 : 0)) * (gentle ? 0.5 : 1);
+    const cap = this.tractionCap(speed);
+    // the cap drops at once and recovers over ~0.3 s (no pumping)
+    this.assistCap = cap < this.assistCap ? cap : approach(this.assistCap, cap, 3 * dt);
+    if (tTarget > 0) tTarget *= Math.min(this.assistCap, settings.throttleLimit);
     const tCur = this.kbThrottle;
     const building = tTarget !== 0 && tCur * tTarget >= 0 && Math.abs(tTarget) > Math.abs(tCur);
     this.kbThrottle = approach(tCur, tTarget, (building ? 5.5 : 10) * dt);
@@ -206,9 +215,41 @@ export class Input {
     const kbDrive = up || down || Math.abs(this.kbThrottle) > 0.002;
     const kbSteerActive = left || right || Math.abs(this.kbSteer) > 0.002;
     if (this.padActive && !(up || down || left || right || hb)) this.device = 'gamepad';
-    c.throttle = kbDrive ? this.kbThrottle : this.padThrottle;
+    c.throttle = kbDrive ? this.kbThrottle : this.padThrottle > 0 ? this.padThrottle * settings.throttleLimit : this.padThrottle;
     c.steer = kbSteerActive ? this.kbSteer : this.padSteer;
     c.handbrake = hb || this.padHandbrake;
+  }
+
+  /**
+   * Keyboard traction assist: throttle cap (0.35..1) from the steering, speed and the tyres' state. Mirrors what an RC
+   * driver's trigger finger does: feather out of slow corners, ease off when the wheels spin up in a turn, lift when
+   * the tail slides out. 1 when the assist is off or nothing calls for it.
+   */
+  private tractionCap(speed: number): number {
+    if (!settings.tractionAssist) return 1;
+    const steer = smoothstep(0.25, 0.8, Math.abs(this.kbSteer));
+    // steering hard at low speed (the spin trap on lawn / gravel): down to 55 %
+    let cap = 1 - 0.45 * steer * (1 - smoothstep(2, 7, speed));
+    const w = this.vehicle?.wheels;
+    if (w && w.length >= 4) {
+      let sr = 0;
+      let n = 0;
+      for (let i = 0; i < 4; i++) {
+        if (!w[i].contact) continue;
+        sr += w[i].slipRatio;
+        n++;
+      }
+      if (n > 0) {
+        // wheelspin while turning (straight-line launches keep their roost)
+        const spin = smoothstep(0.6, 2.2, sr / n);
+        cap = Math.min(cap, 1 - 0.5 * spin * steer);
+      }
+      // the tail stepping out (rear slip angle) at speed: lift, like a driver catching a slide
+      const sa = 0.5 * (Math.abs(w[2].slipAngle) + Math.abs(w[3].slipAngle));
+      const slide = smoothstep(0.3, 0.75, sa) * smoothstep(1.5, 3.5, speed);
+      cap = Math.min(cap, 1 - 0.6 * slide);
+    }
+    return clamp(cap, 0.35, 1);
   }
 
   private pollGamepad(): void {
