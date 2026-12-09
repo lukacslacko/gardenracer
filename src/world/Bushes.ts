@@ -62,7 +62,6 @@ function noise3(x: number, y: number, z: number, seed: number): number {
   return l(l(x00, x10, uy), l(x01, x11, uy), uz) * 2 - 1;
 }
 
-const _n = new THREE.Vector3();
 const _t = new THREE.Vector3();
 const _u = new THREE.Vector3();
 const _s = new THREE.Vector3();

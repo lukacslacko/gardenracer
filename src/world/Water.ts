@@ -295,7 +295,11 @@ export class PuddleWater {
             radiance = mix(radiance, refl, uReflMix);
           }
           #endif`)
-        .replace('#include <opaque_fragment>', `gl_FragColor = vec4(totalDiffuse * wBody + totalSpecular * uSpecGain * mix(0.12, 1.0, wIn) * (1.0 - 0.3 * wSilt) * smoothstep(-0.014, 0.0, wDepth) + totalEmissiveRadiance, wA) * wRim;`);
+        .replace('#include <opaque_fragment>', `
+          // the night lift applies to the weak reflection seen from above, not to the strong grazing one (it would
+          // then reflect more than all the light)
+          float wGain = mix(uSpecGain, 1.0, pow(1.0 - saturate(dot(geometryNormal, geometryViewDir)), 3.0));
+          gl_FragColor = vec4(totalDiffuse * wBody + totalSpecular * wGain * mix(0.12, 1.0, wIn) * (1.0 - 0.3 * wSilt) * smoothstep(-0.014, 0.0, wDepth) + totalEmissiveRadiance, wA) * wRim;`);
     };
     mat.customProgramCacheKey = () => 'garden-puddle';
     this.mat = mat;
