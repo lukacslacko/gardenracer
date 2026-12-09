@@ -182,6 +182,37 @@ export class GeoBuilder {
     }
   }
 
+  /**
+   * A new builder holding only the triangles whose centroid passes `keep` (e.g. a cheap shadow-caster proxy for the
+   * part of a merged mesh near a light). Vertices are re-indexed; attributes are copied unchanged.
+   */
+  subset(keep: (x: number, y: number, z: number) => boolean): GeoBuilder {
+    const out = new GeoBuilder();
+    const map = new Int32Array(this.p.length / 3).fill(-1);
+    const P = this.p, idx = this.idx;
+    const take = (v: number): number => {
+      let m = map[v];
+      if (m >= 0) return m;
+      m = out.p.length / 3;
+      map[v] = m;
+      out.p.push(P[v * 3], P[v * 3 + 1], P[v * 3 + 2]);
+      out.n.push(this.n[v * 3], this.n[v * 3 + 1], this.n[v * 3 + 2]);
+      out.uv.push(this.uv[v * 2], this.uv[v * 2 + 1]);
+      out.c.push(this.c[v * 3], this.c[v * 3 + 1], this.c[v * 3 + 2]);
+      out.s.push(this.s[v * 4], this.s[v * 4 + 1], this.s[v * 4 + 2], this.s[v * 4 + 3]);
+      return m;
+    };
+    for (let t = 0; t + 2 < idx.length; t += 3) {
+      const a = idx[t], b = idx[t + 1], c = idx[t + 2];
+      const x = (P[a * 3] + P[b * 3] + P[c * 3]) / 3;
+      const y = (P[a * 3 + 1] + P[b * 3 + 1] + P[c * 3 + 1]) / 3;
+      const z = (P[a * 3 + 2] + P[b * 3 + 2] + P[c * 3 + 2]) / 3;
+      if (!keep(x, y, z)) continue;
+      out.idx.push(take(a), take(b), take(c));
+    }
+    return out;
+  }
+
   build(withSway = true): THREE.BufferGeometry {
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.Float32BufferAttribute(this.p, 3));

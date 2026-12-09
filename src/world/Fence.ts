@@ -228,7 +228,8 @@ function buildIvy(g: GeoBuilder, ground: HeightSource, atlas: LeafAtlas, r: () =
     [3, 13.0, 1.6, 1.5],  // west fence (north part)
     [2, 4.0, 1.2, 1.3],   // south fence east part
   ];
-  const col = srgb(0x4e6a34);
+  // near-white tint: the atlas cell supplies the (dark, glossy) ivy green, as for every other foliage card
+  const col = srgb(0xe8eee0);
   for (const [side, sc, hw, hmax] of patches) {
     const f = FENCE[side];
     const L = Math.hypot(f.bx - f.ax, f.bz - f.az);

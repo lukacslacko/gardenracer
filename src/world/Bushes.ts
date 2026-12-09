@@ -69,6 +69,11 @@ export function buildBush(o: Obstacle, out: BushOut, ground: HeightSource, atlas
   const v = new THREE.Vector3();
   const core = out.core;
   const coreScale = st.clipped ? 0.98 : 0.8;
+  // The icosahedron is non-indexed: every corner exists once per triangle. The wind phase must therefore be a smooth
+  // function of the (shared) direction, never a per-vertex random number, or neighbouring triangles sway apart and
+  // the core tears into a see-through cage. A clipped topiary is stiffer than a loose shrub.
+  const corePh = (o.variant * 0.6180339) % 1;
+  const coreBend = st.clipped ? 0.55 : 1;
   const base = core.vertexCount;
   for (let i = 0; i < pos.count; i++) {
     v.fromBufferAttribute(pos, i).normalize();
@@ -83,7 +88,8 @@ export function buildBush(o: Obstacle, out: BushOut, ground: HeightSource, atlas
     const ao = 0.45 + 0.55 * THREE.MathUtils.smoothstep(v.y, -0.6, 0.7);
     core.setColor(st.coreColor, ao);
     const hf = Math.max(0, (py - gy) / H);
-    core.setSway(0.25 + 0.75 * hf, r(), shake, 0.15);
+    r(); // keep the random sequence (and so the card layout) as it was
+    core.setSway((0.25 + 0.75 * hf) * coreBend, corePh + 0.08 * (v.x + v.z), shake, 0.15);
     // normal: ellipsoid gradient
     const nx = v.x / R, ny = v.y / ry, nz = v.z / R;
     const nl = Math.hypot(nx, ny, nz);

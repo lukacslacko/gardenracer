@@ -2,7 +2,7 @@
 // flickering TV), hedges and trees in the neighbours' gardens, a neighbour's shed roof, and a distant ring of
 // treeline / rooftop silhouettes, so every camera direction looks like a real suburban place. Owner: garden agent.
 import * as THREE from 'three';
-import { rng } from '../core/math';
+import { fbm2, rng } from '../core/math';
 import { weldPositions, type GeoBuilder } from './geoBuilder';
 import { srgb } from './gardenShared';
 import { addCard } from './Bushes';
@@ -247,7 +247,12 @@ function hedge(out: SurroundOut, atlas: LeafAtlas, cx: number, cz: number, sx: n
   const inner = new THREE.Vector3();
   const p = new THREE.Vector3();
   const lumpN = (x: number, y: number, z: number) =>
-    Math.sin(x * 2.1 + seed) * Math.cos(z * 1.7 + y * 1.3) * 0.045 + Math.sin(x * 5.3 + z * 4.1 + y * 3.1) * 0.025 + Math.sin(x * 0.9 + z * 0.7 + seed * 2) * 0.035;
+    Math.sin(x * 2.1 + seed) * Math.cos(z * 1.7 + y * 1.3) * 0.045 + Math.sin(x * 5.3 + z * 4.1 + y * 3.1) * 0.025 + Math.sin(x * 0.9 + z * 0.7 + seed * 2) * 0.035
+    + 0.06 * fbm2(x * 1.2 + seed, z * 1.2 + y * 0.9, 2, seed);
+  // an old hedge is never cut level: its height wanders along the run and the top is a row of soft bumps
+  const run = (x: number, z: number) => 0.13 * fbm2((x + z) * 0.28 + seed * 1.7, seed * 0.37, 2, seed + 2);
+  const bumps = (x: number, z: number) => 0.05 * Math.sin(x * 1.3 + z * 1.1 + seed) + 0.09 * fbm2(x * 0.9 + seed * 3, z * 0.9, 3, seed + 1);
+  const topY = (x: number, z: number) => hy + run(x, z) + bumps(x, z);
   for (let i = 0; i < pos.count; i++) {
     p.fromBufferAttribute(pos, i);
     inner.set(THREE.MathUtils.clamp(p.x, -hx + rr, hx - rr), Math.min(p.y, hy - rr), THREE.MathUtils.clamp(p.z, -hz + rr, hz - rr));
@@ -256,8 +261,8 @@ function hedge(out: SurroundOut, atlas: LeafAtlas, cx: number, cz: number, sx: n
     if (dl > 1e-5) p.copy(inner).addScaledVector(d, rr / dl);
     const nrm = d.normalize();
     const n = lumpN(p.x, p.y, p.z) * (p.y > -hy + 0.2 ? 1 : 0.3);
-    // the top is cut a little uneven and the sides bulge slightly towards the top
-    const top = THREE.MathUtils.smoothstep(p.y, hy - rr, hy) * Math.sin(p.x * 1.3 + p.z * 1.1 + seed) * 0.035;
+    const up = (p.y + hy) / h;
+    const top = THREE.MathUtils.smoothstep(p.y, hy - rr - 0.2, hy) * bumps(p.x, p.z) + run(p.x, p.z) * up;
     pos.setXYZ(i, p.x + nrm.x * n, p.y + nrm.y * n + top, p.z + nrm.z * n);
   }
   // weld the six faces so the rounded edges shade smoothly
@@ -279,8 +284,17 @@ function hedge(out: SurroundOut, atlas: LeafAtlas, cx: number, cz: number, sx: n
   g.setColor(srgb(0xe8f0e0));
   g.setSway(0.1, r(), -1, 0.05);
   const xf = new THREE.Matrix4().makeRotationY(ry).setPosition(cx, h / 2 - 0.05, cz);
+  const vBase = g.vertexCount;
   g.addGeometry(geo, xf);
   geo.dispose();
+  // shade: dense and dark inside / low down, lighter where the clipped top catches the sky
+  for (let v = vBase; v < g.vertexCount; v++) {
+    const yRel = THREE.MathUtils.clamp(g.p[v * 3 + 1] / h, 0, 1.1);
+    const k = (0.55 + 0.45 * THREE.MathUtils.smoothstep(yRel, 0.05, 0.95)) * (0.9 + 0.2 * fbm2(g.p[v * 3] * 2.3, g.p[v * 3 + 2] * 2.3, 2, seed + 5));
+    g.c[v * 3] *= k;
+    g.c[v * 3 + 1] *= k;
+    g.c[v * 3 + 2] *= k;
+  }
 
   // leaf sprigs over the parts seen from the garden (upper sides + top): fuzzy, leafy surface and silhouette
   const rect = atlas.rect(LEAF.privet);
@@ -297,7 +311,20 @@ function hedge(out: SurroundOut, atlas: LeafAtlas, cx: number, cz: number, sx: n
   const nTop = Math.round(sx * sz * dens);
   for (let i = 0; i < nTop; i++) {
     const lx = (r() - 0.5) * (sx - 0.1), lz = (r() - 0.5) * (sz - 0.1);
-    surf(lx, hy - 0.06 + lumpN(lx, hy, lz) * 0.6, lz, (r() - 0.5) * 0.5, 1, (r() - 0.5) * 0.5, 0.45 + r() * 0.2);
+    surf(lx, topY(lx, lz) - 0.06 + lumpN(lx, hy, lz) * 0.6, lz, (r() - 0.5) * 0.5, 1, (r() - 0.5) * 0.5, 0.45 + r() * 0.2);
+  }
+  // sprigs sticking out along the clipped top edges: a ragged, leafy silhouette against the sky
+  for (const [axis, len, half] of [[0, sz, hx], [1, sx, hz]] as const) {
+    const n = Math.round(len * 4.5);
+    for (let i = 0; i < n; i++) {
+      const a = (r() - 0.5) * (len - 0.1);
+      const sgn = r() < 0.5 ? -1 : 1;
+      const o = half - 0.08 - r() * 0.06;
+      const lx = axis === 0 ? sgn * o : a, lz = axis === 0 ? a : sgn * o;
+      const ly = topY(lx, lz) - 0.05 - r() * 0.08;
+      if (axis === 0) surf(lx, ly, lz, sgn * 0.8, 0.6 + r() * 0.4, (r() - 0.5) * 0.4, 0.5 + r() * 0.25);
+      else surf(lx, ly, lz, (r() - 0.5) * 0.4, 0.6 + r() * 0.4, sgn * 0.8, 0.5 + r() * 0.25);
+    }
   }
   // sides: only the upper band above the neighbouring fences is visible from inside the garden
   const y0 = Math.max(-hy, 1.25 - hy);
@@ -309,7 +336,7 @@ function hedge(out: SurroundOut, atlas: LeafAtlas, cx: number, cz: number, sx: n
     const n = Math.round(len * (hy - y0) * dens * 0.9);
     for (let i = 0; i < n; i++) {
       const a = (r() - 0.5) * (len - 0.1);
-      const ly = y0 + (hy - y0) * Math.sqrt(r()) - 0.05;
+      const ly = y0 + (hy + (axis === 0 ? run(sgn * half, a) : run(a, sgn * half)) - y0) * Math.sqrt(r()) - 0.05;
       const o = half - 0.04 + lumpN(axis === 0 ? sgn * half : a, ly, axis === 0 ? a : sgn * half) * 0.6;
       if (axis === 0) surf(sgn * o, ly, a, sgn, 0.15 + r() * 0.2, (r() - 0.5) * 0.4, 0.42 + r() * 0.18);
       else surf(a, ly, sgn * o, (r() - 0.5) * 0.4, 0.15 + r() * 0.2, sgn, 0.42 + r() * 0.18);
@@ -395,16 +422,26 @@ export function silhouetteRing(): THREE.Mesh {
   // canvas y=0 is the TOP of the band (texture flipY = true). 0.1 m per px vertically, ~0.14 m per px around;
   // the band starts 2 m below the ground, so ground level is ~20 px above the bottom edge.
   const GY = Ht - 20;
-  // the map multiplies the material colour: slightly different greys separate overlapping shapes (aerial depth)
+  // the map multiplies the material colour: roofs / walls a warm grey-brown, tree crowns a muted green, both lighter
+  // and bluer with distance (aerial perspective) so overlapping shapes separate; the shader adds the sky's haze on top
+  let tint: [number, number, number] = [118, 108, 104];
+  const HOUSE: [number, number, number] = [124, 110, 104];
+  const TREE: [number, number, number] = [86, 108, 82];
+  const FAR: [number, number, number] = [128, 142, 148];
   const shade = (v: number) => {
-    const c = Math.round(255 * v);
-    g.fillStyle = `rgb(${c},${c},${c})`;
+    // v ~0.7 (near, dark) .. 1 (far, light): blend towards the far tone as v rises
+    const f = THREE.MathUtils.clamp((v - 0.75) / 0.25, 0, 1) * 0.55;
+    const c0 = Math.round((tint[0] + (FAR[0] - tint[0]) * f) * v);
+    const c1 = Math.round((tint[1] + (FAR[1] - tint[1]) * f) * v);
+    const c2 = Math.round((tint[2] + (FAR[2] - tint[2]) * f) * v);
+    g.fillStyle = `rgb(${c0},${c1},${c2})`;
   };
   const lit = (x: number, y: number, w: number, h: number) => {
     ge.fillStyle = r() < 0.8 ? '#ffc070' : r() < 0.5 ? '#a0c0ff' : '#ffe0b0';
     ge.fillRect(Math.round(x), Math.round(y), w, h);
   };
   const tree = (cx: number, rad: number, top: number, v: number) => {
+    tint = TREE;
     shade(v);
     if (r() < 0.18) {
       // conifer: a jagged, tiered spire on a short bare trunk
@@ -450,10 +487,34 @@ export function silhouetteRing(): THREE.Mesh {
       g.arc(cx + Math.cos(a) * rw * 0.92, cy + Math.sin(a) * rh * 0.88, rad * (0.06 + r() * 0.08), 0, Math.PI * 2);
       g.fill();
     }
+    // sky-lit upper lobes: a lighter cap on the crown gives it volume
+    shade(Math.min(1, v * 1.12));
+    for (let b = 0; b < 7; b++) {
+      const a = -Math.PI * (0.15 + r() * 0.7), d = 0.35 + r() * 0.4;
+      g.beginPath();
+      g.arc(cx + Math.cos(a) * d * rw, cy + Math.sin(a) * d * rh, rad * (0.12 + r() * 0.12), 0, Math.PI * 2);
+      g.fill();
+    }
+    // speckled edge: a few stray leaves / twig tips around the crown (breaks the cut-out outline)
+    for (let b = 0; b < 26; b++) {
+      const a = r() * Math.PI * 2, d = 0.9 + r() * 0.2;
+      g.fillRect(cx + Math.cos(a) * rw * d, cy + Math.sin(a) * rh * d, 1 + r() * 2, 1 + r() * 2);
+    }
   };
+  // a far, hazy treeline behind everything (third depth layer)
+  for (let fx = -20; fx < Wd + 20; fx += 10 + r() * 14) {
+    tint = TREE;
+    shade(0.97 + r() * 0.03);
+    const rad = 10 + r() * 14;
+    g.beginPath();
+    g.arc(fx, GY - 58 - r() * 30, rad, 0, Math.PI * 2);
+    g.fill();
+    g.fillRect(fx - rad, GY - 58, rad * 2, 60);
+  }
   let x = 0;
   while (x < Wd) {
     const t = r();
+    tint = HOUSE;
     if (t < 0.42) {
       // the backs of a terrace / pair of semis: long roof seen side-on, chimney stacks on the party walls
       const units = 2 + Math.floor(r() * 4);
@@ -495,6 +556,7 @@ export function silhouetteRing(): THREE.Mesh {
       // garden trees in front of the houses
       const nt = Math.floor(r() * 3);
       for (let k = 0; k < nt; k++) tree(x + r() * w, 14 + r() * 16, eave - r() * 30, Math.max(0.7, v - 0.1 - r() * 0.1));
+      tint = HOUSE;
       x += w + 2 + r() * 26;
     } else if (t < 0.5) {
       // a detached house with its gable end towards the garden
@@ -526,6 +588,8 @@ export function silhouetteRing(): THREE.Mesh {
     }
   }
   // bottom band fully opaque
+  tint = TREE;
+  shade(0.72);
   g.fillRect(0, Ht - 40, Wd, 40);
   const map = new THREE.CanvasTexture(cc);
   map.colorSpace = THREE.SRGBColorSpace;
@@ -541,7 +605,7 @@ export function silhouetteRing(): THREE.Mesh {
   for (let i = 0; i < nA.count; i++) nA.setXYZ(i, nA.getX(i), -0.3, nA.getZ(i)); // flipped by BackSide
   geo.translate(0, 26 / 2 - 2, 0);
   const mat = new THREE.MeshStandardMaterial({
-    map, alphaTest: 0.5, color: srgb(0x4a5a54), roughness: 1, side: THREE.BackSide,
+    map, alphaTest: 0.5, color: srgb(0xc8ccc8), roughness: 1, side: THREE.BackSide,
     emissive: srgb(0xffffff), emissiveMap: em, emissiveIntensity: 0, fog: true,
   });
   const mesh = new THREE.Mesh(geo, mat);
