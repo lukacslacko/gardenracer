@@ -560,7 +560,6 @@ export class WheelDeformer {
     const hdDry = P.hardDepthDry;
     const hdWet = P.hardDepthWet;
     const hdc0 = P.creepDepthDry;
-    const hdc1 = P.creepDepthWet;
     const floorDry = P.digFloorDry;
     const floorWet = P.digFloorWet;
     const rand = g.rand;
@@ -740,13 +739,14 @@ export class WheelDeformer {
         }
         // cyclic creep (permanent deformation per load cycle below failure). Packing and depth slow it far less
         // than they raise the failure load, so a used line keeps deepening lap after lap; it fades out towards the
-        // subsoil floor (digFloor), so ruts stay bounded.
+        // dry subsoil floor (digFloorDry, also in the wet: mud ruts are bounded by bearing failure as before).
         if (pfRoll > 0) {
-          const ddc = 1 + dpos / (hdc0 + (hdc1 - hdc0) * wetF);
-          let rc = pc / (q0 * (0.45 + 0.55 * cEff) * ddc);
+          // creep capacity: gentle in dry soil; wet soil as stiff as its failure capacity (mud ruts stay bounded
+          // by the soft mud flowing back in, as before)
+          const cq = (0.45 + 0.55 * cEff) * (1 + dpos / hdc0);
+          let rc = pc / (q0 * (cq + ((0.2 + 0.8 * cEff * Math.sqrt(cEff)) * dd * dd - cq) * wetF));
           if (rc > P.creepRatioMax) rc = P.creepRatioMax;
-          const floor = floorDry + (floorWet - floorDry) * wetF;
-          const fade = dpos > 0.6 * floor ? 1 - sstep(0.6 * floor, floor, dpos) : 1;
+          const fade = dpos > 0.6 * floorDry ? 1 - sstep(0.6 * floorDry, floorDry, dpos) : 1;
           dzp += P.zCyclic * pfRoll * rc * rc * (1 - 0.85 * gr) * fade;
         }
         if (dzp > 1e-9) {
