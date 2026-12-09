@@ -225,7 +225,7 @@ export class Grass {
     this.updateCarUniforms();
 
     // ---- tile culling / LOD bucketing ----
-    this.refreshTiles(12);
+    this.refreshTiles(32); // full sweep of the 2240 tiles in ~1.2 s (~30 us per frame)
     const range = s.range;
     const spiralR = Math.ceil(range / GRASS_TILE) + 1;
     if (spiralR !== this.spiralRange) this.buildSpiral(spiralR);
@@ -256,9 +256,10 @@ export class Grass {
       const dz = cz < z0 ? z0 - cz : cz > z0 + T ? cz - z0 - T : 0;
       const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
       if (d > range) continue;
-      // (blades lean up to ~their height out of their tile)
-      this.box.min.set(x0 - 0.12, y0, z0 - 0.12);
-      this.box.max.set(x0 + T + 0.12, y1, z0 + T + 0.12);
+      // (blades lean out of their tile; a small margin hides most of it at the screen edges, a full blade
+      // height (0.12 m) would cost ~7 % more vertices in the chase view)
+      this.box.min.set(x0 - 0.05, y0, z0 - 0.05);
+      this.box.max.set(x0 + T + 0.05, y1, z0 + T + 0.05);
       if (!this.frustum.intersectsBox(this.box)) continue;
       let b = 0;
       while (d >= B[b].maxDist) b++;

@@ -132,6 +132,12 @@ uint gHash(uint x) {
 }
 float gB(uint h, int k) { return float((h >> uint(8 * k)) & 255u) * (1.0 / 255.0); }
 float gU(uint h) { return float(h >> 8) * (1.0 / 16777216.0); }
+// cheap float hash of an integer cell (no integer multiplies), 4 values in [0, 1) (Hoskins' hash42)
+vec4 gHash42(vec2 p) {
+  vec4 p4 = fract(p.xyxy * vec4(0.1031, 0.1030, 0.0973, 0.1099));
+  p4 += dot(p4, p4.wzxy + 33.33);
+  return fract((p4.xxyz + p4.yzzw) * p4.zywx);
+}
 // gusts: interfering travelling waves advected downwind (cheap: 3 sines per vertex)
 float gGust(vec2 p) {
   vec2 q = p - uWindOfs;
@@ -192,17 +198,14 @@ const VERT_MAIN = /* glsl */ `
                 * step(gB(gH4, 0) + gB(gH4, 3) * 0.004, (gM.a * 0.045 + 0.0006) * (1.0 - gS2.r));
   float gLeafy = max(gClover, gFlower);
   // white clover grows as small plants: the leaflets whose roots fall into one CLOVER_CELL share that plant's
-  // root, petiole height and a rosette of three directions (~1-3 leaflets per plant at full density)
-  float gPlantPhi = 0.0;
-  float gPlantH = 0.5;
-  if (gClover > 0.5) {
-    vec2 gCell = floor(gRoot * (1.0 / CLOVER_CELL));
-    uint gPh = gHash(uint(int(gCell.x) + 32768) * 0x27d4eb2du ^ uint(int(gCell.y) + 32768) * 0x165667b1u);
-    gRoot = (gCell + 0.5 + (vec2(gB(gPh, 0), gB(gPh, 1)) - 0.5) * 0.5) * CLOVER_CELL;
-    gGround = groundHeight(gRoot);
-    gPlantPhi = gB(gPh, 2) * 6.2831853 + 2.0943951 * floor(gB(gH0, 3) * 2.999);
-    gPlantH = gB(gPh, 3);
-  }
+  // root, petiole height and a rosette of three directions (~1-3 leaflets per plant at full density).
+  // (Branch-free and without re-sampling the height at the moved root: branches with texture fetches cost
+  // ~15 % of this vertex shader; a plant's leaflets start within ~1 mm of each other on a lawn.)
+  vec2 gCell = floor(gRoot * (1.0 / CLOVER_CELL));
+  vec4 gPh = gHash42(gCell);
+  gRoot = mix(gRoot, (gCell + 0.5 + (gPh.xy - 0.5) * 0.5) * CLOVER_CELL, gClover);
+  float gPlantPhi = gPh.z * 6.2831853 + 2.0943951 * floor(gB(gH0, 3) * 2.999);
+  float gPlantH = gPh.w;
   float gBladeH = mix(uBlade.x, uBlade.y, pow(gB(gH0, 1), 0.85)) * gM.g * 2.0;
   gBladeH = mix(gBladeH * (1.0 - 0.3 * gM.a), mix(0.024, 0.04, gPlantH) * (0.92 + 0.16 * gB(gH3, 1)) * min(gM.g * 2.0, 1.2), gClover);
   // daisies: heads just above the mown grass
@@ -315,9 +318,12 @@ const VERT_MAIN = /* glsl */ `
   gQ1.y = max(gQ1.y, gP0.y + 0.003 + gMat * 0.9);
   gQ2.y = max(gQ2.y, gP0.y + 0.003 + gMat);
   // row layout of this LOD: t of the last row, first daisy-head row (t >= 0.55) and the stalk's top row
-  float gTLast = 1.0 - pow(1.0 / max(gSegs, 1.0), 1.25);
+  // (x^1.25 = x * sqrt(sqrt(x)), see buildBladePatch)
+  float gInvN = 1.0 / max(gSegs, 1.0);
+  float gTLast = 1.0 - gInvN * sqrt(sqrt(gInvN));
   float gHeadK = ceil(0.472 * gSegs - 1e-3);
-  float gTTop = 1.0 - pow(max(1.0 - (gHeadK - 1.0) / max(gSegs, 1.0), 0.0), 1.25);
+  float gTTopA = max(1.0 - (gHeadK - 1.0) * gInvN, 0.0);
+  float gTTop = 1.0 - gTTopA * sqrt(sqrt(gTTopA));
   float gTs = gT;
   // clover: pull the tip vertex in so the leaflet ends bluntly (obovate) instead of in a point
   if (gClover > 0.5 && gSide == 0.0 && gSegs > 1.5) gTs = gTLast + 0.2 * (1.0 - gTLast);
@@ -357,24 +363,20 @@ const VERT_MAIN = /* glsl */ `
   // instead of a triangle
   float gHeadBack = gFlower * step(gHn, 1.5) * step(1.5, gHeadK) * step(abs(gRow - (gHeadK - 1.0)), 0.5);
   float gHead = max(gFlower * step(0.55, gT), gHeadBack);
-  float gDiscV = 0.0;
-  float gDiscU = 0.0;
-  if (gHead > 0.5) {
-    float gJ = gRow - gHeadK;
-    gDiscV = gSide == 0.0 ? 1.0 : (gHn < 1.5 ? -0.1 : mix(-0.72, 0.3, gJ / (gHn - 1.0)));
-    gDiscU = gSide * 1.08 * sqrt(max(1.0 - gDiscV * gDiscV, 0.0));
-    if (gHeadBack > 0.5) {
-      gDiscV = -1.0;
-      gDiscU = gSide * 0.08;
-    }
-    float gTilt = mix(0.26, 0.7, gB(gH4, 2));
-    vec3 gN = normalize(vec3(gToCam.x * sin(gTilt), cos(gTilt), gToCam.y * sin(gTilt)));
-    vec3 gR = vec3(-gToCam.y, 0.0, gToCam.x);
-    vec3 gBack = cross(gR, gN);
-    float gRad = 0.5 * gW;
-    gPos = gQ2 + vec3(0.0, 0.002, 0.0) + gRad * (gR * gDiscU - gBack * gDiscV);
-    objectNormal = gN;
-  }
+  // (branch-free, see the clover note)
+  float gDiscV = gSide == 0.0 ? 1.0 : (gHn < 1.5 ? -0.1 : mix(-0.72, 0.3, (gRow - gHeadK) / max(gHn - 1.0, 1.0)));
+  float gDiscU = gSide * 1.08 * sqrt(max(1.0 - gDiscV * gDiscV, 0.0));
+  gDiscV = mix(gDiscV, -1.0, gHeadBack);
+  gDiscU = mix(gDiscU, gSide * 0.08, gHeadBack);
+  // disc normal tilted toward the viewer by atan(k) = 15-40 degrees; gBack = gR x gN in closed form
+  float gTk = mix(0.27, 0.84, gB(gH4, 2));
+  float gTn = inversesqrt(1.0 + gTk * gTk);
+  vec3 gN = vec3(gToCam.x * gTk, 1.0, gToCam.y * gTk) * gTn;
+  vec3 gBack = vec3(-gToCam.x, gTk, -gToCam.y) * gTn;
+  vec3 gR = vec3(-gToCam.y, 0.0, gToCam.x);
+  vec3 gHeadPos = gQ2 + vec3(0.0, 0.002, 0.0) + (0.5 * gW) * (gR * gDiscU - gBack * gDiscV);
+  gPos = gHead > 0.5 ? gHeadPos : gPos;
+  objectNormal = gHead > 0.5 ? gN : objectNormal;
 
   // ---- appearance ----
   float gFar = 0.22 + 0.6 * smoothstep(2.0, 14.0, gD);
