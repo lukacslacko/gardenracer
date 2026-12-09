@@ -57,6 +57,72 @@ export function heightNormal(H: Float32Array, x: number, z: number, span: number
   return out;
 }
 
+/**
+ * Allocation-free height queries for the 1200 Hz loops. A double passed to or returned from a call the JIT does not
+ * inline is boxed into a fresh heap number, and the footprint / hull contact loops make ~10^5 queries a second, so
+ * they exchange coordinates and results through this scratch array instead of arguments:
+ *   in:  HQ[0] = x, HQ[1] = z, HQ[2] = span (0: height only)
+ *   out: HQ[3] = height (as heightAt); with span > 0 also HQ[4..6] = smooth normal (as heightNormal).
+ */
+export const HQ = new Float64Array(7);
+const HQ_H = new Float64Array(5);
+const HQ_DX = [0, 1, -1, 0, 0];
+const HQ_DZ = [0, 0, 0, 1, -1];
+export function heightQ(H: Float32Array): void {
+  const x = HQ[0], z = HQ[1], span = HQ[2];
+  const n = span > 0 ? 5 : 1;
+  for (let q = 0; q < n; q++) {
+    let fx = (x + HQ_DX[q] * span - MIN_X) * INV_CELL - 0.5;
+    let fz = (z + HQ_DZ[q] * span - MIN_Z) * INV_CELL - 0.5;
+    fx = fx < 0 ? 0 : fx > MAX_FX ? MAX_FX : fx;
+    fz = fz < 0 ? 0 : fz > MAX_FZ ? MAX_FZ : fz;
+    const i = fx | 0;
+    const j = fz | 0;
+    const tx = fx - i;
+    const tz = fz - j;
+    const k = j * NX + i;
+    const a = H[k];
+    const b = H[k + 1];
+    const c = H[k + NX];
+    const d = H[k + NX + 1];
+    HQ_H[q] = (a + (b - a) * tx) * (1 - tz) + (c + (d - c) * tx) * tz;
+  }
+  HQ[3] = HQ_H[0];
+  if (n > 1) {
+    const gx = (HQ_H[1] - HQ_H[2]) / (2 * span);
+    const gz = (HQ_H[3] - HQ_H[4]) / (2 * span);
+    const inv = 1 / Math.sqrt(gx * gx + 1 + gz * gz);
+    HQ[4] = -gx * inv;
+    HQ[5] = inv;
+    HQ[6] = -gz * inv;
+  }
+}
+
+/**
+ * sampleFootprint inputs (one reused object; numeric fields, not call arguments, see HQ).
+ * (cx,cy,cz): wheel centre; (ux,uy,uz): wheel "up" (chassis up); (fx,fy,fz): wheel rolling direction;
+ * (ax,ay,az): axle direction (right). kRow: radial stiffness of one footprint row (N/m); prog: progressive depth.
+ * crown: how much higher (m) the tread shoulder (tyre edge) sits than the centre line (parabolic profile): a rounded
+ * tyre settles into a rut like a ball in a groove and climbs its wall with a growing restoring force.
+ * hold: 0..1 share of the sub-grid wall gain that applies (wallHold(sideways speed); 1 = full).
+ */
+export interface FootprintQuery {
+  cx: number; cy: number; cz: number;
+  ux: number; uy: number; uz: number;
+  fx: number; fy: number; fz: number;
+  ax: number; ay: number; az: number;
+  radius: number; width: number; kRow: number; prog: number; crown: number; hold: number;
+}
+
+export function makeFootprintQuery(): FootprintQuery {
+  // non-integer initial values: the fields start out with a double representation (stores update in place)
+  const v = 0.5;
+  return {
+    cx: v, cy: v, cz: v, ux: v, uy: v, uz: v, fx: v, fy: v, fz: v, ax: v, ay: v, az: v,
+    radius: v, width: v, kRow: v, prog: v, crown: v, hold: v,
+  };
+}
+
 /** Footprint contact output (reused per wheel). */
 export interface FootprintContact {
   /** spring force vector sum (N, world) */
@@ -114,37 +180,25 @@ export function wallHold(vSide: number): number {
   return 1 / (1 + q * q);
 }
 const MAX_PEN = 0.035;
-const _g: HeightGrad = { h: 0, nx: 0, ny: 1, nz: 0 };
 
-/**
- * Sample the tyre footprint against the heightfield.
- * (cx,cy,cz): wheel centre; (ux,uy,uz): wheel "up" (chassis up); (fx,fy,fz): wheel rolling direction;
- * (ax,ay,az): axle direction (right). kRow: radial stiffness of one footprint row (N/m); prog: progressive depth.
- * crown: how much higher (m) the tread shoulder (tyre edge) sits than the centre line (parabolic profile): a rounded
- * tyre settles into a rut like a ball in a groove and climbs its wall with a growing restoring force.
- * hold: 0..1 share of the sub-grid wall gain that applies (wallHold(sideways speed); 1 = full).
- */
-export function sampleFootprint(
-  H: Float32Array,
-  cx: number, cy: number, cz: number,
-  ux: number, uy: number, uz: number,
-  fx: number, fy: number, fz: number,
-  ax: number, ay: number, az: number,
-  radius: number, width: number, kRow: number, prog: number, crown: number,
-  out: FootprintContact,
-  hold = 1,
-): FootprintContact {
+/** Sample the tyre footprint (inputs: q, see FootprintQuery) against the heightfield into `out`. */
+export function sampleFootprint(H: Float32Array, q: FootprintQuery, out: FootprintContact): FootprintContact {
   out.fx = out.fy = out.fz = 0;
   out.sum = 0;
   out.px = out.py = out.pz = 0;
   out.maxPen = 0;
   out.count = 0;
-  const kS = kRow / LAT.length;
-  const invProg = 1 / prog;
+  const cx = q.cx, cy = q.cy, cz = q.cz;
+  const ux = q.ux, uy = q.uy, uz = q.uz;
+  const fx = q.fx, fy = q.fy, fz = q.fz;
+  const ax = q.ax, ay = q.ay, az = q.az;
+  const radius = q.radius, width = q.width, crown = q.crown;
+  const kS = q.kRow / LAT.length;
+  const invProg = 1 / q.prog;
   const span = FOOTPRINT.normalSpan;
   // horizontal axle direction for the sub-grid rut wall slope (skipped when the wheel lies nearly flat)
   const ahl = Math.sqrt(ax * ax + az * az);
-  const gain = ahl > 0.5 ? (FOOTPRINT.wallGain - 1) * hold : 0;
+  const gain = ahl > 0.5 ? (FOOTPRINT.wallGain - 1) * q.hold : 0;
   const invWall = 1 / FOOTPRINT.wallSlope;
   const ahx = gain !== 0 ? ax / ahl : 0;
   const ahz = gain !== 0 ? az / ahl : 0;
@@ -162,27 +216,52 @@ export function sampleFootprint(
       const px = rx + ax * a + ux * lift;
       const py = ry + ay * a + uy * lift;
       const pz = rz + az * a + uz * lift;
-      const h = heightAt(H, px, pz);
+      // ground height at the sample (heightAt, written out: the hottest query, 36 per wheel and substep)
+      let gx0 = (px - MIN_X) * INV_CELL - 0.5;
+      let gz0 = (pz - MIN_Z) * INV_CELL - 0.5;
+      gx0 = gx0 < 0 ? 0 : gx0 > MAX_FX ? MAX_FX : gx0;
+      gz0 = gz0 < 0 ? 0 : gz0 > MAX_FZ ? MAX_FZ : gz0;
+      const ci = gx0 | 0;
+      const cj = gz0 | 0;
+      const ctx = gx0 - ci;
+      const ctz = gz0 - cj;
+      const ck = cj * NX + ci;
+      const ha = H[ck];
+      const hb = H[ck + 1];
+      const hc = H[ck + NX];
+      const hd = H[ck + NX + 1];
+      const h = (ha + (hb - ha) * ctx) * (1 - ctz) + (hc + (hd - hc) * ctx) * ctz;
       const dy = h - py;
       if (dy <= 0) continue;
-      heightNormal(H, px, pz, span, _g);
-      let pen = dy * _g.ny;
+      HQ[0] = px;
+      HQ[1] = pz;
+      HQ[2] = span;
+      heightQ(H);
+      let nx = HQ[4], ny = HQ[5], nz = HQ[6];
+      let pen = dy * ny;
       if (pen > MAX_PEN) pen = MAX_PEN;
       const f = kS * pen * (1 + pen * invProg);
-      let nx = _g.nx, ny = _g.ny, nz = _g.nz;
       if (gain !== 0) {
         if (refSlope !== refSlope) {
           // lateral ground slope across the whole footprint (below the wheel centre)
           const qx = cx - ux * radius, qz = cz - uz * radius;
           const d = FOOTPRINT.refSpan;
-          refSlope = (heightAt(H, qx + ahx * d, qz + ahz * d) - heightAt(H, qx - ahx * d, qz - ahz * d)) / (2 * d);
+          HQ[2] = 0;
+          HQ[0] = qx + ahx * d;
+          HQ[1] = qz + ahz * d;
+          heightQ(H);
+          const hp = HQ[3];
+          HQ[0] = qx - ahx * d;
+          HQ[1] = qz - ahz * d;
+          heightQ(H);
+          refSlope = (hp - HQ[3]) / (2 * d);
         }
         // height gradient at the sample from its normal; its local lateral part is scaled by up to wallGain
         const inv = 1 / ny;
         let gx = -nx * inv, gz = -nz * inv;
         const sl = gx * ahx + gz * ahz - refSlope;
-        const q = sl * invWall;
-        const dl = (gain * sl) / (1 + q * q);
+        const qq = sl * invWall;
+        const dl = (gain * sl) / (1 + qq * qq);
         gx += dl * ahx;
         gz += dl * ahz;
         const l = 1 / Math.sqrt(gx * gx + 1 + gz * gz);

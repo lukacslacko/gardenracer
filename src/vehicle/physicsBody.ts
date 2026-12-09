@@ -2,6 +2,9 @@
 // semi-implicit integration. Scalar math only (no allocations in hot paths).
 import * as THREE from 'three';
 
+/** Operand scratch of RigidBody.invEffMassQ / applyImpulseQ. */
+export const IMP = new Float64Array(7);
+
 export class RigidBody {
   readonly pos = new THREE.Vector3();
   readonly vel = new THREE.Vector3();
@@ -130,6 +133,38 @@ export class RigidBody {
     this.angVel.z += Iw[6] * cx + Iw[7] * cy + Iw[8] * cz;
   }
 
+  /**
+   * Allocation-free forms of invEffMass / applyImpulse for the contact solver's inner loop (a double argument or
+   * result of a call the JIT does not inline is boxed into a fresh heap number): operands in IMP[0..2] (direction /
+   * impulse) and IMP[3..5] (offset r), invEffMassQ's result in IMP[6]. Same arithmetic as the argument forms.
+   */
+  invEffMassQ(): void {
+    const nx = IMP[0], ny = IMP[1], nz = IMP[2], rx = IMP[3], ry = IMP[4], rz = IMP[5];
+    const cx = ry * nz - rz * ny;
+    const cy = rz * nx - rx * nz;
+    const cz = rx * ny - ry * nx;
+    const Iw = this.Iw;
+    const ax = Iw[0] * cx + Iw[1] * cy + Iw[2] * cz;
+    const ay = Iw[3] * cx + Iw[4] * cy + Iw[5] * cz;
+    const az = Iw[6] * cx + Iw[7] * cy + Iw[8] * cz;
+    IMP[6] = this.invMass + cx * ax + cy * ay + cz * az;
+  }
+
+  applyImpulseQ(): void {
+    const jx = IMP[0], jy = IMP[1], jz = IMP[2], rx = IMP[3], ry = IMP[4], rz = IMP[5];
+    const im = this.invMass;
+    this.vel.x += jx * im;
+    this.vel.y += jy * im;
+    this.vel.z += jz * im;
+    const cx = ry * jz - rz * jy;
+    const cy = rz * jx - rx * jz;
+    const cz = rx * jy - ry * jx;
+    const Iw = this.Iw;
+    this.angVel.x += Iw[0] * cx + Iw[1] * cy + Iw[2] * cz;
+    this.angVel.y += Iw[3] * cx + Iw[4] * cy + Iw[5] * cz;
+    this.angVel.z += Iw[6] * cx + Iw[7] * cy + Iw[8] * cz;
+  }
+
   /** 1 / effective mass for an impulse along unit n at offset r: 1/m + (r x n) . Iw^-1 (r x n). */
   invEffMass(nx: number, ny: number, nz: number, rx: number, ry: number, rz: number): number {
     const cx = ry * nz - rz * ny;
@@ -142,11 +177,17 @@ export class RigidBody {
     return this.invMass + cx * ax + cy * ay + cz * az;
   }
 
-  /** Advance pose with the given linear / angular velocity (velocity + pseudo velocity). */
-  integratePose(h: number, vx: number, vy: number, vz: number, wx: number, wy: number, wz: number): void {
-    this.pos.x += vx * h;
-    this.pos.y += vy * h;
-    this.pos.z += vz * h;
+  /**
+   * Advance the pose with the body's velocity plus a pseudo velocity pv = (vx, vy, vz, wx, wy, wz) (the contact
+   * solver's position correction). Array argument: no boxed doubles in the 1200 Hz loop.
+   */
+  integratePosePseudo(h: number, pv: Float64Array): void {
+    const v = this.vel;
+    const w = this.angVel;
+    this.pos.x += (v.x + pv[0]) * h;
+    this.pos.y += (v.y + pv[1]) * h;
+    this.pos.z += (v.z + pv[2]) * h;
+    const wx = w.x + pv[3], wy = w.y + pv[4], wz = w.z + pv[5];
     const q = this.quat;
     const hh = 0.5 * h;
     const qx = q.x, qy = q.y, qz = q.z, qw = q.w;

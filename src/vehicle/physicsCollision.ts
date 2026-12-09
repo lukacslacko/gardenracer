@@ -6,8 +6,8 @@
 // adds no energy. Soft bushes are handled by VehiclePhysics (forces, not contacts).
 import type { ObstacleKind } from '../core/types';
 import { FENCE, OBSTACLES, baseHeightAt } from '../world/layout';
-import type { RigidBody } from './physicsBody';
-import { heightAt, heightNormal, type HeightGrad } from './physicsTerrain';
+import { IMP, type RigidBody } from './physicsBody';
+import { heightAt, heightQ, HQ } from './physicsTerrain';
 import type { VehicleSpec } from './VehicleSpec';
 
 export type TargetKind = ObstacleKind | 'fence' | 'ground' | 'chassis';
@@ -125,7 +125,6 @@ export class CollisionSystem {
   private hcz = 0;
   private readonly hh: [number, number, number];
   private readonly hc: [number, number, number];
-  private readonly g: HeightGrad = { h: 0, nx: 0, ny: 1, nz: 0 };
   /** bounding radius of the car around the COM (broadphase) */
   private readonly carRadius: number;
 
@@ -225,7 +224,8 @@ export class CollisionSystem {
       SW[i * 4 + 2] = p.z + R[6] * x + R[7] * y + R[8] * z;
       SW[i * 4 + 3] = S[i * 4 + 3];
     }
-    const [cx, cy, cz] = this.hc;
+    const hc = this.hc;
+    const cx = hc[0], cy = hc[1], cz = hc[2];
     this.hcx = p.x + R[0] * cx + R[1] * cy + R[2] * cz;
     this.hcy = p.y + R[3] * cx + R[4] * cy + R[5] * cz;
     this.hcz = p.z + R[6] * cx + R[7] * cy + R[8] * cz;
@@ -272,7 +272,7 @@ export class CollisionSystem {
       const dz = c.z - p.z;
       const rr = reach + c.r;
       if (dx * dx + dz * dz > rr * rr) continue;
-      this.detectCylinder(c.x, c.z, c.r, c.y0, c.y1, c.cap, c.target);
+      this.detectCylinder(c);
     }
     for (const bx of this.boxes) {
       const dx = bx.x - p.x;
@@ -285,37 +285,50 @@ export class CollisionSystem {
   }
 
   private detectGround(H: Float32Array): void {
-    const g = this.g;
     const t = this.groundTarget;
     const W = this.hullW;
+    // heights / normals through the HQ scratch (physicsTerrain): no boxed doubles at 1200 Hz
     for (let i = 0; i < this.hullN; i++) {
       const x = W[i * 3], y = W[i * 3 + 1], z = W[i * 3 + 2];
-      const h = heightAt(H, x, z);
+      HQ[0] = x;
+      HQ[1] = z;
+      HQ[2] = 0;
+      heightQ(H);
+      const h = HQ[3];
       if (y >= h) continue;
-      heightNormal(H, x, z, 0.03, g);
-      const depth = (h - y) * g.ny;
-      this.add(x, h, z, g.nx, g.ny, g.nz, depth, t);
+      HQ[2] = 0.03;
+      heightQ(H);
+      const depth = (h - y) * HQ[5];
+      this.add(x, h, z, HQ[4], HQ[5], HQ[6], depth, t);
     }
     const SW = this.sphW;
-    for (let i = 0; i < this.sphN; i++) this.sphereGround(H, SW[i * 4], SW[i * 4 + 1], SW[i * 4 + 2], SW[i * 4 + 3], t);
+    for (let i = 0; i < this.sphN; i++) this.sphereGround(H, SW, i * 4, false, t);
     if (this.sideY > 0.5 || this.upY < 0.2) {
       // Tyre sidewalls vs ground once the car is rolled beyond ~30 deg or lies on its roof: the footprint samples the
       // tread around chassis-down only, so a strongly rolled tyre would otherwise sink its edge into the ground.
       // (Pitch is covered by the footprint rows reaching +-72 deg around the rim; upright the 0.92 r sphere is clear.)
       const WW = this.wheelW;
-      for (let i = 0; i < 4; i++) this.sphereGround(H, WW[i * 4], WW[i * 4 + 1], WW[i * 4 + 2], WW[i * 4 + 3] * 0.92, t);
+      for (let i = 0; i < 4; i++) this.sphereGround(H, WW, i * 4, true, t);
     }
   }
 
-  private sphereGround(H: Float32Array, x: number, y: number, z: number, r: number, t: number): void {
-    const h = heightAt(H, x, z);
+  /** Sphere (x, y, z, r) = A[o..o+3] (r * 0.92 for a tyre sidewall) vs the ground. */
+  private sphereGround(H: Float32Array, A: Float64Array, o: number, tyre: boolean, t: number): void {
+    const x = A[o], y = A[o + 1], z = A[o + 2];
+    const r = tyre ? A[o + 3] * 0.92 : A[o + 3];
+    HQ[0] = x;
+    HQ[1] = z;
+    HQ[2] = 0;
+    heightQ(H);
+    const h = HQ[3];
     if (y - r >= h + 0.01) return;
-    const g = this.g;
-    heightNormal(H, x, z, 0.03, g);
-    const dist = (y - h) * g.ny;
+    HQ[2] = 0.03;
+    heightQ(H);
+    const nx = HQ[4], ny = HQ[5], nz = HQ[6];
+    const dist = (y - h) * ny;
     const depth = r - dist;
     if (depth <= 0) return;
-    this.add(x - g.nx * r, y - g.ny * r, z - g.nz * r, g.nx, g.ny, g.nz, depth, t);
+    this.add(x - nx * r, y - ny * r, z - nz * r, nx, ny, nz, depth, t);
   }
 
   private detectFence(): void {
@@ -338,17 +351,23 @@ export class CollisionSystem {
     this.add(x - f.nx * r, y, z - f.nz * r, f.nx, 0, f.nz, r - dist, t);
   }
 
-  /** Hull box + spheres vs a vertical capped cylinder. */
-  private detectCylinder(ox: number, oz: number, R: number, y0: number, y1: number, cap: boolean, t: number): void {
+  /**
+   * Hull box + spheres vs a vertical capped cylinder. (Shapes go in as objects / array offsets, not as numbers: a
+   * double argument of a call the JIT does not inline is boxed into a fresh heap number, at 1200 Hz.)
+   */
+  private detectCylinder(c: Cyl): void {
     // spheres
     const SW = this.sphW;
-    for (let i = 0; i < this.sphN; i++) this.sphereCyl(SW[i * 4], SW[i * 4 + 1], SW[i * 4 + 2], SW[i * 4 + 3], ox, oz, R, y0, y1, cap, t);
+    for (let i = 0; i < this.sphN; i++) this.sphereCyl(SW, i * 4, c);
     const WW = this.wheelW;
-    for (let i = 0; i < 4; i++) this.sphereCyl(WW[i * 4], WW[i * 4 + 1], WW[i * 4 + 2], WW[i * 4 + 3], ox, oz, R, y0, y1, cap, t);
-    this.boxLine(ox, oz, R, y0, y1, cap, t);
+    for (let i = 0; i < 4; i++) this.sphereCyl(WW, i * 4, c);
+    this.boxLine(c);
   }
 
-  private sphereCyl(sx: number, sy: number, sz: number, rs: number, ox: number, oz: number, R: number, y0: number, y1: number, cap: boolean, t: number): void {
+  /** Sphere (sx, sy, sz, rs) = A[o..o+3] vs the cylinder. */
+  private sphereCyl(A: Float64Array, o: number, c: Cyl): void {
+    const sx = A[o], sy = A[o + 1], sz = A[o + 2], rs = A[o + 3];
+    const ox = c.x, oz = c.z, R = c.r, y0 = c.y0, y1 = c.y1, cap = c.cap, t = c.target;
     if (sy < y0 - rs || sy > y1 + rs) return;
     const dx = sx - ox;
     const dz = sz - oz;
@@ -392,9 +411,9 @@ export class CollisionSystem {
     this.add(qx, y1, qz, vx / dist, vy / dist, vz / dist, rs - dist, t);
   }
 
-  /** Closest point on the hull box to (x,y,z), written to _q. */
-  private closestOnHull(R: Float64Array, x: number, y: number, z: number): void {
-    const dx = x - this.hcx, dy = y - this.hcy, dz = z - this.hcz;
+  /** Closest point on the hull box to (x, y, z) = _q (in), written to _q. */
+  private closestOnHull(R: Float64Array): void {
+    const dx = _q[0] - this.hcx, dy = _q[1] - this.hcy, dz = _q[2] - this.hcz;
     const h = this.hh;
     let a = dx * R[0] + dy * R[3] + dz * R[6];
     let b = dx * R[1] + dy * R[4] + dz * R[7];
@@ -408,13 +427,19 @@ export class CollisionSystem {
   }
 
   private Rcur: Float64Array = new Float64Array(9);
+  /** a box's vertical edge as a thin cylinder for boxLine() (reused) */
+  private readonly edgeQ: Cyl = { target: 0, x: 0.5, z: 0.5, r: 0.5, y0: 0.5, y1: 0.5, cap: false };
 
   /** Hull box vs vertical segment with radius (cylinder side, optional cap). */
-  private boxLine(ox: number, oz: number, R: number, y0: number, y1: number, cap: boolean, t: number): void {
+  private boxLine(c: Cyl): void {
+    const ox = c.x, oz = c.z, R = c.r, y0 = c.y0, y1 = c.y1, cap = c.cap, t = c.target;
     const M = this.Rcur;
     let y = this.hcy < y0 ? y0 : this.hcy > y1 ? y1 : this.hcy;
     for (let it = 0; it < 4; it++) {
-      this.closestOnHull(M, ox, y, oz);
+      _q[0] = ox;
+      _q[1] = y;
+      _q[2] = oz;
+      this.closestOnHull(M);
       const ny = _q[1] < y0 ? y0 : _q[1] > y1 ? y1 : _q[1];
       if (Math.abs(ny - y) < 1e-6) break;
       y = ny;
@@ -480,9 +505,15 @@ export class CollisionSystem {
     for (let k = 0; k < 4; k++) {
       const lx = k & 1 ? bx.hx : -bx.hx;
       const lz = k & 2 ? bx.hz : -bx.hz;
-      const wx = bx.x + lx * bx.c + lz * bx.s;
-      const wz = bx.z - lx * bx.s + lz * bx.c;
-      this.boxLine(wx, wz, 0.004, bx.y0, bx.y1, false, t);
+      const e = this.edgeQ;
+      e.x = bx.x + lx * bx.c + lz * bx.s;
+      e.z = bx.z - lx * bx.s + lz * bx.c;
+      e.r = 0.004;
+      e.y0 = bx.y0;
+      e.y1 = bx.y1;
+      e.cap = false;
+      e.target = t;
+      this.boxLine(e);
     }
   }
 
@@ -549,7 +580,14 @@ export class CollisionSystem {
       c.rx = c.px - p.x;
       c.ry = c.py - p.y;
       c.rz = c.pz - p.z;
-      c.kn = 1 / b.invEffMass(c.nx, c.ny, c.nz, c.rx, c.ry, c.rz);
+      IMP[0] = c.nx;
+      IMP[1] = c.ny;
+      IMP[2] = c.nz;
+      IMP[3] = c.rx;
+      IMP[4] = c.ry;
+      IMP[5] = c.rz;
+      b.invEffMassQ();
+      c.kn = 1 / IMP[6];
       const vx = v.x + w.y * c.rz - w.z * c.ry;
       const vy = v.y + w.z * c.rx - w.x * c.rz;
       const vz = v.z + w.x * c.ry - w.y * c.rx;
@@ -567,7 +605,15 @@ export class CollisionSystem {
         const jn = c.jn + dj > 0 ? c.jn + dj : 0;
         dj = jn - c.jn;
         c.jn = jn;
-        if (dj !== 0) b.applyImpulse(dj * c.nx, dj * c.ny, dj * c.nz, c.rx, c.ry, c.rz);
+        if (dj !== 0) {
+          IMP[0] = dj * c.nx;
+          IMP[1] = dj * c.ny;
+          IMP[2] = dj * c.nz;
+          IMP[3] = c.rx;
+          IMP[4] = c.ry;
+          IMP[5] = c.rz;
+          b.applyImpulseQ();
+        }
         // friction
         vx = v.x + w.y * c.rz - w.z * c.ry;
         vy = v.y + w.z * c.rx - w.x * c.rz;
@@ -577,7 +623,14 @@ export class CollisionSystem {
         const vt = Math.sqrt(tx * tx + ty * ty + tz * tz);
         if (vt > 1e-7) {
           const ux = tx / vt, uy = ty / vt, uz = tz / vt;
-          const kt = 1 / b.invEffMass(ux, uy, uz, c.rx, c.ry, c.rz);
+          IMP[0] = ux;
+          IMP[1] = uy;
+          IMP[2] = uz;
+          IMP[3] = c.rx;
+          IMP[4] = c.ry;
+          IMP[5] = c.rz;
+          b.invEffMassQ();
+          const kt = 1 / IMP[6];
           const djt = -vt * kt;
           let jx = c.jtx + djt * ux, jy = c.jty + djt * uy, jz = c.jtz + djt * uz;
           const jl = Math.sqrt(jx * jx + jy * jy + jz * jz);
@@ -588,7 +641,13 @@ export class CollisionSystem {
             jy *= k;
             jz *= k;
           }
-          b.applyImpulse(jx - c.jtx, jy - c.jty, jz - c.jtz, c.rx, c.ry, c.rz);
+          IMP[0] = jx - c.jtx;
+          IMP[1] = jy - c.jty;
+          IMP[2] = jz - c.jtz;
+          IMP[3] = c.rx;
+          IMP[4] = c.ry;
+          IMP[5] = c.rz;
+          b.applyImpulseQ();
           c.jtx = jx;
           c.jty = jy;
           c.jtz = jz;

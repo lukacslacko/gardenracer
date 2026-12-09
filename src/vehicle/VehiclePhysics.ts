@@ -36,7 +36,9 @@ import type { GroundSim } from '../ground/GroundSim';
 import { RigidBody } from './physicsBody';
 import { CollisionSystem } from './physicsCollision';
 import { Drivetrain } from './physicsDrivetrain';
-import { footprintStaticDeflection, heightAt, makeFootprintContact, sampleFootprint, wallHold, type FootprintContact } from './physicsTerrain';
+import {
+  FOOTPRINT, footprintStaticDeflection, heightAt, heightQ, HQ, makeFootprintContact, makeFootprintQuery, sampleFootprint, type FootprintContact,
+} from './physicsTerrain';
 import { TireState, type TireParams } from './physicsTire';
 import { DEFAULT_SPEC, type VehicleSpec } from './VehicleSpec';
 
@@ -165,6 +167,12 @@ export class VehiclePhysics {
   private readonly kRow: number;
   private readonly staticLoad: number;
   private readonly pv = new Float64Array(6);
+  /** substep length (s) for wheelSubstep() */
+  private hSub = 1 / PHYSICS_HZ;
+  /** wheel spin angular momentum (world) summed by wheelSubstep() */
+  private readonly spinL = new Float64Array(3);
+  /** footprint query (inputs of sampleFootprint), reused */
+  private readonly fq = makeFootprintQuery();
   private steerAngle = 0;
   /** substeps used by the last step() */
   private substeps = 10;
@@ -488,7 +496,6 @@ export class VehiclePhysics {
 
   private substep(h: number, H: Float32Array): void {
     const sp = this.spec;
-    const sus = sp.suspension;
     const b = this.body;
     b.updateFrame();
     b.clearForces();
@@ -497,7 +504,6 @@ export class VehiclePhysics {
     const pos = b.pos;
     const v = b.vel;
     const w = b.angVel;
-    const r = sp.wheelRadius;
 
     b.addForce(0, -sp.mass * GRAVITY, 0);
     const speed = Math.sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
@@ -530,231 +536,12 @@ export class VehiclePhysics {
     // airborne = no wheel touched the ground in the previous substep
     this.drivetrain.computeTorques(this.omegas, !grounded);
 
-    let Lx = 0, Ly = 0, Lz = 0; // wheel spin angular momentum (world)
-    const kRowBase = this.kRow;
-    const WW = this.collisions.wheelW;
-
-    for (let i = 0; i < 4; i++) {
-      const ws = this.ws[i];
-      const wsp = sp.wheels[i];
-      const m = wsp.mount;
-      const Mx = pos.x + R[0] * m[0] + R[1] * m[1] + R[2] * m[2];
-      const My = pos.y + R[3] * m[0] + R[4] * m[1] + R[5] * m[2];
-      const Mz = pos.z + R[6] * m[0] + R[7] * m[1] + R[8] * m[2];
-      const ext = sus.restLength - ws.c;
-      const Cx = Mx - ux * ext, Cy = My - uy * ext, Cz = Mz - uz * ext;
-      WW[i * 4] = Cx;
-      WW[i * 4 + 1] = Cy;
-      WW[i * 4 + 2] = Cz;
-      WW[i * 4 + 3] = r;
-      const sd = Math.sin(ws.steer), cd = Math.cos(ws.steer);
-      // wheel rolling direction (chassis (sin d, 0, -cos d)) and axle (cos d, 0, sin d)
-      const fwx = R[0] * sd - R[2] * cd, fwy = R[3] * sd - R[5] * cd, fwz = R[6] * sd - R[8] * cd;
-      const awx = R[0] * cd + R[2] * sd, awy = R[3] * cd + R[5] * sd, awz = R[6] * cd + R[8] * sd;
-      // wheel centre velocity (rigid point + suspension stroke)
-      const rcx = Cx - pos.x, rcy = Cy - pos.y, rcz = Cz - pos.z;
-      const vCx = v.x + w.y * rcz - w.z * rcy + ux * ws.cv;
-      const vCy = v.y + w.z * rcx - w.x * rcz + uy * ws.cv;
-      const vCz = v.z + w.x * rcy - w.y * rcx + uz * ws.cv;
-
-      let contact = false;
-      let Fz = 0, Fx = 0;
-      let Gx = 0, Gy = 0, Gz = 0;
-      let Px = 0, Py = 0, Pz = 0;
-      const fp = ws.fp;
-      if (uy > 0.15) {
-        const kRow = kRowBase * (1 - 0.45 * ws.soft);
-        // sideways speed of the tyre across the ground (along its axle): a tyre sliding or running at a big slip
-        // angle cuts / bulldozes the soft rut walls (its own fresh track included) at that rate instead of riding them
-        const vSide = vCx * awx + vCy * awy + vCz * awz;
-        sampleFootprint(H, Cx, Cy, Cz, ux, uy, uz, fwx, fwy, fwz, awx, awy, awz, r, sp.wheelWidth, kRow, sp.tire.radialProgressive, sp.tire.crown, fp, wallHold(vSide));
-        contact = fp.count > 0;
-      } else fp.count = 0;
-      const tire = ws.tire;
-      if (contact) {
-        const nx = fp.nx, ny = fp.ny, nz = fp.nz;
-        const vn = vCx * nx + vCy * ny + vCz * nz;
-        const springF = Math.sqrt(fp.fx * fp.fx + fp.fy * fp.fy + fp.fz * fp.fz);
-        const ramp = springF < 3 ? springF / 3 : 1;
-        const cT = sp.tire.radialDamping * (1 + 1.2 * ws.soft);
-        Fz = springF - cT * vn * ramp;
-        if (Fz < 0) Fz = 0;
-        else if (Fz > 900) Fz = 900;
-        if (!ws.wasContact && -vn > ws.touchdown) ws.touchdown = -vn;
-        // tangent basis on the contact plane
-        const dot = fwx * nx + fwy * ny + fwz * nz;
-        let tfx = fwx - nx * dot, tfy = fwy - ny * dot, tfz = fwz - nz * dot;
-        const tl = Math.sqrt(tfx * tfx + tfy * tfy + tfz * tfz) || 1;
-        tfx /= tl;
-        tfy /= tl;
-        tfz /= tl;
-        // right = tf x n
-        const trx = tfy * nz - tfz * ny, try_ = tfz * nx - tfx * nz, trz = tfx * ny - tfy * nx;
-        Px = fp.px;
-        Py = fp.py;
-        Pz = fp.pz;
-        const rpx = Px - pos.x, rpy = Py - pos.y, rpz = Pz - pos.z;
-        const vPx = v.x + w.y * rpz - w.z * rpy + ux * ws.cv;
-        const vPy = v.y + w.z * rpx - w.x * rpz + uy * ws.cv;
-        const vPz = v.z + w.x * rpy - w.y * rpx + uz * ws.cv;
-        const vLong = vPx * tfx + vPy * tfy + vPz * tfz;
-        const vLat = vPx * trx + vPy * try_ + vPz * trz;
-        const lf = clamp(1 - sp.tire.loadSensitivity * (Fz / this.staticLoad - 1), 0.62, 1.15);
-        tire.update(this.tireParams, vLong, vLat, ws.omega, Fz, ws.mu * lf, ws.slide, h);
-        Fx = tire.fx;
-        let Fy = tire.fy;
-        // slip-sinkage: a spinning tyre digs a trench; its walls and the knobs keep biting sideways although the
-        // wheelspin has used up the friction ellipse (keeps power slides from turning into pirouettes on turf)
-        const tg = sp.tire.trenchGrip * ws.dig;
-        if (tg > 0) {
-          const vAbs = vLong > 1 ? vLong : vLong < -1 ? -vLong : 1;
-          const wr = ws.omega * r;
-          // tread surface speed in excess of the ground speed (wheelspin either way; a locked wheel skids instead)
-          const excess = wr * vLong >= 0 ? Math.abs(wr) - Math.abs(vLong) : Math.abs(wr);
-          let k = (excess / vAbs - sp.tire.trenchSlip) * 1.5;
-          if (k > 0) {
-            if (k > 1) k = 1;
-            let lat = vLat * 4;
-            if (lat > 1) lat = 1;
-            else if (lat < -1) lat = -1;
-            Fy -= tg * k * lat * Fz;
-          }
-        }
-        Gx = nx * Fz + tfx * Fx + trx * Fy;
-        Gy = ny * Fz + tfy * Fx + try_ * Fy;
-        Gz = nz * Fz + tfz * Fx + trz * Fy;
-        // bore (spin-slip) torque: the contact patch resists twisting about the normal. A rolling tyre keeps
-        // renewing its patch, so the twist (turn slip) fades with rolling speed: it matters when pivoting /
-        // pirouetting, and is negligible in normal cornering.
-        const spinN = w.x * nx + w.y * ny + w.z * nz;
-        if (spinN > 0.05 || spinN < -0.05) {
-          const a = sp.tire.boreRadius;
-          const x = (spinN * a) / (0.08 + 0.12 * Math.abs(vLong));
-          const sat = x > 1 ? 1 : x < -1 ? -1 : x;
-          const Mb = -ws.mu * Fz * a * sat;
-          b.addTorque(nx * Mb, ny * Mb, nz * Mb);
-        }
-        // wading through the puddle / ploughing through mud
-        const wade = ws.water + ws.mud;
-        if (wade > 0.002) {
-          const vh = Math.sqrt(vPx * vPx + vPz * vPz);
-          if (vh > 0.05) {
-            const fw = (sp.waterDrag * wade * vh * vh + 2 * wade * vh) / vh;
-            Gx -= fw * vPx;
-            Gz -= fw * vPz;
-          }
-        }
-        ws.vLong = vLong;
-        ws.vLat = vLat;
-        ws.slipSpeed = Math.sqrt((ws.omega * r - vLong) ** 2 + vLat * vLat);
-        ws.fx = Fx;
-        ws.fy = Fy;
-        ws.rutLat = (nx * R[0] + ny * R[3] + nz * R[6]) * Fz;
-        ws.px = Px;
-        ws.py = Py;
-        ws.pz = Pz;
-        ws.nx = nx;
-        ws.ny = ny;
-        ws.nz = nz;
-        const hl = Math.sqrt(tfx * tfx + tfz * tfz);
-        if (hl > 0.1) {
-          ws.fwdX = tfx / hl;
-          ws.fwdZ = tfz / hl;
-        }
-        // tick aggregates for the ground
-        if (ws.aggN === 0) {
-          ws.firstX = Px;
-          ws.firstZ = Pz;
-        }
-        ws.aggN++;
-        ws.aggLoad += Fz;
-        ws.aggSlipLong += ws.omega * r - vLong;
-        ws.aggSlipLat += vLat;
-        ws.aggSpeed += Math.sqrt(vLong * vLong + vLat * vLat);
-        ws.lastX = Px;
-        ws.lastZ = Pz;
-      } else {
-        tire.relax(h);
-        ws.fx = ws.fy = ws.rutLat = 0;
-        ws.slipSpeed = 0;
-      }
-      ws.contact = contact;
-      ws.wasContact = contact;
-      ws.load = Fz;
-
-      // ---- wheel spin ----
-      const I = this.wheelI;
-      const Td = this.drivetrain.wheelTorque[i];
-      const wFree = ws.omega + (h / I) * (Td - Fx * r);
-      const capB = this.drivetrain.brakeCapacity[i];
-      const capR = contact ? ws.rr * Fz * r : 0.002;
-      const cap = capB + capR;
-      const stop = (cap * h) / I;
-      let wNew: number;
-      if (wFree > stop) wNew = wFree - stop;
-      else if (wFree < -stop) wNew = wFree + stop;
-      else wNew = 0;
-      const Tapplied = ((wFree - wNew) * I) / h;
-      const Tbrake = cap > 0 ? (Tapplied * capB) / cap : 0;
-      ws.omega = wNew;
-      ws.spin += wNew * h;
-      ws.driveT = Td;
-      ws.brakeT = Tbrake;
-      // reaction of the wheel's spin acceleration on the chassis (tyre force is applied at the patch, so this
-      // is what remains: throttle / brake pitch the car in the air). The reflected motor rotor spins about its
-      // own axis 1/gearRatio as fast, so only the wheel's own inertia share counts here and for the gyro term.
-      const react = (Td - Tbrake - Fx * r) * this.wheelOwnFrac;
-      b.addTorque(awx * react, awy * react, awz * react);
-      const Ls = -sp.wheelInertia * wNew;
-      Lx += Ls * awx;
-      Ly += Ls * awy;
-      Lz += Ls * awz;
-
-      // ---- suspension (wheel vertical DOF along the chassis up axis) ----
-      const gU = Gx * ux + Gy * uy + Gz * uz;
-      const c = ws.c;
-      const cv = ws.cv;
-      let Fs = sus.preload + sus.spring * c;
-      const bs0 = sus.travel - sus.bumpStopLength;
-      if (c > bs0) {
-        const x = c - bs0;
-        Fs += sus.bumpStopRate * x * (1 + (2 * x) / sus.bumpStopLength);
-      }
-      Fs += this.damper(cv);
-      // anti-roll bar: compression difference to the other wheel of the axle (start-of-substep values)
-      Fs += (wsp.front ? sus.antiRollFront : sus.antiRollRear) * (c - this.comp0[i ^ 1]);
-      const mu_ = sus.unsprungMass;
-      let cvN = cv + ((gU - Fs) / mu_) * h;
-      let cN = c + cvN * h;
-      let Fax = Fs;
-      let J = 0;
-      if (cN <= 0) {
-        cN = 0;
-        if (cvN < 0) {
-          J = mu_ * cvN;
-          cvN = 0;
-        }
-        if (gU < Fs) Fax = gU;
-      } else if (cN >= sus.travel) {
-        cN = sus.travel;
-        if (cvN > 0) {
-          J = mu_ * cvN;
-          if (cvN > ws.bottomOut) ws.bottomOut = cvN;
-          cvN = 0;
-        }
-        if (gU > Fs) Fax = gU;
-      }
-      ws.c = cN;
-      ws.cv = cvN;
-      b.addForceAt(ux * Fax, uy * Fax, uz * Fax, Mx, My, Mz);
-      if (J !== 0) b.applyImpulse(ux * J, uy * J, uz * J, Mx - pos.x, My - pos.y, Mz - pos.z);
-      if (contact) {
-        // in-plane part of the ground force goes through the linkage at the roll centre
-        const gpx = Gx - ux * gU, gpy = Gy - uy * gU, gpz = Gz - uz * gU;
-        const rc = wsp.front ? sus.rollCenterFront : sus.rollCenterRear;
-        b.addForceAt(gpx, gpy, gpz, Px + ux * rc, Py + uy * rc, Pz + uz * rc);
-      }
-    }
+    // the wheels: own method (a size the JIT optimises whole; no double crosses a call boundary, see physicsTerrain HQ)
+    this.hSub = h;
+    const L = this.spinL;
+    L[0] = L[1] = L[2] = 0;
+    for (let i = 0; i < 4; i++) this.wheelSubstep(i, H);
+    let Lx = L[0], Ly = L[1], Lz = L[2]; // wheel spin angular momentum (world)
     // gyroscopic reaction of the spinning wheels: chassis feels -(w x L). The ground-contact compromise
     // (wheelGyroScale < 1, see VehicleSpec) is not needed in the air: there the full, physical gyro steadies the
     // car's roll / yaw over jumps.
@@ -778,15 +565,291 @@ export class VehiclePhysics {
       this.recordContacts(n);
     } else this.pv.fill(0);
     const pv = this.pv;
-    b.integratePose(h, v.x + pv[0], v.y + pv[1], v.z + pv[2], w.x + pv[3], w.y + pv[4], w.z + pv[5]);
+    b.integratePosePseudo(h, pv);
   }
 
-  /** Oil damper: linear (bleed) + quadratic (piston orifice) term, separate bump / rebound. cv > 0 = bump. */
-  private damper(cv: number): number {
-    const s = this.spec.suspension;
-    return cv > 0
-      ? s.damperBump * cv + s.damperQuadBump * cv * cv
-      : s.damperRebound * cv - s.damperQuadRebound * cv * cv;
+  /** One wheel for one substep (h = this.hSub): footprint contact, tyre forces, wheel spin, suspension. */
+  private wheelSubstep(i: number, H: Float32Array): void {
+    const sp = this.spec;
+    const sus = sp.suspension;
+    const b = this.body;
+    const R = b.R;
+    const ux = R[1], uy = R[4], uz = R[7];
+    const pos = b.pos;
+    const v = b.vel;
+    const w = b.angVel;
+    const r = sp.wheelRadius;
+    const h = this.hSub;
+    const WW = this.collisions.wheelW;
+    const ws = this.ws[i];
+    const wsp = sp.wheels[i];
+    const m = wsp.mount;
+    const Mx = pos.x + R[0] * m[0] + R[1] * m[1] + R[2] * m[2];
+    const My = pos.y + R[3] * m[0] + R[4] * m[1] + R[5] * m[2];
+    const Mz = pos.z + R[6] * m[0] + R[7] * m[1] + R[8] * m[2];
+    const ext = sus.restLength - ws.c;
+    const Cx = Mx - ux * ext, Cy = My - uy * ext, Cz = Mz - uz * ext;
+    WW[i * 4] = Cx;
+    WW[i * 4 + 1] = Cy;
+    WW[i * 4 + 2] = Cz;
+    WW[i * 4 + 3] = r;
+    const sd = Math.sin(ws.steer), cd = Math.cos(ws.steer);
+    // wheel rolling direction (chassis (sin d, 0, -cos d)) and axle (cos d, 0, sin d)
+    const fwx = R[0] * sd - R[2] * cd, fwy = R[3] * sd - R[5] * cd, fwz = R[6] * sd - R[8] * cd;
+    const awx = R[0] * cd + R[2] * sd, awy = R[3] * cd + R[5] * sd, awz = R[6] * cd + R[8] * sd;
+    // wheel centre velocity (rigid point + suspension stroke)
+    const rcx = Cx - pos.x, rcy = Cy - pos.y, rcz = Cz - pos.z;
+    const vCx = v.x + w.y * rcz - w.z * rcy + ux * ws.cv;
+    const vCy = v.y + w.z * rcx - w.x * rcz + uy * ws.cv;
+    const vCz = v.z + w.x * rcy - w.y * rcx + uz * ws.cv;
+
+    let contact = false;
+    let Fz = 0, Fx = 0;
+    let Gx = 0, Gy = 0, Gz = 0;
+    let Px = 0, Py = 0, Pz = 0;
+    const fp = ws.fp;
+    if (uy > 0.15) {
+      // sideways speed of the tyre across the ground (along its axle): a tyre sliding or running at a big slip
+      // angle cuts / bulldozes the soft rut walls (its own fresh track included) at that rate instead of riding them
+      const vSide = (vCx * awx + vCy * awy + vCz * awz) / FOOTPRINT.slideFade;
+      const q = this.fq;
+      q.cx = Cx;
+      q.cy = Cy;
+      q.cz = Cz;
+      q.ux = ux;
+      q.uy = uy;
+      q.uz = uz;
+      q.fx = fwx;
+      q.fy = fwy;
+      q.fz = fwz;
+      q.ax = awx;
+      q.ay = awy;
+      q.az = awz;
+      q.radius = r;
+      q.width = sp.wheelWidth;
+      q.kRow = this.kRow * (1 - 0.45 * ws.soft);
+      q.prog = sp.tire.radialProgressive;
+      q.crown = sp.tire.crown;
+      q.hold = 1 / (1 + vSide * vSide); // wallHold()
+      sampleFootprint(H, q, fp);
+      contact = fp.count > 0;
+    } else fp.count = 0;
+    const tire = ws.tire;
+    if (contact) {
+      const nx = fp.nx, ny = fp.ny, nz = fp.nz;
+      const vn = vCx * nx + vCy * ny + vCz * nz;
+      const springF = Math.sqrt(fp.fx * fp.fx + fp.fy * fp.fy + fp.fz * fp.fz);
+      const ramp = springF < 3 ? springF / 3 : 1;
+      const cT = sp.tire.radialDamping * (1 + 1.2 * ws.soft);
+      Fz = springF - cT * vn * ramp;
+      if (Fz < 0) Fz = 0;
+      else if (Fz > 900) Fz = 900;
+      if (!ws.wasContact && -vn > ws.touchdown) ws.touchdown = -vn;
+      // tangent basis on the contact plane
+      const dot = fwx * nx + fwy * ny + fwz * nz;
+      let tfx = fwx - nx * dot, tfy = fwy - ny * dot, tfz = fwz - nz * dot;
+      const tl = Math.sqrt(tfx * tfx + tfy * tfy + tfz * tfz) || 1;
+      tfx /= tl;
+      tfy /= tl;
+      tfz /= tl;
+      // right = tf x n
+      const trx = tfy * nz - tfz * ny, try_ = tfz * nx - tfx * nz, trz = tfx * ny - tfy * nx;
+      Px = fp.px;
+      Py = fp.py;
+      Pz = fp.pz;
+      const rpx = Px - pos.x, rpy = Py - pos.y, rpz = Pz - pos.z;
+      const vPx = v.x + w.y * rpz - w.z * rpy + ux * ws.cv;
+      const vPy = v.y + w.z * rpx - w.x * rpz + uy * ws.cv;
+      const vPz = v.z + w.x * rpy - w.y * rpx + uz * ws.cv;
+      const vLong = vPx * tfx + vPy * tfy + vPz * tfz;
+      const vLat = vPx * trx + vPy * try_ + vPz * trz;
+      let lf = 1 - sp.tire.loadSensitivity * (Fz / this.staticLoad - 1);
+      lf = lf < 0.62 ? 0.62 : lf > 1.15 ? 1.15 : lf;
+      tire.vLong = vLong;
+      tire.vLat = vLat;
+      tire.omega = ws.omega;
+      tire.load = Fz;
+      tire.mu = ws.mu * lf;
+      tire.slide = ws.slide;
+      tire.h = h;
+      tire.update(this.tireParams);
+      Fx = tire.fx;
+      let Fy = tire.fy;
+      // slip-sinkage: a spinning tyre digs a trench; its walls and the knobs keep biting sideways although the
+      // wheelspin has used up the friction ellipse (keeps power slides from turning into pirouettes on turf)
+      const tg = sp.tire.trenchGrip * ws.dig;
+      if (tg > 0) {
+        const vAbs = vLong > 1 ? vLong : vLong < -1 ? -vLong : 1;
+        const wr = ws.omega * r;
+        // tread surface speed in excess of the ground speed (wheelspin either way; a locked wheel skids instead)
+        const excess = wr * vLong >= 0 ? Math.abs(wr) - Math.abs(vLong) : Math.abs(wr);
+        let k = (excess / vAbs - sp.tire.trenchSlip) * 1.5;
+        if (k > 0) {
+          if (k > 1) k = 1;
+          let lat = vLat * 4;
+          if (lat > 1) lat = 1;
+          else if (lat < -1) lat = -1;
+          Fy -= tg * k * lat * Fz;
+        }
+      }
+      Gx = nx * Fz + tfx * Fx + trx * Fy;
+      Gy = ny * Fz + tfy * Fx + try_ * Fy;
+      Gz = nz * Fz + tfz * Fx + trz * Fy;
+      // bore (spin-slip) torque: the contact patch resists twisting about the normal. A rolling tyre keeps
+      // renewing its patch, so the twist (turn slip) fades with rolling speed: it matters when pivoting /
+      // pirouetting, and is negligible in normal cornering.
+      const spinN = w.x * nx + w.y * ny + w.z * nz;
+      if (spinN > 0.05 || spinN < -0.05) {
+        const a = sp.tire.boreRadius;
+        const x = (spinN * a) / (0.08 + 0.12 * Math.abs(vLong));
+        const sat = x > 1 ? 1 : x < -1 ? -1 : x;
+        const Mb = -ws.mu * Fz * a * sat;
+        // (RigidBody accumulators written inline in this method: no double crosses a call boundary)
+        b.tx += nx * Mb;
+        b.ty += ny * Mb;
+        b.tz += nz * Mb;
+      }
+      // wading through the puddle / ploughing through mud
+      const wade = ws.water + ws.mud;
+      if (wade > 0.002) {
+        const vh = Math.sqrt(vPx * vPx + vPz * vPz);
+        if (vh > 0.05) {
+          const fw = (sp.waterDrag * wade * vh * vh + 2 * wade * vh) / vh;
+          Gx -= fw * vPx;
+          Gz -= fw * vPz;
+        }
+      }
+      ws.vLong = vLong;
+      ws.vLat = vLat;
+      ws.slipSpeed = Math.sqrt((ws.omega * r - vLong) ** 2 + vLat * vLat);
+      ws.fx = Fx;
+      ws.fy = Fy;
+      ws.rutLat = (nx * R[0] + ny * R[3] + nz * R[6]) * Fz;
+      ws.px = Px;
+      ws.py = Py;
+      ws.pz = Pz;
+      ws.nx = nx;
+      ws.ny = ny;
+      ws.nz = nz;
+      const hl = Math.sqrt(tfx * tfx + tfz * tfz);
+      if (hl > 0.1) {
+        ws.fwdX = tfx / hl;
+        ws.fwdZ = tfz / hl;
+      }
+      // tick aggregates for the ground
+      if (ws.aggN === 0) {
+        ws.firstX = Px;
+        ws.firstZ = Pz;
+      }
+      ws.aggN++;
+      ws.aggLoad += Fz;
+      ws.aggSlipLong += ws.omega * r - vLong;
+      ws.aggSlipLat += vLat;
+      ws.aggSpeed += Math.sqrt(vLong * vLong + vLat * vLat);
+      ws.lastX = Px;
+      ws.lastZ = Pz;
+    } else {
+      tire.relax(h);
+      ws.fx = ws.fy = ws.rutLat = 0;
+      ws.slipSpeed = 0;
+    }
+    ws.contact = contact;
+    ws.wasContact = contact;
+    ws.load = Fz;
+
+    // ---- wheel spin ----
+    const I = this.wheelI;
+    const Td = this.drivetrain.wheelTorque[i];
+    const wFree = ws.omega + (h / I) * (Td - Fx * r);
+    const capB = this.drivetrain.brakeCapacity[i];
+    const capR = contact ? ws.rr * Fz * r : 0.002;
+    const cap = capB + capR;
+    const stop = (cap * h) / I;
+    let wNew: number;
+    if (wFree > stop) wNew = wFree - stop;
+    else if (wFree < -stop) wNew = wFree + stop;
+    else wNew = 0;
+    const Tapplied = ((wFree - wNew) * I) / h;
+    const Tbrake = cap > 0 ? (Tapplied * capB) / cap : 0;
+    ws.omega = wNew;
+    ws.spin += wNew * h;
+    ws.driveT = Td;
+    ws.brakeT = Tbrake;
+    // reaction of the wheel's spin acceleration on the chassis (tyre force is applied at the patch, so this
+    // is what remains: throttle / brake pitch the car in the air). The reflected motor rotor spins about its
+    // own axis 1/gearRatio as fast, so only the wheel's own inertia share counts here and for the gyro term.
+    const react = (Td - Tbrake - Fx * r) * this.wheelOwnFrac;
+    b.tx += awx * react;
+    b.ty += awy * react;
+    b.tz += awz * react;
+    const Ls = -sp.wheelInertia * wNew;
+    const L = this.spinL;
+    L[0] += Ls * awx;
+    L[1] += Ls * awy;
+    L[2] += Ls * awz;
+
+    // ---- suspension (wheel vertical DOF along the chassis up axis) ----
+    const gU = Gx * ux + Gy * uy + Gz * uz;
+    const c = ws.c;
+    const cv = ws.cv;
+    let Fs = sus.preload + sus.spring * c;
+    const bs0 = sus.travel - sus.bumpStopLength;
+    if (c > bs0) {
+      const x = c - bs0;
+      Fs += sus.bumpStopRate * x * (1 + (2 * x) / sus.bumpStopLength);
+    }
+    // oil damper: linear (bleed) + quadratic (piston orifice) term, separate bump / rebound (cv > 0 = bump)
+    Fs += cv > 0 ? sus.damperBump * cv + sus.damperQuadBump * cv * cv : sus.damperRebound * cv - sus.damperQuadRebound * cv * cv;
+    // anti-roll bar: compression difference to the other wheel of the axle (start-of-substep values)
+    Fs += (wsp.front ? sus.antiRollFront : sus.antiRollRear) * (c - this.comp0[i ^ 1]);
+    const mu_ = sus.unsprungMass;
+    let cvN = cv + ((gU - Fs) / mu_) * h;
+    let cN = c + cvN * h;
+    let Fax = Fs;
+    let J = 0;
+    if (cN <= 0) {
+      cN = 0;
+      if (cvN < 0) {
+        J = mu_ * cvN;
+        cvN = 0;
+      }
+      if (gU < Fs) Fax = gU;
+    } else if (cN >= sus.travel) {
+      cN = sus.travel;
+      if (cvN > 0) {
+        J = mu_ * cvN;
+        if (cvN > ws.bottomOut) ws.bottomOut = cvN;
+        cvN = 0;
+      }
+      if (gU > Fs) Fax = gU;
+    }
+    ws.c = cN;
+    ws.cv = cvN;
+    {
+      // b.addForceAt(u * Fax, M)
+      const sfx = ux * Fax, sfy = uy * Fax, sfz = uz * Fax;
+      b.fx += sfx;
+      b.fy += sfy;
+      b.fz += sfz;
+      const rx = Mx - pos.x, ry = My - pos.y, rz = Mz - pos.z;
+      b.tx += ry * sfz - rz * sfy;
+      b.ty += rz * sfx - rx * sfz;
+      b.tz += rx * sfy - ry * sfx;
+    }
+    if (J !== 0) b.applyImpulse(ux * J, uy * J, uz * J, Mx - pos.x, My - pos.y, Mz - pos.z);
+    if (contact) {
+      // in-plane part of the ground force goes through the linkage at the roll centre
+      const gpx = Gx - ux * gU, gpy = Gy - uy * gU, gpz = Gz - uz * gU;
+      const rc = wsp.front ? sus.rollCenterFront : sus.rollCenterRear;
+      // b.addForceAt(gp, P + u * rc)
+      b.fx += gpx;
+      b.fy += gpy;
+      b.fz += gpz;
+      const rx = Px + ux * rc - pos.x, ry = Py + uy * rc - pos.y, rz = Pz + uz * rc - pos.z;
+      b.tx += ry * gpz - rz * gpy;
+      b.ty += rz * gpx - rx * gpz;
+      b.tz += rx * gpy - ry * gpx;
+    }
   }
 
   private bushForces(): void {
@@ -1048,15 +1111,18 @@ export class VehiclePhysics {
 
   private checkFinite(): boolean {
     const b = this.body;
-    const ok = (x: number) => Number.isFinite(x);
-    if (!ok(b.pos.x) || !ok(b.pos.y) || !ok(b.pos.z)) return false;
-    if (!ok(b.vel.x) || !ok(b.vel.y) || !ok(b.vel.z)) return false;
-    if (!ok(b.angVel.x) || !ok(b.angVel.y) || !ok(b.angVel.z)) return false;
-    if (!ok(b.quat.x) || !ok(b.quat.y) || !ok(b.quat.z) || !ok(b.quat.w)) return false;
-    for (const w of this.ws) if (!ok(w.c) || !ok(w.cv) || !ok(w.omega) || !ok(w.tire.zx) || !ok(w.tire.zy)) return false;
+    // a sum is finite only if every term is (NaN / Infinity propagate); no closure, no boxed arguments
+    if (!Number.isFinite(b.pos.x + b.pos.y + b.pos.z + b.vel.x + b.vel.y + b.vel.z)) return false;
+    if (!Number.isFinite(b.angVel.x + b.angVel.y + b.angVel.z + b.quat.x + b.quat.y + b.quat.z + b.quat.w)) return false;
+    for (const w of this.ws) if (!Number.isFinite(w.c + w.cv + w.omega + w.tire.zx + w.tire.zy)) return false;
     // safety net: fell through the world or exploded
-    if (b.vel.lengthSq() > 60 * 60 || b.angVel.lengthSq() > 200 * 200) return false;
-    if (b.pos.y < heightAt(this.ground.height, b.pos.x, b.pos.z) - 0.5) return false;
+    const v = b.vel, w = b.angVel;
+    if (v.x * v.x + v.y * v.y + v.z * v.z > 60 * 60 || w.x * w.x + w.y * w.y + w.z * w.z > 200 * 200) return false;
+    HQ[0] = b.pos.x;
+    HQ[1] = b.pos.z;
+    HQ[2] = 0;
+    heightQ(this.ground.height);
+    if (b.pos.y < HQ[3] - 0.5) return false;
     return true;
   }
 
