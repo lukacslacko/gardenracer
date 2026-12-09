@@ -164,7 +164,7 @@ export class FollowSolver {
     this.clip += (target - this.clip) * damp(target < this.clip ? (bush ? 16 : 7) : 2, dt);
     const k = Math.min(1, this.clip);
     // pulled in closer than the minimum boom: rise, looking down on the car (the lens never sits in the bodywork)
-    const rise = Math.max(0, o.minDist - k * len) * 0.9;
+    const rise = Math.max(0, Math.min(o.minDist, len) - k * len) * 0.9;
     const cx = pivot.x + lx * k;
     const cy = pivot.y + ly * k + rise;
     const cz = pivot.z + lz * k;
