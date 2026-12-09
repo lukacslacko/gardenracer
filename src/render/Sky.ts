@@ -334,6 +334,40 @@ vec3 starField(vec3 d, float pixAng) {
   return col * mag * core * tw;
 }
 
+// soft disk (1 inside, 0 outside) with an elliptical footprint, for the lunar maria
+float m_blob(vec2 q, vec2 c, vec2 r) {
+  vec2 e = (q - c) / r;
+  return 1.0 - smoothstep(0.25, 1.0, dot(e, e));
+}
+// albedo of the lunar near side as seen from the northern hemisphere (disk coordinates: x right, y up, radius 1):
+// the dark basins of the "man in the moon" (noise-warped so their shores are ragged and they run into each other),
+// mottled highlands, bright ray craters
+float moonAlbedo(vec2 q) {
+  vec2 w = vec2(textureLod(uNoise, q * 0.55 + vec2(0.71, 0.13), 0.0).g, textureLod(uNoise, q * 0.55 + vec2(0.29, 0.83), 0.0).b) - 0.5;
+  vec2 p = q + w * 0.3;
+  float m = 0.0;
+  m += m_blob(p, vec2(-0.34, 0.40), vec2(0.40, 0.35));  // Imbrium
+  m += m_blob(p, vec2(0.14, 0.38), vec2(0.25, 0.24));   // Serenitatis
+  m += m_blob(p, vec2(0.32, 0.06), vec2(0.32, 0.26));   // Tranquillitatis
+  m += m_blob(p, vec2(0.72, 0.30), vec2(0.15, 0.13));   // Crisium
+  m += m_blob(p, vec2(0.54, -0.24), vec2(0.17, 0.24));  // Fecunditatis
+  m += m_blob(p, vec2(0.29, -0.27), vec2(0.13, 0.12));  // Nectaris
+  m += m_blob(p, vec2(-0.62, 0.0), vec2(0.35, 0.61));   // Procellarum
+  m += m_blob(p, vec2(-0.22, -0.34), vec2(0.26, 0.19)); // Nubium / Cognitum
+  m += m_blob(p, vec2(-0.50, -0.45), vec2(0.13, 0.12)); // Humorum
+  m += m_blob(p, vec2(-0.05, 0.76), vec2(0.54, 0.11));  // Frigoris
+  m += m_blob(p, vec2(-0.02, 0.15), vec2(0.18, 0.14));  // Vaporum / Medii
+  float n1 = textureLod(uNoise, q * 0.8 + vec2(0.31, 0.57), 0.0).r;
+  float n2 = textureLod(uNoise, q * 1.7 + vec2(0.11, 0.23), 0.0).a;
+  m = clamp(m * (0.45 + 0.9 * n1), 0.0, 1.0);
+  float alb = mix(1.0, 0.52, m) * (0.82 + 0.18 * n2);
+  // Tycho and Copernicus with a hint of their ray systems
+  float ty = length(q - vec2(-0.12, -0.74));
+  float co = length(q - vec2(-0.32, 0.10));
+  alb += 0.35 * exp(-ty * ty * 900.0) + 0.08 * exp(-ty * 9.0) + 0.25 * exp(-co * co * 1400.0) + 0.05 * exp(-co * 12.0);
+  return alb;
+}
+
 vec3 milkyWay(vec3 d) {
   const vec3 N = normalize(vec3(0.35, 0.42, 0.84));
   float b = dot(d, N);
@@ -370,10 +404,9 @@ void main() {
     vec3 n = vec3(q, sqrt(max(0.0, 1.0 - r * r)));
     vec3 L = vec3(dot(uSunDir, right), dot(uSunDir, up), -dot(uSunDir, uMoonDir));
     float lit = smoothstep(-0.04, 0.12, dot(n, normalize(L)));
-    float maria = textureLod(uNoise, q * 0.21 + vec2(0.31, 0.57), 0.0).r;
-    float crater = textureLod(uNoise, q * 0.9 + vec2(0.11, 0.23), 0.0).a;
-    float alb = mix(0.55, 1.0, smoothstep(0.35, 0.65, maria)) * (0.85 + 0.15 * crater);
-    vec3 moonCol = uMoonDisk * (lit * alb * mix(0.8, 1.0, n.z) + 0.012);
+    // maria + ray craters, mild limb darkening (the full moon is nearly flat-lit)
+    float alb = moonAlbedo(q);
+    vec3 moonCol = uMoonDisk * (lit * alb * (1.0 - 0.3 * (1.0 - n.z)) + 0.012);
     col = mix(col, moonCol + sky * 0.25, mask * above);
   }
   // sun disk with limb darkening + tight aureole

@@ -12,12 +12,21 @@
 // full-resolution HDR buffer, and the composite/tone-map/grade run in a single pass.
 // Exposure comes from Lighting (renderer.toneMappingExposure, auto-exposure by time of day).
 // Also installs a smooth tent-filtered PCF shadow filter for all lights (ShadowFilter.ts).
+//
+// Dynamic resolution: the GPU time of every frame is measured with timer queries (EXT_disjoint_timer_query_webgl2,
+// whole animation frame: shadow maps, reflections, scene, post). While the frame rate is low (< ~54 fps) and the GPU
+// time is above `targetGpuMs`, the internal render scale of the scene / AO / bloom / shafts targets drops in 5-10 %
+// steps (down to `minRenderScale`); the final pass upscales to the full-resolution canvas (the HUD is DOM, always
+// native). It climbs back in 5 % steps when the GPU has clear headroom, with a growing wait after each climb that did
+// not hold, so it does not oscillate. Off with ?test=1 (deterministic screenshots) unless ?dynres=1; ?dynres=0
+// disables it. `renderScale`, `gpuFrameMs` and `setRenderScale()` are there for debugging.
 import * as THREE from 'three';
 import { SMAAPass } from 'three/examples/jsm/postprocessing/SMAAPass.js';
 import { FullScreenQuad } from 'three/examples/jsm/postprocessing/Pass.js';
 import { FXAAShader } from 'three/examples/jsm/shaders/FXAAShader.js';
 import type { QualitySettings } from '../core/config';
 import { smoothstep } from '../core/math';
+import { parseParams } from '../core/params';
 import { AOPass, BloomPass, FinalPass, ShaftsPass, type GradeSettings } from './PostPasses';
 import { renderEnv } from './RenderEnv';
 import { installShadowFilter } from './ShadowFilter';
@@ -29,7 +38,7 @@ export class RenderPipeline {
     bloomStrength: 0.9,
     shaftStrength: 0.3,
     aoStrength: 0.85,
-    lookPower: 1.18,
+    lookPower: 1.1,
     lookSat: 1.25,
     lookOffset: 0,
     saturation: 1.04,
@@ -48,8 +57,32 @@ export class RenderPipeline {
   shaftsEnabled: boolean;
   /** CPU time (ms) spent issuing the last frame's post chain / scene render */
   readonly timings = { scene: 0, post: 0 };
+  /** dynamic resolution on/off (see the header); needs the timer-query extension */
+  dynamicResolution: boolean;
+  /** GPU time budget (ms) per frame the dynamic resolution aims for (60 fps with some headroom) */
+  targetGpuMs = 14.5;
+  /** lowest internal render scale the dynamic resolution may use */
+  minRenderScale = 0.6;
+  /** frame interval (ms) above which the dynamic resolution considers the game too slow (~54 fps) */
+  slowFrameMs = 18.5;
 
   private readonly quality: QualitySettings;
+  private scale = 1;
+  // ---- GPU frame timing (timer queries)
+  private readonly gl: WebGL2RenderingContext;
+  private readonly timerExt: { TIME_ELAPSED_EXT: number; GPU_DISJOINT_EXT: number } | null;
+  private readonly queries: WebGLQuery[] = [];
+  private readonly queryFree: boolean[] = [];
+  /** indices of queries waiting for their result, oldest first */
+  private readonly queryPending: number[] = [];
+  private activeQuery = -1;
+  private gpuEma = -1;
+  private gpuSkip = 0;
+  /** smoothed frame interval (s) */
+  private dtEma = 1 / 60;
+  private lastScaleChange = 0;
+  private lastScaleUp = -1e9;
+  private upWait = 4000;
   private readonly sceneRT: THREE.WebGLRenderTarget;
   private readonly ldrRT: THREE.WebGLRenderTarget | null = null;
   private readonly ao: AOPass | null = null;
@@ -81,6 +114,21 @@ export class RenderPipeline {
       alpha: false,
     });
     this.renderer = r;
+    this.gl = r.getContext() as WebGL2RenderingContext;
+    this.timerExt = this.gl.getExtension('EXT_disjoint_timer_query_webgl2') as { TIME_ELAPSED_EXT: number; GPU_DISJOINT_EXT: number } | null;
+    if (this.timerExt) {
+      for (let i = 0; i < 4; i++) {
+        const q = this.gl.createQuery();
+        if (!q) break;
+        this.queries.push(q);
+        this.queryFree.push(true);
+      }
+    }
+    const search = typeof location !== 'undefined' ? location.search : '';
+    const dynres = new URLSearchParams(search).get('dynres');
+    this.dynamicResolution = this.queries.length > 0 && (dynres !== null ? dynres !== '0' : !parseParams(search).test);
+    // grace period: the first seconds include shader compilation and asset baking
+    this.lastScaleChange = performance.now() + 3000;
     this.pixelRatio = Math.min(window.devicePixelRatio || 1, quality.pixelRatio);
     r.setPixelRatio(this.pixelRatio);
     r.outputColorSpace = THREE.SRGBColorSpace;
@@ -170,19 +218,49 @@ export class RenderPipeline {
     this.pixelRatio = Math.min(window.devicePixelRatio || 1, this.quality.pixelRatio);
     this.renderer.setPixelRatio(this.pixelRatio);
     this.renderer.setSize(this.width, this.height);
+    // output (canvas) resolution: final pass, post-AA
     const bw = Math.max(1, Math.floor(this.width * this.pixelRatio));
     const bh = Math.max(1, Math.floor(this.height * this.pixelRatio));
-    this.sceneRT.setSize(bw, bh);
-    this.ao?.setSize(bw, bh);
-    this.bloom?.setSize(bw, bh);
-    this.shafts?.setSize(bw, bh);
     this.ldrRT?.setSize(bw, bh);
     this.smaa?.setSize(bw, bh);
     if (this.fxaaMat) this.fxaaMat.uniforms.resolution.value.set(1 / bw, 1 / bh);
     for (const f of [this.final, this.finalAO, this.finalNoAO]) f?.material.uniforms.uResolution.value.set(bw, bh);
+    this.applyRenderScale();
   }
 
-  /** drawing-buffer size in device pixels */
+  /** internal (scene / AO / bloom / shafts) resolution = output resolution * render scale */
+  private applyRenderScale(): void {
+    const s = this.scale;
+    const iw = Math.max(1, Math.round(this.width * this.pixelRatio * s));
+    const ih = Math.max(1, Math.round(this.height * this.pixelRatio * s));
+    this.sceneRT.setSize(iw, ih);
+    this.ao?.setSize(iw, ih);
+    this.bloom?.setSize(iw, ih);
+    this.shafts?.setSize(iw, ih);
+  }
+
+  /** current internal render scale (1 = full resolution; < 1 while dynamic resolution saves GPU time) */
+  get renderScale(): number {
+    return this.scale;
+  }
+
+  /** Set the internal render scale by hand (debug / tests; dynamic resolution may change it again). */
+  setRenderScale(s: number): void {
+    const v = Math.min(1, Math.max(0.25, s));
+    if (Math.abs(v - this.scale) < 1e-3) return;
+    this.scale = v;
+    this.applyRenderScale();
+    this.lastScaleChange = performance.now();
+    this.gpuEma = -1;
+    this.gpuSkip = 8;
+  }
+
+  /** smoothed GPU time (ms) of a whole frame from timer queries; -1 when not measured (dynamic resolution off) */
+  get gpuFrameMs(): number {
+    return this.gpuEma;
+  }
+
+  /** internal scene-buffer size in device pixels (scaled by the dynamic resolution) */
   get bufferSize(): { width: number; height: number } {
     return { width: this.sceneRT.width, height: this.sceneRT.height };
   }
@@ -198,6 +276,77 @@ export class RenderPipeline {
   private beginFrame(): void {
     this.renderer.info.reset();
     this.frameBegun = true;
+    // time the whole animation frame on the GPU (ended at the end of render())
+    if (this.dynamicResolution && this.timerExt && this.activeQuery < 0) {
+      for (let i = 0; i < this.queries.length; i++) {
+        if (!this.queryFree[i]) continue;
+        this.gl.beginQuery(this.timerExt.TIME_ELAPSED_EXT, this.queries[i]);
+        this.queryFree[i] = false;
+        this.activeQuery = i;
+        break;
+      }
+    }
+  }
+
+  /** end this frame's timer query, collect finished ones and adapt the render scale */
+  private endFrameTiming(): void {
+    const ext = this.timerExt;
+    if (!ext) return;
+    const gl = this.gl;
+    if (this.activeQuery >= 0) {
+      gl.endQuery(ext.TIME_ELAPSED_EXT);
+      this.queryPending.push(this.activeQuery);
+      this.activeQuery = -1;
+    }
+    while (this.queryPending.length > 0) {
+      const idx = this.queryPending[0];
+      const q = this.queries[idx];
+      if (!gl.getQueryParameter(q, gl.QUERY_RESULT_AVAILABLE)) break;
+      const disjoint = gl.getParameter(ext.GPU_DISJOINT_EXT) as boolean;
+      const ns = gl.getQueryParameter(q, gl.QUERY_RESULT) as number;
+      this.queryPending.shift();
+      this.queryFree[idx] = true;
+      if (!disjoint && ns > 0) this.gpuSample(ns / 1e6);
+    }
+  }
+
+  private gpuSample(ms: number): void {
+    if (this.gpuSkip > 0) {
+      // frames right after a resize include the reallocation
+      this.gpuSkip--;
+      return;
+    }
+    this.gpuEma = this.gpuEma < 0 ? ms : this.gpuEma + (ms - this.gpuEma) * 0.08;
+    if (this.dynamicResolution) this.adaptScale();
+  }
+
+  /**
+   * Under ANGLE/Metal a frame's timer query measures its GPU latency: the real GPU time while the GPU keeps up, but a
+   * multiple of it once frames queue up. So the scale only drops when the frame rate is low too (and not when the CPU
+   * is the bottleneck: the GPU time is then below budget), and only climbs while the GPU clearly has headroom.
+   */
+  private adaptScale(): void {
+    const now = performance.now();
+    const since = now - this.lastScaleChange;
+    const T = this.targetGpuMs;
+    const ema = this.gpuEma;
+    const frameMs = this.dtEma * 1000;
+    if (frameMs > this.slowFrameMs && ema > T && this.scale > this.minRenderScale + 1e-3 && since > 1500) {
+      const step = frameMs > 30 ? 0.1 : 0.05;
+      const s = Math.max(this.minRenderScale, Math.round((this.scale - step) * 20) / 20);
+      // a climb that did not hold: wait longer before the next one
+      if (now - this.lastScaleUp < 8000) this.upWait = Math.min(this.upWait * 2, 64000);
+      this.setRenderScale(s);
+    } else if (this.scale < 1 && ema < T * 0.7 && since > this.upWait) {
+      // GPU cost grows at most with the pixel count (scale^2)
+      const s = Math.min(1, Math.round((this.scale + 0.05) * 20) / 20);
+      if ((ema * s * s) / (this.scale * this.scale) < T * 0.85) {
+        this.setRenderScale(s);
+        this.lastScaleUp = now;
+      }
+    } else if (since > 30000) {
+      this.upWait = 4000;
+    }
   }
 
   render(camera: THREE.Camera, dt: number, night: number): void {
@@ -205,6 +354,7 @@ export class RenderPipeline {
     if (!this.frameBegun) r.info.reset();
     this.frameBegun = false;
     this.time += dt;
+    if (dt > 0) this.dtEma += (Math.min(dt, 0.1) - this.dtEma) * 0.05;
     const t0 = performance.now();
 
     r.setRenderTarget(this.sceneRT);
@@ -289,55 +439,105 @@ export class RenderPipeline {
     const t2 = performance.now();
     this.timings.scene = t1 - t0;
     this.timings.post = t2 - t1;
+    this.endFrameTiming();
   }
 
   /**
-   * Debug: measure GPU cost (ms) of the scene render and the post chain by forcing synchronisation.
-   * Usage from the console / shot harness: __game.pipeline.profile(__game.cameraRig.camera)
+   * Debug: GPU cost (ms) of the scene render and of each post pass. Every timed loop ends with a 1-pixel draw that
+   * samples the loop's own output and is read back, so the CPU waits for exactly that work (reading the default
+   * framebuffer does not wait for off-screen passes under ANGLE/Metal, which booked the whole scene as 'post').
+   * Each figure is the best of `trials` runs (timings are noisy under load); `probe` is the sync overhead already
+   * subtracted. Usage from the console / shot harness: __game.pipeline.profile(__game.cameraRig.camera)
    */
-  profile(camera: THREE.Camera, n = 20): Record<string, number> {
+  profile(camera: THREE.Camera, n = 20, trials = 3): Record<string, number> {
     const r = this.renderer;
     const gl = r.getContext();
     const px = new Uint8Array(4);
-    const sync = () => {
-      r.setRenderTarget(null);
-      gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    const probeRT = new THREE.WebGLRenderTarget(1, 1, { depthBuffer: false, generateMipmaps: false });
+    const probeMat = new THREE.ShaderMaterial({
+      name: 'debug.profileProbe',
+      uniforms: { tSrc: { value: null } },
+      vertexShader: 'void main() { gl_Position = vec4(position.xy, 0.0, 1.0); }',
+      fragmentShader: 'uniform sampler2D tSrc; void main() { gl_FragColor = vec4(textureLod(tSrc, vec2(0.5), 0.0).rgb * 1e-3, 1.0); }',
+      depthTest: false,
+      depthWrite: false,
+      toneMapped: false,
+    });
+    const probe = new FullScreenQuad(probeMat);
+    /** a 1-px draw into another target that depends on `tex` */
+    const probeDraw = (tex: THREE.Texture) => {
+      probeMat.uniforms.tSrc.value = tex;
+      r.setRenderTarget(probeRT);
+      probe.render(r);
     };
-    const time = (fn: () => void) => {
-      fn();
-      sync();
-      const t0 = performance.now();
-      for (let i = 0; i < n; i++) fn();
-      sync();
-      return (performance.now() - t0) / n;
+    /** wait until the GPU has produced `tex` (null: the default framebuffer) */
+    const sync = (tex: THREE.Texture | null) => {
+      if (tex) {
+        probeDraw(tex);
+        r.readRenderTargetPixels(probeRT, 0, 0, 1, 1, px);
+      } else {
+        r.setRenderTarget(null);
+        gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+      }
     };
-    const round = (v: number) => Math.round(v * 100) / 100;
+    const time = (fn: () => void, output: THREE.Texture | null) => {
+      let best = Infinity;
+      const brk = output ?? this.sceneRT.texture;
+      for (let k = 0; k < Math.max(1, trials); k++) {
+        fn();
+        sync(output);
+        const t0 = performance.now();
+        for (let i = 0; i < n; i++) {
+          fn();
+          // end the render pass: a tile-based GPU (Apple) would otherwise merge identical consecutive passes into one
+          // and hidden-surface-remove all but the last full-screen quad
+          probeDraw(brk);
+        }
+        sync(output);
+        best = Math.min(best, (performance.now() - t0) / n);
+      }
+      return best;
+    };
+    const round = (v: number) => Math.round(Math.max(v, 0) * 100) / 100;
     const out: Record<string, number> = {};
-    out.scene = round(time(() => {
+    const probeCost = time(() => {}, this.sceneRT.texture);
+    const timed = (fn: () => void, output: THREE.Texture | null) => round(time(fn, output) - probeCost);
+    out.probe = round(probeCost);
+    out.scene = timed(() => {
       r.setRenderTarget(this.sceneRT);
       r.render(this.scene, camera);
-    }));
-    out.frame = round(time(() => this.render(camera, 0, renderEnv.night)));
+    }, this.sceneRT.texture);
+    out.frame = timed(() => this.render(camera, 0, renderEnv.night), null);
     const persp = (camera as THREE.PerspectiveCamera).isPerspectiveCamera ? (camera as THREE.PerspectiveCamera) : null;
-    if (this.ao && persp && this.sceneRT.depthTexture) {
+    const depth = this.sceneRT.depthTexture;
+    if (this.ao && persp && depth) {
       const ao = this.ao;
-      const depth = this.sceneRT.depthTexture;
-      out.ao = round(time(() => ao.render(r, depth, persp)));
+      out.ao = timed(() => ao.render(r, depth, persp), ao.texture);
     }
     if (this.bloom) {
       const b = this.bloom;
-      out.bloom = round(time(() => b.render(r, this.sceneRT.texture, this.sceneRT.width, this.sceneRT.height, r.toneMappingExposure)));
+      out.bloom = timed(() => b.render(r, this.sceneRT.texture, this.sceneRT.width, this.sceneRT.height, r.toneMappingExposure), b.texture);
+    }
+    if (this.shafts && depth) {
+      const s = this.shafts;
+      out.shafts = timed(() => s.render(r, this.sceneRT.texture, depth, this.sunUV, r.toneMappingExposure), s.texture);
     }
     const fin = this.ao ? (this.aoEnabled ? this.finalAO! : this.finalNoAO!) : this.final;
-    const tmp = new THREE.WebGLRenderTarget(this.sceneRT.width, this.sceneRT.height, { depthBuffer: false });
-    out.final = round(time(() => fin.render(r, tmp)));
-    out.finalToScreen = round(time(() => fin.render(r, null)));
+    const tmp = new THREE.WebGLRenderTarget(this.ldrRT?.width ?? this.sceneRT.width, this.ldrRT?.height ?? this.sceneRT.height, { depthBuffer: false });
+    out.final = timed(() => fin.render(r, tmp), tmp.texture);
+    out.finalToScreen = timed(() => fin.render(r, null), null);
     tmp.dispose();
     if (this.smaa && this.ldrRT) {
       const s = this.smaa, l = this.ldrRT;
-      out.smaa = round(time(() => s.render(r, l, l, 0, false)));
+      out.smaa = timed(() => s.render(r, l, l, 0, false), null);
     }
     out.post = round(out.frame - out.scene);
+    out.renderScale = this.scale;
+    probe.dispose();
+    probeMat.dispose();
+    probeRT.dispose();
+    // leave the screen showing a normal frame
+    this.render(camera, 0, renderEnv.night);
     return out;
   }
 }

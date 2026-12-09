@@ -46,13 +46,20 @@ export interface LightingTuning {
   hemiGain: number;
   /**
    * auto-exposure. Daylight: exposure = key * Ev^-adapt (partial adaptation, so dusk stays moody), clamped to
-   * [exposureMin, exposureMax]; blended towards `nightExposure` with the night factor.
+   * [exposureMin, exposureMax]. Night: `nightExposure` under a high moon (Ev = nightEvRef), more when the scene is
+   * darker (low moon, blue hour): nightExposure * (Ev / nightEvRef)^-nightAdapt, clamped to
+   * [nightExposure, exposureMax]. Day blends into night as the night factor goes 0 -> `nightBlendEnd`.
+   * exposureMax sits above nightExposure: in the blue hour (sun just set, moon and lamps not yet the light) the scene
+   * is lit by the twilight sky alone and the eye adapts further than at full night.
    */
   exposureKey: number;
   exposureAdapt: number;
   exposureMin: number;
   exposureMax: number;
   nightExposure: number;
+  nightEvRef: number;
+  nightAdapt: number;
+  nightBlendEnd: number;
   /** extra exposure compensation in EV stops (user / debug) */
   exposureBias: number;
   /** bloom threshold in exposed units by day (bright sky must not bloom) and at night (lamps, headlights) */
@@ -62,9 +69,16 @@ export interface LightingTuning {
   groundAlbedo: [number, number, number];
   /** albedo of the fence / hedge / tree silhouettes in the environment map */
   foliageAlbedo: [number, number, number];
-  /** fog density (FogExp2) by day / at night */
+  /** fog density (FogExp2) by day / at night, and the extra haze around sunrise / sunset (share of fogNight) */
   fogDay: number;
   fogNight: number;
+  fogGolden: number;
+  /**
+   * elevation range (degrees) over which the air inside the garden goes from fully shaded (fence, hedges, trees,
+   * houses) to fully lit by the sun / moon. Shaded air only in-scatters sky light, so the fog colour falls from the
+   * horizon radiance (the asymptote of kilometres of lit air) to the sky in-scatter.
+   */
+  fogLitElevation: [number, number];
   /** clouds */
   cloudCover: number;
   /** cloud drift (UV units per second in noise space) */
@@ -82,20 +96,26 @@ export const DEFAULT_TUNING: LightingTuning = {
   nightFloor: [0.00022, 0.0003, 0.00055],
   envGain: 1.0,
   hemiGain: 0.3,
-  // noon ~1.0, morning ~1.36, dusk ~1.95: at a low sun most of the garden is in the shade of the fence, hedges and
-  // trees, so the "camera" adapts more (0.3 left shaded dusk views murky, half the pixels < 20/255)
-  exposureKey: 1.87,
+  // noon ~1.3, morning ~1.75, dusk ~2.5, blue hour ~3.8, night 3.3: at a low sun most of the garden is in the shade
+  // of the fence, hedges and trees, so the "camera" adapts more (0.3 left shaded dusk views murky, half the pixels
+  // < 20/255). 1.87 left sunny noon dim and flat (median luma ~60/255, no highlights).
+  exposureKey: 2.4,
   exposureAdapt: 0.55,
   exposureMin: 0.3,
-  exposureMax: 2.3,
+  exposureMax: 4.2,
   nightExposure: 3.3,
+  nightEvRef: 0.21,
+  nightAdapt: 0.5,
+  nightBlendEnd: 0.5,
   exposureBias: 0,
   bloomThreshold: 3.2,
   bloomThresholdNight: 1.5,
   groundAlbedo: [0.13, 0.14, 0.085],
   foliageAlbedo: [0.07, 0.085, 0.05],
-  fogDay: 0.0055,
+  fogDay: 0.0045,
   fogNight: 0.011,
+  fogGolden: 0.3,
+  fogLitElevation: [2, 22],
   cloudCover: 0.45,
   cloudWind: [0.0016, 0.0007],
   atmosphere: { ...DEFAULT_ATMOSPHERE },
@@ -158,7 +178,21 @@ const _y = new THREE.Vector3();
 const _up = new THREE.Vector3(0, 1, 0);
 const _fwd = new THREE.Vector3();
 
+const _hz = [0, 0, 0];
+const _hzSun = [0, 0, 0];
+const _sunPart = [0, 0, 0];
+
 const lum = (r: number, g: number, b: number) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
+
+/** horizon radiance seen in a view direction: azimuth mean blended with the two nearest sectors (55 % directional) */
+function horizonInView(h: Float32Array, i0: number, i1: number, t: number, out: number[]): void {
+  const k = 0.55;
+  for (let c = 0; c < 3; c++) {
+    let m = 0;
+    for (let i = 0; i < AZ_N; i++) m += h[i * 3 + c];
+    out[c] = ((1 - k) * m) / AZ_N + k * (h[i0 * 3 + c] * (1 - t) + h[i1 * 3 + c] * t);
+  }
+}
 
 export class Lighting {
   /** the single directional light: sun by day, moon by night (never removed — see ARCHITECTURE.md) */
@@ -199,8 +233,14 @@ export class Lighting {
   private curExposure = 1;
   private lastNightEmitted = -1;
   private elapsed = 0;
-  /** horizon (fog) radiance per azimuth sector, linear RGB */
+  /** horizon (fog) radiance per azimuth sector, linear RGB (all sources), and the part scattered from the sun */
   private readonly horizon = new Float32Array(AZ_N * 3);
+  private readonly horizonSun = new Float32Array(AZ_N * 3);
+  /** in-scatter of shaded garden air (sky + ground light only), linear RGB */
+  private readonly fogShade = new THREE.Color();
+  /** fraction of the garden air lit by the sun / by the moon */
+  private fogLitSun = 1;
+  private fogLitRest = 1;
   private readonly skyIrr = new THREE.Color();
   private readonly groundIrr = new THREE.Color();
   private skyIrrLum = 1;
@@ -375,7 +415,11 @@ export class Lighting {
     this.scene.environmentIntensity = this.tuning.envGain * this.skyIrrLum;
     renderEnv.envIntensity = this.scene.environmentIntensity;
 
-    // fog colour follows the horizon radiance in the view direction (warm towards the low sun)
+    // fog colour: the horizon radiance in the view direction (warm towards a low sun) is what kilometres of LIT air
+    // converge to. The garden is only ~30 m across and at a low sun / moon its air is in the shade of the fence,
+    // hedges, trees and houses, where it only in-scatters sky light. So the lit fraction of the air contributes the
+    // horizon radiance and the shaded rest the sky in-scatter (otherwise dusk paints a bright sepia veil, ~100x the
+    // radiance of the shaded garden, over everything 10 m away).
     camera.getWorldDirection(_fwd);
     let az = Math.atan2(_fwd.x, -_fwd.z);
     if (az < 0) az += 2 * Math.PI;
@@ -383,18 +427,19 @@ export class Lighting {
     const i0 = ((Math.floor(f) % AZ_N) + AZ_N) % AZ_N;
     const i1 = (i0 + 1) % AZ_N;
     const t = f - Math.floor(f);
-    let r = 0, g = 0, b = 0;
-    for (let i = 0; i < AZ_N; i++) {
-      r += this.horizon[i * 3];
-      g += this.horizon[i * 3 + 1];
-      b += this.horizon[i * 3 + 2];
-    }
-    const h = this.horizon;
-    const k = 0.55; // directional share
-    r = (1 - k) * r / AZ_N + k * (h[i0 * 3] * (1 - t) + h[i1 * 3] * t);
-    g = (1 - k) * g / AZ_N + k * (h[i0 * 3 + 1] * (1 - t) + h[i1 * 3 + 1] * t);
-    b = (1 - k) * b / AZ_N + k * (h[i0 * 3 + 2] * (1 - t) + h[i1 * 3 + 2] * t);
-    this.fog.color.setRGB(r, g, b);
+    horizonInView(this.horizon, i0, i1, t, _hz);
+    horizonInView(this.horizonSun, i0, i1, t, _hzSun);
+    const ls = this.fogLitSun, lr = this.fogLitRest;
+    const sumAll = lum(_hz[0], _hz[1], _hz[2]);
+    const sumSun = lum(_hzSun[0], _hzSun[1], _hzSun[2]);
+    // radiance-weighted lit fraction (continuous through the sun -> moon hand-over)
+    const lit = sumAll > 1e-9 ? clamp((ls * sumSun + lr * (sumAll - sumSun)) / sumAll, 0, 1) : lr;
+    const sh = this.fogShade;
+    this.fog.color.setRGB(
+      ls * _hzSun[0] + lr * (_hz[0] - _hzSun[0]) + (1 - lit) * sh.r,
+      ls * _hzSun[1] + lr * (_hz[1] - _hzSun[1]) + (1 - lit) * sh.g,
+      ls * _hzSun[2] + lr * (_hz[2] - _hzSun[2]) + (1 - lit) * sh.b,
+    );
     renderEnv.fogColor.copy(this.fog.color);
 
     this.emitNight(false);
@@ -431,12 +476,15 @@ export class Lighting {
     renderEnv.exposure = e;
   }
 
-  /** CPU sky radiance (sun + moon + glow) for a direction. */
-  private skyAt(x: number, y: number, z: number, sunE: number[], moonE: number[], out: number[]): void {
+  /** CPU sky radiance (sun + moon + glow) for a direction; `sunOut` receives the sun's share alone. */
+  private skyAt(x: number, y: number, z: number, sunE: number[], moonE: number[], out: number[], sunOut: number[]): void {
     out[0] = out[1] = out[2] = 0;
     const a = this.tuning.atmosphere;
     const yy = Math.max(y, 0.0015);
     if (sunE[0] + sunE[1] + sunE[2] > 0) skyRadiance(x, yy, z, this.sunDir.x, this.sunDir.y, this.sunDir.z, sunE, a, out);
+    sunOut[0] = out[0];
+    sunOut[1] = out[1];
+    sunOut[2] = out[2];
     if (moonE[0] + moonE[1] + moonE[2] > 0) skyRadiance(x, yy, z, this.moonDir.x, this.moonDir.y, this.moonDir.z, moonE, a, out);
     const tu = this.tuning;
     const az = Math.atan2(x, -z);
@@ -462,9 +510,11 @@ export class Lighting {
     const sunFade = smoothstep(-1.2 * DEG, 2.0 * DEG, sunEl);
     const sunR = tu.sunScale * _rgb[0] * sunFade, sunG = tu.sunScale * _rgb[1] * sunFade, sunB = tu.sunScale * _rgb[2] * sunFade;
     const sunI = lum(sunR, sunG, sunB);
-    // --- moon light (only once the sky is dark)
+    // --- moon light (once the sun has set)
     transmittance(atm.observerAlt, Math.max(this.moonDir.y, 0), atm.turbidity, _rgb2);
-    const moonFade = smoothstep(0 * DEG, 10 * DEG, moonEl) * smoothstep(-1 * DEG, -8 * DEG, sunEl);
+    // (the moon takes over just after sunset: gated later, the blue hour had neither sun nor moon and the garden went
+    // darker than at midnight)
+    const moonFade = smoothstep(0 * DEG, 10 * DEG, moonEl) * smoothstep(-0.5 * DEG, -4 * DEG, sunEl);
     const mt = tu.moonTint;
     const moonTL = lum(_rgb2[0], _rgb2[1], _rgb2[2]);
     const moonI = tu.moonLight * moonFade * Math.pow(moonTL, 0.5);
@@ -509,27 +559,30 @@ export class Lighting {
     const omega = Math.PI * sunRad * sunRad;
     const diskK = Math.min(1 / omega, 2500 / Math.max(tu.sunScale, 1e-3)) * smoothstep(-0.6 * DEG, 0.3 * DEG, sunEl);
     u.uSunDisk.value.set(tu.sunScale * _rgb[0] * diskK, tu.sunScale * _rgb[1] * diskK, tu.sunScale * _rgb[2] * diskK);
-    // moon disk: bright enough to glow at night exposure, faint by day
+    // moon disk: bright highlands just below white at night exposure (so the maria read and the bloom only adds a
+    // soft glow; 1.15 clipped it to a featureless white dot), faint by day
     const moonRad = 0.62 * DEG;
     u.uMoonCos.value = Math.cos(moonRad);
-    const md = (0.3 + 0.85 * smoothstep(4 * DEG, -10 * DEG, sunEl)) * smoothstep(-1 * DEG, 1 * DEG, moonEl);
+    const md = (0.3 + 0.32 * smoothstep(4 * DEG, -10 * DEG, sunEl)) * smoothstep(-1 * DEG, 1 * DEG, moonEl);
     u.uMoonDisk.value.set(md * (0.85 + 0.15 * _rgb2[0]), md * (0.85 + 0.15 * _rgb2[1]), md * (0.82 + 0.18 * _rgb2[2]));
     u.uStars.value = smoothstep(-3 * DEG, -13 * DEG, sunEl);
 
     // --- CPU sky quadrature: irradiance, horizon colours
     let ir = 0, ig = 0, ib = 0;
     this.horizon.fill(0);
+    this.horizonSun.fill(0);
     for (let si = 0; si < SKY_SAMPLES.length; si++) {
       const s = SKY_SAMPLES[si];
-      this.skyAt(s.x, s.y, s.z, _e, moonE, _rgb);
+      this.skyAt(s.x, s.y, s.z, _e, moonE, _rgb, _sunPart);
       ir += _rgb[0] * s.w;
       ig += _rgb[1] * s.w;
       ib += _rgb[2] * s.w;
       if (s.ring === 0) {
         const a = Math.floor((s.az / (2 * Math.PI)) * AZ_N) % AZ_N;
-        this.horizon[a * 3] = _rgb[0];
-        this.horizon[a * 3 + 1] = _rgb[1];
-        this.horizon[a * 3 + 2] = _rgb[2];
+        for (let c = 0; c < 3; c++) {
+          this.horizon[a * 3 + c] = _rgb[c];
+          this.horizonSun[a * 3 + c] = _sunPart[c];
+        }
       }
     }
     this.skyIrr.setRGB(ir, ig, ib);
@@ -579,13 +632,23 @@ export class Lighting {
 
     // exposure: partial adaptation to the scene illuminance (vertical + horizontal mix)
     const Ev = lightI * (0.3 + 0.7 * Math.max(L.y, 0)) + il;
-    const dayExp = clamp(tu.exposureKey * Math.pow(Math.max(Ev, 1e-5), -tu.exposureAdapt), tu.exposureMin, tu.exposureMax);
-    this.exposureTarget = dayExp + (tu.nightExposure - dayExp) * smoothstep(0, 1, this.night);
+    const Evc = Math.max(Ev, 1e-5);
+    const dayExp = clamp(tu.exposureKey * Math.pow(Evc, -tu.exposureAdapt), tu.exposureMin, tu.exposureMax);
+    const nightExp = clamp(tu.nightExposure * Math.pow(Evc / tu.nightEvRef, -tu.nightAdapt), tu.nightExposure, Math.max(tu.exposureMax, tu.nightExposure));
+    this.exposureTarget = dayExp + (nightExp - dayExp) * smoothstep(0, Math.max(tu.nightBlendEnd, 1e-3), this.night);
     renderEnv.bloomThreshold = tu.bloomThreshold + (tu.bloomThresholdNight - tu.bloomThreshold) * this.night;
 
     // fog: thicker haze at night and around sunrise/sunset
     const golden = 1 - smoothstep(4 * DEG, 18 * DEG, Math.abs(sunEl));
-    this.fogDensityTarget = tu.fogDay + (tu.fogNight - tu.fogDay) * Math.max(this.night, 0.6 * golden);
+    this.fogDensityTarget = tu.fogDay + (tu.fogNight - tu.fogDay) * Math.max(this.night, tu.fogGolden * golden);
+    // fog colour inputs (see update): shaded air in-scatters the sky + ground light (isotropic: E / 2pi from the
+    // two hemispheres), lit air converges to the horizon radiance
+    const k2pi = 1 / (2 * Math.PI);
+    this.fogShade.setRGB((ir + gr) * k2pi, (ig + gg) * k2pi, (ib + gb) * k2pi);
+    const fle = tu.fogLitElevation;
+    this.fogLitSun = smoothstep(fle[0] * DEG, fle[1] * DEG, sunEl);
+    // the rest of the horizon radiance is moonlight (+ the town glow, which reaches the garden air only as sky light)
+    this.fogLitRest = smoothstep(fle[0] * DEG, fle[1] * DEG, moonEl);
 
     // shadows: re-fit only when the light direction changed
     // (quantised: a slowly progressing day cycle refits in ~0.02 deg steps instead of swimming every frame)
