@@ -23,9 +23,12 @@
 //   — sums to exactly 1 per pass, independent of the step size, no gaps, no double counting) and (b) the time
 //   under the patch (slip work). Long steps are split; teleports are ignored.
 //   Per cell, in this order:
-//    1. Grass: flattened in the travel direction (kFlatten per pass), trampled slightly (kTrample).
-//    2. Loose layer: part compacts into firm soil (losing `looseVoid` of its volume), part is bulldozed into
-//       berms beside the patch (more when sliding sideways, and when wet).
+//    1. Grass: flattened in the travel direction (kFlatten per pass) and worn by every rolling pass (kTrample,
+//       faster once the turf is thinned): a lap line goes healthy -> stressed/yellow -> thin -> bare in ~15-45 laps.
+//    2. Loose layer: most of it is bulldozed off the line (kLoosePush, more for a heavily loaded tyre, much more
+//       when sliding sideways — then to the outside of the corner — and when wet) into loose berms / "marbles"
+//       beside it; a smaller part compacts into firm soil (losing `looseVoid` of its volume; a thin dusting is
+//       pressed in quickly). The used line ends up packed and clean (high grip), the edges loose (low grip).
 //    3. Firm compaction towards c_eq(p) = cEqRef (p/pRef)^cEqExp; surface sinks sinkFull * dc. Roots, gravel
 //       and a loose cushion reduce the rate; moisture near the optimum (w ~ 0.6) speeds it up.
 //    4. Bearing failure: capacity q_b = qBear (0.2 + 0.8 c_eff^1.5)(1 - 0.8 wet)(1 + depth/hardDepth)^2. Where the
@@ -33,15 +36,16 @@
 //       wave). Below failure every load cycle still leaves a little permanent shear deformation (cyclic creep,
 //       zCyclic (p/q_b)^2, suppressed by turf): ruts keep deepening and berms keep growing lap after lap.
 //       Depth hardening makes both saturate (~1-1.5 cm on the dry dirt patch, 3-4 cm in the mud).
-//    5. Gravel is pushed aside (kGravelPush per pass, more with slip) and scattered: the wheel line thins until
-//       soil shows.
+//    5. Gravel is shoved aside into windrows just beyond the tyre edges (kGravelPush per pass, much more with slip
+//       or lateral slide): grooves after a few passes, soil showing in the wheel lines after ~20.
 //    6. Slip digging: slip work E = mu p tanh(v_slip / slipSat) v_slip * t_under (J/m^2) tears the turf (kTear)
 //       and excavates gravel, then loose, then firm soil (kDig*; firm soil resists more when compacted, deep, or
 //       protected by roots; wet soil churns easily; below digFloor (~5 cm dry, 8 cm wet) the subsoil can't be dug,
 //       so holes saturate). A share (up to ejectSpin / ejectSlide) is thrown as ejecta with the tread velocity
 //       (wheelspin: backwards — towards the front when spinning in reverse —, 17-46 deg up; sliding: outwards;
-//       braking: pushed ahead in the direction of travel), the rest piles just behind the patch (roost mound) or
-//       beside it on the slide side (corner berms).
+//       braking: pushed ahead in the direction of travel), the rest piles just behind the patch (roost mound,
+//       roostBackShare) or spills off the tread edges beside the line (to the slide side when sliding: corner
+//       berms).
 //   Steps 1 (flattening), 2 (loose compaction), 3 and 4 (bearing failure) also act under sustained static load
 //   (creepTime); trampling, bulldozing, cyclic creep, gravel push and mud pickup need rolling passes, so a parked
 //   car leaves a shallow, bounded imprint (~5 mm on the dirt patch) without berms, and the ground then settles
@@ -59,7 +63,8 @@
 // tick(dt) — slow processes on ACTIVE 16x16-cell tiles only (budgeted, round robin):
 //   * angle of repose: loose soil (~34 deg), gravel (~38 deg) and mud (~20 deg) slide downhill; firm soil only
 //     crumbles beyond ~55 deg (dry) — ruts keep crisp walls in packed soil, berms slump into rounded heaps.
-//   * flattened grass stands back up (flatTau ~2.5 min, slower when damaged); wet tracks dry out.
+//   * flattened grass stands back up (flatTau ~2.5 min; much slower on worn turf and packed soil, so a regularly
+//     used line stays matted); wet tracks dry out.
 //
 // Surface → tyre parameters: see simSurface.ts.
 // ------------------------------------------------------------------------------------------------------------

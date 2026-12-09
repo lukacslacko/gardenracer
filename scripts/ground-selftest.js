@@ -15,9 +15,16 @@
   g.resetStats();
   // 1. ruts + berms on the dirt patch, conservation
   gp.vcar({ path: 'circle', cx: -4.5, cz: -4.2, r: 2.3, dir: 1, speed: 5, seconds: 20, spin: 0.3, slide: 0.3 });
-  const prof = gp.profile(-4.5 + 2.3 - 0.4, -4.2, -4.5 + 2.3 + 0.4, -4.2, 40).map((s) => s.d);
+  const prof1 = gp.profile(-4.5 + 2.3 - 0.4, -4.2, -4.5 + 2.3 + 0.4, -4.2, 40);
+  const prof = prof1.map((s) => s.d);
   check('rut depth (mm) < -4', Math.min(...prof) < -4, Math.min(...prof));
   check('berm height (mm) > 0.5', Math.max(...prof) > 0.5, Math.max(...prof));
+  // the used line is swept clean and packed, the loose soil collects beside it ("marbles")
+  const lineL = Math.max(prof1[11].L, prof1[29].L);
+  check('dirt: wheel lines swept clean (loose mm < 1)', lineL < 1, lineL);
+  const looseP = g.sampleField(g.loose0, -4.5 + 2.3 + 0.18, -4.2) * 1000;
+  const looseMax = Math.max(...prof1.map((s) => s.L));
+  check('dirt: loose soil collects beside the line (mm > pristine + 1)', looseMax > looseP + 1, [looseP, looseMax]);
   let bal = g.volumeBalance();
   check('volume residual < 1e-6 m3', Math.abs(bal.residual) < 1e-6, bal.residual);
   check('cost: applyWheel avg < 0.05 ms', g.stats.applyWheelMsTotal / g.stats.applyWheelCalls < 0.05, g.stats.applyWheelMsTotal / g.stats.applyWheelCalls);
@@ -47,9 +54,14 @@
   gp.vcar({ path: 'line', ax: -1, az: -0.5, bx: -1, bz: 4, speed: 4, seconds: 10, spin: 0.1 });
   const lawn = g.sample(-1 + 0.18, 1, S());
   check('lawn flattened in the wheel line', lawn.grassFlat > 0.5, lawn.grassFlat);
+  const worn = g.sampleField(g.grass0, -1 + 0.18, 1) - lawn.grass;
+  check('lawn: turf worn by ~9 rolling passes (cover lost > 0.08)', worn > 0.08, worn);
   gp.vcar({ path: 'line', ax: -13, az: 7, bx: -9.5, bz: 7, speed: 4, seconds: 30, spin: 0.2 });
   const gl = g.sample(-11, 7 + 0.18, S());
   check('gravel thinned in the wheel line (mm < 20)', gl.gravel < 0.02, gl.gravel * 1000);
+  const gv0 = g.sampleField(g.gravel0, -11, 7 + 0.18) * 1000;
+  const gvMax = Math.max(...gp.profile(-11, 7 - 0.4, -11, 7 + 0.4, 40).map((s) => s.G));
+  check('gravel: windrows beside the wheel lines (mm > pristine + 8)', gvMax > gv0 + 8, [gv0, gvMax]);
   const mud = g.sample(-5.6, -5.9, S());
   check('puddle is slippery & draggy', mud.mu < 0.55 && mud.rollingResistance > 0.15, [mud.mu, mud.rollingResistance]);
 

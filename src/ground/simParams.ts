@@ -33,8 +33,11 @@ export const DEFAULT_SIM_PARAMS = {
   cEqExp: 0.35,
   /** fraction of the gap to c_eq closed per pass (dry soil, no grass/gravel) */
   kCompact: 0.22,
-  /** surface sinkage (m) when soil goes from compaction 0 to 1 (volume destroyed) */
-  sinkFull: 0.012,
+  /**
+   * surface sinkage (m) when soil goes from compaction 0 to 1 (volume destroyed). Kept moderate: most of a worn
+   * line's relief should come from soil that was moved (swept-off loose layer, berms), not from soil that vanished.
+   */
+  sinkFull: 0.009,
   /** grass roots carry load: compaction rate * (1 - rootCompactShield * grass) */
   rootCompactShield: 0.65,
   /** the turf mat springs back: compaction sinkage * (1 - rootSinkShield * grass) */
@@ -43,14 +46,19 @@ export const DEFAULT_SIM_PARAMS = {
   rootStrength: 0.6,
 
   // ---- loose layer under a rolling tyre -------------------------------------------------------------
-  /** fraction of the loose layer compacted into firm soil per pass at pRef */
-  kLooseCompact: 0.2,
+  /**
+   * fraction of the loose layer compacted into firm soil per pass at pRef. Smaller than the bulldozing rate: a
+   * rolling tread sweeps most loose soil off the line (it collects as loose "marbles" beside it) before packing it.
+   */
+  kLooseCompact: 0.1,
+  /** a thin dusting (< ~4 mm) is pressed into the packed line faster: rate * (1 + thinLooseCompact) as L -> 0 */
+  thinLooseCompact: 2,
   /** volume fraction lost when loose soil is compacted into firm soil */
   looseVoid: 0.25,
   /** fraction of the loose layer bulldozed sideways per pass */
-  kLoosePush: 0.1,
-  /** extra lateral bulldozing per m/s of lateral slide relative to speed */
-  slidePush: 2.5,
+  kLoosePush: 0.4,
+  /** extra lateral bulldozing per m/s of lateral slide relative to speed (corner berms on the outside) */
+  slidePush: 6,
 
   // ---- bearing failure (plastic flow -> rut + berms) ---------------------------------------------------
   /** bearing capacity (Pa) of dry, fully compacted soil at the original surface */
@@ -91,20 +99,42 @@ export const DEFAULT_SIM_PARAMS = {
   /** share of dug material thrown as ejecta at high wheelspin / high lateral slide */
   ejectSpin: 0.72,
   ejectSlide: 0.35,
+  /**
+   * of the dug material that is not thrown, the share left in the roost mound right behind the patch under
+   * wheelspin; the rest spills off the tread edges beside the line (all of it goes sideways when sliding)
+   */
+  roostBackShare: 0.6,
 
   // ---- grass ---------------------------------------------------------------------------------------
   /** flattening per pass (fraction of the remaining upright grass) */
   kFlatten: 0.5,
-  /** rolling wear of the turf per pass (cover fraction) */
-  kTrample: 0.0022,
+  /**
+   * rolling wear of the turf per pass at pRef (cover fraction, dry turf). Game-calibrated: a lap line on the lawn
+   * yellows and thins visibly within ~15 laps and is worn to a bare brown line after ~40-50 laps.
+   */
+  kTrample: 0.02,
+  /** thinned turf has lost its protective mat and wears faster: rate * (1 + boost * (1 - grass / grass0)) */
+  trampleDamageBoost: 1.0,
   /** turf tearing per unit slip work (cover fraction per J/m^2) */
   kTear: 1 / 1100,
   /** recovery time constant (s) of flattened, healthy grass (damaged grass recovers slower) */
   flatTau: 150,
+  /**
+   * damage memory: a regularly used line stays matted. Recovery time = flatTau * (1 + flatDamageSlow * damage +
+   * flatCompactSlow * smoothstep(0.5, 0.85, compaction)), damage = 1 - grass / grass0.
+   */
+  flatDamageSlow: 6,
+  flatCompactSlow: 3,
 
   // ---- gravel ---------------------------------------------------------------------------------------
-  /** fraction of the gravel under the tyre pushed aside per pass at pRef */
-  kGravelPush: 0.02,
+  /**
+   * fraction of the gravel under the tyre pushed aside per pass at pRef (x (1 + 2.5 slip) x lateral-slide factor).
+   * Loose pea gravel is very mobile: a used line shows grooves after a few passes and soil after ~20 car passes.
+   */
+  kGravelPush: 0.1,
+  /** displaced stones are heaped into windrows this many cells beyond the tyre edge (random in the range) */
+  gravelWindrow0: 0.3,
+  gravelWindrow1: 1.8,
 
   // ---- water ---------------------------------------------------------------------------------------
   /** fraction of wet loose soil (mud) that sticks to the tyre per pass */

@@ -209,6 +209,10 @@ export class SlowProcesses {
     if (kd > 1) kd = 1;
     const GF = g.grassFlat;
     const GR = g.grass;
+    const GR0 = g.grass0;
+    const CV = g.compaction;
+    const kDmg = P.flatDamageSlow;
+    const kCmp = P.flatCompactSlow;
     const W = g.wetness;
     const W0 = g.wetness0;
     let pending = false;
@@ -222,8 +226,11 @@ export class SlowProcesses {
           const gr = GR[k];
           if (gr < 0.02) gf = 0;
           else {
-            // damaged turf stands up more slowly
-            let f = kf / (1 + 1.5 * (1 - gr));
+            // damaged turf stands up more slowly, and turf on packed soil (a regularly used line) stays matted
+            const g0 = GR0[k];
+            let dmg = g0 > 0.05 ? 1 - gr / g0 : 1 - gr;
+            dmg = dmg < 0 ? 0 : dmg > 1 ? 1 : dmg;
+            let f = kf / (1 + kDmg * dmg + kCmp * sstep(0.5, 0.85, CV[k]));
             if (f > 1) f = 1;
             gf -= gf * f;
             if (gf < 0.004) gf = 0;

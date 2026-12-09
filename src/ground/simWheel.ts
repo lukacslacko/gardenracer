@@ -96,12 +96,13 @@ export class WheelDeformer {
   private cHL = 0.018;
   private cP = 5000;
   private cAL = 1;
-  private cAT = 0;
   private cSlipPow = 0;
   private cSlipF = 0;
   private cFEj = 0;
   private cSideR = 0.5;
   private cSlide = 0;
+  /** bulldozing factor of this patch: grows with sinkage ~ sqrt(pressure), 1 at the typical static patch */
+  private cPushLoad = 1;
   private cMl = -1;
   private cLat = 1;
   private cTyreWet = 0;
@@ -213,7 +214,6 @@ export class WheelDeformer {
     const vs = Math.sqrt(sl * sl + st * st);
     const aL = asl + ast > 1e-6 ? asl / (asl + ast) : 1;
     this.cAL = aL;
-    this.cAT = 1 - aL;
     this.cSlipPow = vs > 0.02 ? muAt * Math.tanh(vs / P.slipSat) * vs : 0;
     this.cSlipF = Math.tanh(vs / 1.5);
     // wheelspin (forwards or in reverse): the tread runs faster than the ground in the same direction
@@ -230,6 +230,10 @@ export class WheelDeformer {
     let slide = (P.slidePush * ast) / (speed + 0.5);
     if (slide > 4) slide = 4;
     this.cSlide = slide;
+    let pl = this.cP / (0.6 * P.pRef);
+    if (!(pl > 0)) pl = 0;
+    else if (pl > 3) pl = 3;
+    this.cPushLoad = Math.sqrt(pl);
     this.cMl = sl >= 0 ? -1 : 1;
     this.cLat = st >= 0 ? 1 : -1;
     this.cTyreWet = g.tyreWet[wi];
@@ -427,6 +431,7 @@ export class WheelDeformer {
     const LV = g.loose;
     const CV = g.compaction;
     const GR = g.grass;
+    const GR0 = g.grass0;
     const GF = g.grassFlat;
     const FX = g.flatDirX;
     const FZ = g.flatDirZ;
@@ -441,22 +446,27 @@ export class WheelDeformer {
     const fEj = this.cFEj;
     const keep = 1 - fEj;
     const aL = this.cAL;
-    const aT = this.cAT;
     const sideR = this.cSideR;
     const slideK = 1 + this.cSlide;
+    const pushLoad = this.cPushLoad;
     const bow = P.bowShare;
     const tyreWet = this.cTyreWet;
     const mudPick = this.cMudPick;
     const ca = cell * cell;
     const mlx = this.cMl * fx;
     const mlz = this.cMl * fz;
-    const latx = this.cLat * rx;
-    const latz = this.cLat * rz;
-    const o1 = hw + 0.6 * cell;
-    const o2 = hw + 1.8 * cell;
+    // bulldozed soil spills just beyond the tyre edge
+    const o1 = hw + 0.8 * cell;
+    const o2 = hw + 2.4 * cell;
+    // soil shoved by a sliding sidewall / flicked off the tread edges lands further out
+    const oL1 = hw + 1.2 * cell;
+    const oL2 = hw + 3.6 * cell;
     const oBack1 = hl + 0.8 * cell;
     const oBack2 = hl + 2.0 * cell;
     const oFront = hl + 0.7 * cell;
+    const backKeep = P.roostBackShare;
+    const gWin0 = P.gravelWindrow0;
+    const gWin1 = P.gravelWindrow1 - P.gravelWindrow0;
     const kDigG = P.kDigGravel;
     const kDigL = P.kDigLoose;
     const kDigF = P.kDigFirm;
@@ -565,7 +575,12 @@ export class WheelDeformer {
           if (Math.fround(ddx) !== FX[k] || Math.fround(ddz) !== FZ[k]) changed = true;
           FX[k] = ddx;
           FZ[k] = ddz;
-          let tr = P.kTrample * pfRoll * pr * (0.6 + 0.8 * wetF);
+          // rolling wear: every load cycle bruises the leaves and crushes crowns. Turf that is already thinned has
+          // lost its protective mat and wears faster (healthy -> stressed/yellow -> thin -> bare line).
+          const g0 = GR0[k];
+          let dmg = g0 > 0.05 ? 1 - gr / g0 : 0;
+          dmg = dmg < 0 ? 0 : dmg > 1 ? 1 : dmg;
+          let tr = P.kTrample * pfRoll * pr * (0.6 + 0.8 * wetF) * (1 + P.trampleDamageBoost * dmg);
           if (tr > gr) tr = gr;
           gr -= tr;
           this.anySlow = true;
@@ -574,8 +589,10 @@ export class WheelDeformer {
         // 2. loose layer: compaction into firm soil + lateral bulldozing
         if (L > 1e-7) {
           const sat = sstep(0.75, 1.0, wv);
-          let lc = L * P.kLooseCompact * pf * pr * (1 - 0.7 * sat);
-          let lp = L * P.kLoosePush * pfRoll * (0.35 + 0.65 * sstep(0, 0.01, L)) * slideK * (1 + wetF);
+          // a thin dusting is pressed into the packed surface (the line stays clean), a thick layer is mostly
+          // bulldozed aside
+          let lc = L * P.kLooseCompact * pf * pr * (1 - 0.7 * sat) * (1 + P.thinLooseCompact * (1 - sstep(0, 0.004, L)));
+          let lp = L * P.kLoosePush * pfRoll * (0.35 + 0.65 * sstep(0, 0.01, L)) * slideK * pushLoad * (1 + wetF);
           const tot = lc + lp;
           // below 0.01 um per call the layer is consolidated (a parked tyre would otherwise creep on for minutes)
           if (tot > 1e-8) {
@@ -644,9 +661,10 @@ export class WheelDeformer {
           }
         }
 
-        // 5. gravel pushed aside and scattered
+        // 5. gravel: the tyre sinks into the loose stones and shoves them aside into windrows (much more when the
+        //    tread slips or the sidewall slides); the wheel line thins until the soil shows
         if (G > 1e-6) {
-          let gp = G * P.kGravelPush * pfRoll * pr * (1 + 2 * slipF);
+          let gp = G * P.kGravelPush * pfRoll * pr * (1 + 2.5 * slipF) * slideK;
           if (gp > 0.5 * G) gp = 0.5 * G;
           G -= gp;
           h -= gp;
@@ -692,10 +710,12 @@ export class WheelDeformer {
           const soil = dl + df;
           ejS = soil * fEj;
           ejG = dg * fEj;
-          backS = soil * keep * aL;
-          latS = soil * keep * aT;
-          backG = dg * keep * aL;
-          latG = dg * keep * aT;
+          // what the tread does not throw piles up behind the patch (roost mound) or spills off the tread edges /
+          // is shoved by the sliding sidewall to the side — beside the line, where it is not simply packed again
+          backS = soil * keep * aL * backKeep;
+          latS = soil * keep * (1 - aL * backKeep);
+          backG = dg * keep * aL * backKeep;
+          latG = dg * keep * (1 - aL * backKeep);
         }
 
         // sticky mud clings to the tyre (shed again on drier ground, see below)
@@ -745,6 +765,8 @@ export class WheelDeformer {
         const pcz = az + Dz * tm;
         const axx = pcx + fx * um;
         const axz = pcz + fz * um;
+        // right / left split (sideR): half each way while rolling straight, towards the slide side when the tyre
+        // slips sideways (the lateral force shoves the soil outwards in a corner: berms build on the outside)
         if (side > 0) {
           const r = side * sideR;
           const l = side - r;
@@ -777,26 +799,56 @@ export class WheelDeformer {
           }
         }
         if (latS > 0 || latG > 0) {
-          const lx1 = axx + latx * o1;
-          const lz1 = axz + latz * o1;
-          const lx2 = axx + latx * o2;
-          const lz2 = axz + latz * o2;
-          if (latS > 0) {
-            this.splat(addL, lx1, lz1, latS * 0.6);
-            this.splat(addL, lx2, lz2, latS * 0.4);
+          // right / left share of the side spill
+          const a = latS + latG;
+          const r = a * sideR;
+          const l = a - r;
+          const fS = latS / a;
+          if (r > 0) {
+            const x1 = axx + rx * oL1;
+            const z1 = axz + rz * oL1;
+            const x2 = axx + rx * oL2;
+            const z2 = axz + rz * oL2;
+            if (latS > 0) {
+              this.splat(addL, x1, z1, r * fS * 0.6);
+              this.splat(addL, x2, z2, r * fS * 0.4);
+            }
+            if (latG > 0) {
+              this.splat(addG, x1, z1, r * (1 - fS) * 0.5);
+              this.splat(addG, x2, z2, r * (1 - fS) * 0.5);
+            }
           }
-          if (latG > 0) {
-            this.splat(addG, lx1, lz1, latG * 0.5);
-            this.splat(addG, lx2, lz2, latG * 0.5);
+          if (l > 0) {
+            const x1 = axx - rx * oL1;
+            const z1 = axz - rz * oL1;
+            const x2 = axx - rx * oL2;
+            const z2 = axz - rz * oL2;
+            if (latS > 0) {
+              this.splat(addL, x1, z1, l * fS * 0.6);
+              this.splat(addL, x2, z2, l * fS * 0.4);
+            }
+            if (latG > 0) {
+              this.splat(addG, x1, z1, l * (1 - fS) * 0.5);
+              this.splat(addG, x2, z2, l * (1 - fS) * 0.5);
+            }
           }
         }
         if (sideG > 0) {
-          // stones are flicked aside: random distance 0.5 .. 4.5 cells beyond the tyre edge
-          const toR = rand() < sideR;
-          const sgn = toR ? 1 : -1;
-          const o = hw + (0.5 + 4 * rand()) * cell;
+          // stones are shoved into windrows just beyond the tyre edges (a little random scatter in distance and
+          // along the line so the ridges look like heaped stones, not extrusions)
+          const r = sideG * sideR;
+          const l = sideG - r;
           const jit = (rand() - 0.5) * 2 * cell;
-          this.splat(addG, axx + rx * sgn * o + fx * jit, axz + rz * sgn * o + fz * jit, sideG);
+          const jx = axx + fx * jit;
+          const jz = axz + fz * jit;
+          if (r > 0) {
+            const o = hw + (gWin0 + gWin1 * rand()) * cell;
+            this.splat(addG, jx + rx * o, jz + rz * o, r);
+          }
+          if (l > 0) {
+            const o = hw + (gWin0 + gWin1 * rand()) * cell;
+            this.splat(addG, jx - rx * o, jz - rz * o, l);
+          }
         }
         if (ejS > 0) {
           this.eS += ejS;

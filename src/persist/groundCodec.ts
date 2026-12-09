@@ -70,6 +70,31 @@ const yieldToFrame = (): Promise<void> => new Promise((r) => setTimeout(r, 0));
 export async function encodeGround(
   g: GroundSim, fingerprint: number, isUrgent: () => boolean, isCancelled: () => boolean, sliceMs = 3,
 ): Promise<Uint8Array<ArrayBuffer> | null> {
+  const it = encodeSteps(g, fingerprint, sliceMs);
+  for (;;) {
+    const r = it.next();
+    if (r.done) return r.value;
+    if (!isUrgent()) {
+      await yieldToFrame();
+      if (isCancelled()) return null;
+    }
+  }
+}
+
+/**
+ * Encode the current state synchronously, in one go (page being hidden / unloaded: the result must be handed to
+ * IndexedDB before the event handler returns). ~10-40 ms for a heavily driven garden.
+ */
+export function encodeGroundSync(g: GroundSim, fingerprint: number): Uint8Array<ArrayBuffer> {
+  const it = encodeSteps(g, fingerprint, Infinity);
+  for (;;) {
+    const r = it.next();
+    if (r.done) return r.value;
+  }
+}
+
+/** The encoder; yields (without a value) whenever a work slice of `sliceMs` is used up. */
+function* encodeSteps(g: GroundSim, fingerprint: number, sliceMs: number): Generator<void, Uint8Array<ArrayBuffer>, void> {
   const fields = g.persistentFields();
   const pristine = g.pristineFields();
   const names = Object.keys(fields);
@@ -121,9 +146,8 @@ export async function encodeGround(
           prev = d;
         }
       }
-      if ((q & 15) === 15 && now() - sliceStart > sliceMs && !isUrgent()) {
-        await yieldToFrame();
-        if (isCancelled()) return null;
+      if ((q & 15) === 15 && now() - sliceStart > sliceMs) {
+        yield;
         sliceStart = now();
       }
     }
