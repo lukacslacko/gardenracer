@@ -3,9 +3,69 @@
 // Owner: garden agent.
 import * as THREE from 'three';
 import { rng } from '../core/math';
-import type { Obstacle } from './layout';
+import { FLOWER_BED, VIEWPOINTS, type Obstacle } from './layout';
 import type { GeoBuilder } from './geoBuilder';
 import type { HeightSource } from './gardenShared';
+
+/**
+ * Stepping stones from the lawn into the north flower bed, ending where the 'Flower beds' spectator stands:
+ * [x, z, radius]. The planting keeps them clear and puts low ground cover around them.
+ */
+export const BED_STEPS: ReadonlyArray<readonly [number, number, number]> = (() => {
+  const v = VIEWPOINTS.find((p) => p.id === 'beds');
+  if (!v) return [];
+  const z0 = FLOWER_BED.z1 - 0.14;
+  const n = Math.max(1, Math.round((z0 - v.z) / 0.36));
+  const out: Array<readonly [number, number, number]> = [];
+  for (let i = 0; i <= n; i++) {
+    const t = i / n;
+    out.push([v.x + (i % 2 === 0 ? -0.05 : 0.07) * (1 - t), z0 + (v.z - z0) * t, i === n ? 0.23 : 0.17 + 0.02 * (i % 2)]);
+  }
+  return out;
+})();
+
+/** A flat stepping stone: a slab mostly sunk into the soil, its worn top just proud of it. */
+export function buildSteppingStone(g: GeoBuilder, ground: HeightSource, x: number, z: number, rad: number, seed: number): void {
+  const r = rng(seed * 131 + 9);
+  const geo = new THREE.IcosahedronGeometry(1, 6);
+  const pos = geo.getAttribute('position') as THREE.BufferAttribute;
+  const v = new THREE.Vector3();
+  const sx = 1 + r() * 0.2, sz = 0.78 + r() * 0.12, rot = r() * Math.PI;
+  const cr = Math.cos(rot), sr = Math.sin(rot);
+  const T = 0.04;
+  const gy = ground.heightAt(x, z);
+  const c = new THREE.Color();
+  // weathered sandstone, darker than the boulders' fresh faces (the rock material brightens by its texture)
+  const stone = new THREE.Color(0.4, 0.37, 0.32);
+  const moss = new THREE.Color(0.14, 0.18, 0.06);
+  const base = g.vertexCount;
+  for (let i = 0; i < pos.count; i++) {
+    v.fromBufferAttribute(pos, i).normalize();
+    const k = 1 + 0.1 * fbm3(v.x * 2.2, v.y * 2.2, v.z * 2.2, seed, 3);
+    const lx = v.x * rad * sx * k, lz = v.z * rad * sz * k;
+    // flattened slab with a worn, nearly flat top
+    let ly = v.y * T;
+    if (ly > T * 0.4) ly = T * 0.4 + (ly - T * 0.4) * 0.25;
+    const wx = x + lx * cr - lz * sr, wz = z + lx * sr + lz * cr;
+    // top ~1 cm proud of the soil
+    const wy = gy + ly - T * 0.3;
+    // ellipsoid gradient, rotated with the slab
+    const nx0 = v.x / (rad * sx), ny = v.y / T, nz0 = v.z / (rad * sz);
+    const nl = Math.hypot(nx0, ny, nz0) || 1;
+    const nx = (nx0 * cr - nz0 * sr) / nl, nz = (nx0 * sr + nz0 * cr) / nl;
+    // soil-stained, mossy rim; clean worn top
+    const rim = THREE.MathUtils.smoothstep(Math.hypot(v.x, v.z), 0.75, 1);
+    c.copy(stone).lerp(moss, rim * 0.5 * (0.6 + 0.4 * fbm3(wx * 4, 0, wz * 4, seed + 1, 2)));
+    c.multiplyScalar(0.85 - 0.3 * rim);
+    g.setColor(c);
+    g.setSway(0, 0, -1, 0);
+    g.v(wx, wy, wz, nx, ny / nl, nz, 0, 0);
+  }
+  const idx = geo.getIndex();
+  if (idx) for (let i = 0; i < idx.count; i += 3) g.tri(base + idx.getX(i), base + idx.getX(i + 1), base + idx.getX(i + 2));
+  else for (let i = 0; i < pos.count; i += 3) g.tri(base + i, base + i + 1, base + i + 2);
+  geo.dispose();
+}
 
 /** cheap 3D value-noise fbm (init only) */
 function n3(x: number, y: number, z: number, seed: number): number {

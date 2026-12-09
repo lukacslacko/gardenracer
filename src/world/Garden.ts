@@ -15,7 +15,7 @@ import { makeDepthMaterial, makeGardenUniforms, NSHAKE, patchMaterial, srgb, typ
 import { GeoBuilder } from './geoBuilder';
 import { LAMP_CASTER_H, LAMP_CASTER_R, LAMP_SHADOW_LAYER, Lamps } from './Lamps';
 import { OBSTACLES, PUDDLES, type Obstacle } from './layout';
-import { buildRock, ROCK_TRIPLANAR } from './Rocks';
+import { BED_STEPS, buildRock, buildSteppingStone, ROCK_TRIPLANAR } from './Rocks';
 import { buildShed, shedInteriorTexture } from './Shed';
 import { TreeGenerator, type Species } from './Trees';
 import { PuddleWater } from './Water';
@@ -189,6 +189,8 @@ export class Garden {
     }
     // rocks
     for (const o of OBSTACLES) if (o.kind === 'rock') buildRock(o, rockB, hs);
+    // stepping stones into the flower bed (to the 'Flower beds' spectator spot)
+    BED_STEPS.forEach(([x, z, rad], i) => buildSteppingStone(rockB, hs, x, z, rad, 40 + i));
     // shed
     const shedO = OBSTACLES.find((o) => o.kind === 'shed');
     if (shedO) buildShed(shedO, { walls: wallsB, roof: roofB, trim: trimB, iron: ironB, plastic: plasticB, glass: glassB }, hs);

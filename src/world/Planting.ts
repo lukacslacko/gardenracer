@@ -11,6 +11,7 @@ import { GeoBuilder } from './geoBuilder';
 import { srgb, type HeightSource } from './gardenShared';
 import { FENCE, FLOWER_BED, OBSTACLES, VEG_PATCH, VIEWPOINTS } from './layout';
 import { LEAF, type LeafAtlas } from './leafAtlas';
+import { BED_STEPS } from './Rocks';
 
 type V3 = THREE.Vector3;
 /**
@@ -20,6 +21,8 @@ type V3 = THREE.Vector3;
  */
 const VIEW_CLEAR = 1.7;
 const nearViewpoint = (x: number, z: number, r: number): boolean => VIEWPOINTS.some((v) => Math.hypot(x - v.x, z - v.z) < r);
+/** on (or within m of) one of the stepping stones into the flower bed */
+const nearStep = (x: number, z: number, m: number): boolean => BED_STEPS.some(([sx, sz, sr]) => Math.hypot(x - sx, z - sz) < sr + m);
 /** radius of a fallen apple (m) */
 const APPLE_R = 0.032;
 const V = (x: number, y: number, z: number) => new THREE.Vector3(x, y, z);
@@ -236,13 +239,14 @@ function buildPlant(kind: PlantKind, seed: number): { geo: THREE.BufferGeometry;
         const ring = k / 18;
         const up = 1.4 - ring * 1.1;
         const len = 0.08 + ring * 0.07;
-        blade(g, V(Math.cos(a) * 0.01, 0.01 + (1 - ring) * 0.03, Math.sin(a) * 0.01), V(Math.cos(a), up, Math.sin(a)).normalize(), V(-Math.sin(a), 0, Math.cos(a)), len, 0.1, 0.35, H, r(), srgb(0x8ab840), srgb(0xb0d060), 0.6, 3);
+        blade(g, V(Math.cos(a) * 0.01, 0.01 + (1 - ring) * 0.03, Math.sin(a) * 0.01), V(Math.cos(a), up, Math.sin(a)).normalize(), V(-Math.sin(a), 0, Math.cos(a)), len, 0.1, 0.35, H, r(), srgb(0x7aa838), srgb(0xb4d468), 0.6, 4);
       }
       break;
     }
     case 'cabbage': {
       H = 0.26; R = 0.22;
-      const c1 = srgb(0x6a8a80), c2 = srgb(0x8aa898);
+      // waxy blue-green outer leaves fading to pale veined tips
+      const c1 = srgb(0x4c7058), c2 = srgb(0x9ab894);
       // a lumpy pale heart, cupped by a few broad wrapper leaves (a smooth sphere read as a plastic ball)
       {
         const ball = new THREE.SphereGeometry(0.072, 14, 10);
@@ -259,19 +263,20 @@ function buildPlant(kind: PlantKind, seed: number): { geo: THREE.BufferGeometry;
           na.setXYZ(i, v.x + 0.25 * n * v.z, v.y, v.z - 0.25 * n * v.x);
         }
         ball.normalizeNormals();
-        g.setColor(c2.clone().multiplyScalar(1.12));
+        g.setColor(srgb(0xb4c89c));
         g.setSway(0.3, r(), -1, 0);
         g.addGeometry(ball, new THREE.Matrix4().makeScale(1, 0.85, 1).setPosition(0, 0.085, 0));
         ball.dispose();
       }
-      for (let k = 0; k < 5; k++) {
-        const a = (k / 5) * Math.PI * 2 + r() * 0.5;
-        blade(g, V(Math.cos(a) * 0.05, 0.015, Math.sin(a) * 0.05), V(Math.cos(a) * 0.42, 1, Math.sin(a) * 0.42).normalize(), V(-Math.sin(a), 0, Math.cos(a)), 0.15, 0.15, 0.2, H, r(), c1, c2, 0.6, 4);
+      // wrapper leaves hugging the heart, then a rosette of broad outer leaves curling back at the rim
+      for (let k = 0; k < 7; k++) {
+        const a = (k / 7) * Math.PI * 2 + r() * 0.5;
+        blade(g, V(Math.cos(a) * 0.05, 0.015, Math.sin(a) * 0.05), V(Math.cos(a) * 0.38, 1, Math.sin(a) * 0.38).normalize(), V(-Math.sin(a), 0, Math.cos(a)), 0.14 + r() * 0.03, 0.16, 0.25, H, r(), c1, c2, 0.55, 5);
       }
-      for (let k = 0; k < 11; k++) {
-        const a = k * 2.4;
-        const ring = k / 11;
-        blade(g, V(Math.cos(a) * 0.03, 0.03, Math.sin(a) * 0.03), V(Math.cos(a), 1.1 - ring * 0.8, Math.sin(a)).normalize(), V(-Math.sin(a), 0, Math.cos(a)), 0.13 + ring * 0.06, 0.14, 0.5, H, r(), c1, c2, 0.6, 3);
+      for (let k = 0; k < 14; k++) {
+        const a = k * 2.4 + r() * 0.2;
+        const ring = k / 14;
+        blade(g, V(Math.cos(a) * 0.03, 0.03, Math.sin(a) * 0.03), V(Math.cos(a), 1.1 - ring * 0.85, Math.sin(a)).normalize(), V(-Math.sin(a), 0, Math.cos(a)), 0.13 + ring * 0.07, 0.15 + 0.03 * ring, 0.55 + 0.2 * ring, H, r(), c1, c2, 0.55, 5);
       }
       break;
     }
@@ -334,9 +339,15 @@ export class Planting {
       for (let z = fb.z0 + 0.2; z < fb.z1 - 0.1; z += 0.3) {
         const px = x + (r() - 0.5) * 0.22, pz = z + (r() - 0.5) * 0.22;
         if (!clear(px, pz, 0.05)) continue;
-        if (nearViewpoint(px, pz, VIEW_CLEAR)) continue;
         const back = (pz - fb.z0) / (fb.z1 - fb.z0); // 0 at the fence
         const n = fbm2(px * 0.45, pz * 0.45 + 3, 2, 77) * 0.5 + 0.5;
+        if (nearViewpoint(px, pz, VIEW_CLEAR)) {
+          // the spectator's spot: low plants only (nothing tall at the eye), the stepping stones kept clear
+          if (nearStep(px, pz, 0.1) || nearViewpoint(px, pz, 0.32) || r() < 0.2) continue;
+          const low: PlantKind = n < 0.4 ? 'hosta' : n < 0.75 ? 'daisy' : 'tulip';
+          place[low].push([px, pz, r() * Math.PI * 2, low === 'hosta' ? 0.62 + r() * 0.15 : 0.5 + r() * 0.12]);
+          continue;
+        }
         let kind: PlantKind;
         if (back < 0.3) kind = n < 0.45 ? 'foxglove' : n < 0.7 ? 'cosmos' : 'rudbeckia';
         else if (back < 0.65) kind = n < 0.3 ? 'daisy' : n < 0.55 ? 'lavender' : n < 0.8 ? 'rudbeckia' : 'cosmos';
@@ -545,6 +556,18 @@ export class Planting {
   }
 
   private weeds(g: GeoBuilder, atlas: LeafAtlas, r: () => number): void {
+    // low ground cover (clover, creeping weeds) around the stepping stones at the 'Flower beds' spectator spot
+    const fb = FLOWER_BED;
+    for (const v of VIEWPOINTS) {
+      if (v.x < fb.x0 || v.x > fb.x1 || v.z < fb.z0 || v.z > fb.z1) continue;
+      for (let i = 0; i < 110; i++) {
+        const a = r() * Math.PI * 2, d = 0.22 + Math.sqrt(r()) * (VIEW_CLEAR - 0.22);
+        const x = v.x + Math.cos(a) * d, z = v.z + Math.sin(a) * d;
+        if (x < fb.x0 + 0.1 || x > fb.x1 - 0.1 || z < fb.z0 + 0.1 || z > fb.z1 - 0.05 || nearStep(x, z, 0.03)) continue;
+        const k = r();
+        this.cardTuft(g, atlas, x, z, k < 0.6 ? LEAF.weeds : k < 0.85 ? LEAF.meadow : LEAF.fern, 0.14 + r() * 0.1, srgb(0xd4dec4), r, 2, 0.6);
+      }
+    }
     // along the fence base
     for (const f of FENCE) {
       const L = Math.hypot(f.bx - f.ax, f.bz - f.az);
