@@ -22,6 +22,7 @@ uniform float uWTime;
 uniform vec4 uRip[${NRIP}];
 uniform vec4 uWWind;
 uniform float uMud;
+uniform float uSpecGain;
 uniform sampler2D uReflTex;
 uniform float uReflMix;
 uniform vec4 uReflScale;
@@ -62,7 +63,20 @@ float ripH(vec2 p) {
 }
 
 float waterH(vec2 p) { return wavelets(p, uWTime) + ripH(p); }
+
+// centimetre-scale relief of the muddy bed (clods, foot / tyre dents) the smooth authored basin lacks: it gives the
+// waterline its irregular outline and the shallows their patchiness. Same function on the CPU (bedRelief in TS).
+float bedRelief(vec2 p) {
+  return 0.0045 * sin(dot(p, vec2(5.3, 2.1)) + 1.3) + 0.0035 * sin(dot(p, vec2(-2.7, 6.1)) + 0.4)
+    + 0.0025 * sin(dot(p, vec2(9.7, -7.3)) + 2.2) + 0.0018 * sin(dot(p, vec2(-13.1, -11.9)) + 0.9);
+}
 `;
+
+/** CPU twin of the shader's bedRelief (m): keeps the physics water depth on the drawn waterline. */
+function bedRelief(x: number, z: number): number {
+  return 0.0045 * Math.sin(x * 5.3 + z * 2.1 + 1.3) + 0.0035 * Math.sin(-x * 2.7 + z * 6.1 + 0.4)
+    + 0.0025 * Math.sin(x * 9.7 - z * 7.3 + 2.2) + 0.0018 * Math.sin(-x * 13.1 - z * 11.9 + 0.9);
+}
 
 export class PuddleWater {
   readonly mesh: THREE.Mesh;
@@ -205,6 +219,7 @@ export class PuddleWater {
       uRip: { value: this.rip },
       uWWind: { value: new THREE.Vector4(1, 0, 0.6, 0) },
       uMud: { value: 0 },
+      uSpecGain: { value: 1 },
       uReflTex: { value: this.rt ? this.rt.texture : dummy },
       uReflMix: { value: 0 },
       uReflScale: { value: this.reflScale },
@@ -223,7 +238,9 @@ export class PuddleWater {
     geo.rotateX(-Math.PI / 2);
     geo.translate(p.x, p.level, p.z);
     const mat = new THREE.MeshPhysicalMaterial({
-      color: new THREE.Color(0.055, 0.048, 0.033), roughness: 0.05, metalness: 0, ior: 1.33, transparent: true,
+      // ior above water's 1.33 (F0 ~0.05 instead of 0.02): the sky and the oak stay visible in the puddle from standing
+      // height too (a thin film of floating silt / pollen makes real puddles more mirror-like than clean water)
+      color: new THREE.Color(0.06, 0.041, 0.021), roughness: 0.05, metalness: 0, ior: 1.6, transparent: true,
       depthWrite: false, blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,
       blendSrcAlpha: THREE.OneFactor, blendDstAlpha: THREE.OneMinusSrcAlphaFactor,
     });
@@ -239,7 +256,7 @@ export class PuddleWater {
           // only ground connected to the puddle basin holds water (CPU flood fill of the live height field):
           // dig a rut out of the puddle and the water follows it; separate low spots stay dry
           float wMask = texture2D(uMaskTex, (vWPos.xz - uMaskMin) / uMaskSize).r;
-          float wDepth = uLevel - wGround - (1.0 - wMask) * 0.04;
+          float wDepth = uLevel - wGround - bedRelief(vWPos.xz) - (1.0 - wMask) * 0.04;
           // a thin band of wet, darker mud outside the waterline (soft shoreline); ground that is not connected to
           // the water body stays dry however deep it is
           if (wDepth <= -0.014 || wMask < 0.015) discard;
@@ -260,7 +277,10 @@ export class PuddleWater {
           float wWet = mix(0.16 * (1.0 - smoothstep(0.0, 0.014, -wDepth)), 0.2, wIn);
           float wA = min(1.0 - (1.0 - wWet) * (1.0 - wBody), 0.95);`)
         .replace('#include <color_fragment>', `#include <color_fragment>
-          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.13, 0.095, 0.06), clamp(uMud * 0.7 + wStir * 0.9, 0.0, 0.85));`)
+          // churned-up silt: murky, saturated brown water (darker than the wet bed, never milky); the silt film dulls
+          // the surface a little, so the sky sheen does not grey it out
+          float wSilt = clamp(uMud * 0.7 + wStir * 0.9, 0.0, 0.85);
+          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.075, 0.040, 0.014), wSilt);`)
         .replace('#include <normal_fragment_maps>', `normal = normalize(mat3(viewMatrix) * wN);`)
         .replace('#include <lights_fragment_maps>', `#include <lights_fragment_maps>
           #if defined( RE_IndirectSpecular )
@@ -275,7 +295,7 @@ export class PuddleWater {
             radiance = mix(radiance, refl, uReflMix);
           }
           #endif`)
-        .replace('#include <opaque_fragment>', `gl_FragColor = vec4(totalDiffuse * wBody + totalSpecular * mix(0.12, 1.0, wIn) * smoothstep(-0.014, 0.0, wDepth) + totalEmissiveRadiance, wA) * wRim;`);
+        .replace('#include <opaque_fragment>', `gl_FragColor = vec4(totalDiffuse * wBody + totalSpecular * uSpecGain * mix(0.12, 1.0, wIn) * (1.0 - 0.3 * wSilt) * smoothstep(-0.014, 0.0, wDepth) + totalEmissiveRadiance, wA) * wRim;`);
     };
     mat.customProgramCacheKey = () => 'garden-puddle';
     this.mat = mat;
@@ -296,7 +316,7 @@ export class PuddleWater {
     const j = Math.floor((z - WORLD.minZ) / GRID.cell) - this.reg.j0;
     if (i < 0 || j < 0 || i >= this.reg.w || j >= this.reg.h) return 0;
     if (this.maskData[j * this.reg.w + i] < 128) return 0;
-    return Math.max(0, this.level - this.ground.heightAt(x, z));
+    return Math.max(0, this.level - this.ground.heightAt(x, z) - bedRelief(x, z));
   }
 
   /** Use the shared live ground textures instead of the local fallback copy. */
@@ -642,6 +662,9 @@ export class PuddleWater {
     if (inWater > 0) this.mud = Math.min(1, this.mud + dt * sp * 0.08 * inWater);
     this.mud = Math.max(0, this.mud - dt * 0.03);
     u.uMud.value = this.mud;
+    // at night the dark-adapted eye picks out the puddle as a dark mirror of the sky glow and the lamps: lift the
+    // reflection so it reads as water rather than a black hole in the dirt
+    u.uSpecGain.value = 1 + 1.6 * night;
     // occasional drips from the oak canopy
     this.dripT -= dt;
     if (this.dripT <= 0) {

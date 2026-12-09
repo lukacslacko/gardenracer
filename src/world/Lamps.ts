@@ -299,6 +299,17 @@ export class Lamps {
     const metal = new THREE.MeshStandardMaterial({
       color: srgb(0x1c1d1f), roughness: 0.5, metalness: 0.7, roughnessMap: tex.grunge.ormMap ?? null,
     });
+    // The lantern frame sits a few cm from its own light: lit by the SpotLight at that range (inverse square) the base
+    // plate under the bulb blew out into a second hotspot. The frame takes sky / moon / env light only; the bulb and
+    // the glowing glass carry the lamp's own light.
+    const headMetal = metal.clone();
+    headMetal.onBeforeCompile = (sh) => {
+      sh.fragmentShader = sh.fragmentShader.replace(
+        '#include <lights_fragment_begin>',
+        THREE.ShaderChunk.lights_fragment_begin.replace('#if ( NUM_SPOT_LIGHTS > 0 ) && defined( RE_Direct )', '#if 0'),
+      );
+    };
+    headMetal.customProgramCacheKey = () => 'lamp-head-nospot';
     const postGeo = buildLampMetal('post');
     const headGeo = buildLampMetal('head');
     const glassGeo = buildLampGlass();
@@ -328,7 +339,7 @@ export class Lamps {
       m.receiveShadow = true;
       m.layers.enable(LAMP_SHADOW_LAYER);
       group.add(m);
-      const hm = new THREE.Mesh(headGeo, metal);
+      const hm = new THREE.Mesh(headGeo, headMetal);
       hm.receiveShadow = true;
       group.add(hm);
       const glassMat = new THREE.MeshPhysicalMaterial({
