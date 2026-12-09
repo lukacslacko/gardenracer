@@ -52,10 +52,10 @@ export interface LightingTuning {
    */
   twilightFill: number;
   /**
-   * Night readability: horizontal irradiance that moonlight + sky fill should reach at full night (scaled by the
-   * night factor). When the moon is low (dawn: it sets in the west) or shaded, the sky fill is raised to make up the
-   * difference, up to `ambientBoostMax` times. `nightShadowFill` is the minimum sky fill at full night (the moon
-   * shadows, the dark north half of the dirt patch).
+   * Night readability: horizontal irradiance that moonlight + sky fill should reach from sunset to sunrise (fading in
+   * as the sun goes from +3 to -1 deg). When the moon is low (dawn: it sets in the west), not yet the light (civil
+   * twilight) or shaded, the sky fill is raised to make up the difference, up to `ambientBoostMax` times.
+   * `nightShadowFill` is the minimum sky fill after sunset (the moon shadows, the dark north half of the dirt patch).
    */
   nightFill: number;
   nightShadowFill: number;
