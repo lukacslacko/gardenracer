@@ -9,8 +9,11 @@ export interface GameEvents {
   /** on-screen toast */
   notify: { text: string; duration?: number; kind?: 'info' | 'good' | 'warn' };
   lap: LapEvent;
-  /** car was reset / respawned */
-  carReset: Record<string, never>;
+  /**
+   * car was reset / respawned. `inPlace`: put back on its wheels where it was (R), not moved to a start line; a
+   * listener such as the lap timer may keep the running lap then (no shortcut is possible). Absent = treat as a move.
+   */
+  carReset: { inPlace?: boolean };
   /** ground deformation was reset to pristine */
   groundReset: Record<string, never>;
   /** 0 = full day, 1 = full night (fired when it changes noticeably) */

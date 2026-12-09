@@ -49,9 +49,12 @@ Rules for module owners: edit only your files (create new ones inside your area 
 ## Per-frame order (Game.frame)
 
 ```
+(track planner open > 2 frames: input.poll, editor.update, audio (silenced), hud — nothing else, no 3D render)
 input.poll(dt)
 while (acc >= TICK_DT): tick()          // autopilot|input → physics.step(TICK_DT) → ground.tick → lapTimer.tick
+                                         // (no ticks while paused or while the planner is open)
 renderState = lerp(prev, current pose)   // wheels shared with physics.state
+driver hints (upside down / stuck → "Press R" toast)
 particles.update(dt, camera, night)
 groundTex.sync()                         // dirty rects → GPU
 car.update(dt, renderState, night); ghost pose
@@ -110,10 +113,14 @@ option `{ghost: true}` (translucent, no lights, no shadows).
   request `needsUpdate` only when useful).
 - CarModel: 2 headlight `SpotLight`s (≤ 1 casts shadow) + ≤ 1 `PointLight`, listed in `car.lights`; `car.lightsActive`.
 - **Visibility policy (Game.applyLightVisibility):** every light costs shading time in every lit material even at
-  intensity 0, so Game hides the lamp lights by day (night ≤ 0.02) and the car lights while they are off. Game
-  prewarms all four light combinations with `compileAsync` right after startup, so toggles switch to cached programs.
-  Modules must NOT toggle `visible`/`castShadow` themselves and must not add/remove lights after the first frame —
-  animate `intensity` instead.
+  intensity 0, so Game hides the lamp lights by day (night ≤ 0.02 *and* every lamp light faded below 0.01 cd) and the
+  car lights while they are off (`car.lightsActive`). Game prewarms all four light combinations right after startup
+  (`compileAsync` with a render target bound — programs for render targets differ from screen programs — then two
+  real warm-up frames per extra state with the still-dark lights switched on, which also builds the spot-shadow
+  depth variants), so toggles switch to cached programs. Modules must NOT toggle `visible`/`castShadow` themselves
+  and must not add/remove lights after the first frame — animate `intensity` instead.
+- Headlights switch on by themselves when night rises above 0.06 (~20:10, before the lamps) and off when it falls below
+  0.02 (edge-triggered, so a manual L toggle sticks until the next dusk / dawn).
 - r187 removed `PCFSoftShadowMap`; Lighting patches the shadow filter (`src/render/ShadowFilter.ts`).
 
 ### Events (`src/core/events.ts`)
@@ -123,11 +130,24 @@ option `{ghost: true}` (translucent, no lights, no shadows).
 ### Tracks
 `TrackDef { id, name, gates: Gate[] }`, `Gate { a, b: GateEndpoint{x,z,anchor?}, dir: -1|0|1 }`; gate 0 is
 start/finish; gates must be passed in order. Anchors are obstacle ids from `layout.ts` or `'fence'`.
+The car starts at `Game.startPoseFor(activeTrack)`: the authored `SPAWN` when driving straight on from it crosses
+gate 0 the right way within 8 m (the built-in tracks), else `startPose(track)` just behind gate 0. Choosing a track
+or "Race this track" in the planner, and T (restart lap), put the car there; R (reset) rights it in place and
+abandons the running lap ("Lap restarted" toast). `carReset` carries `{inPlace?}` for listeners that could keep a lap
+on in-place resets (VehiclePhysics / LapTimer do not use it yet).
+
+### Autopilot (`src/game/Autopilot.ts`)
+Pure pursuit along a closed path (circle / figure8 / the active track's gate centres / wander). Plans speed from path
+curvature and the ground's grip under both wheel lines (`surfaceMu`, refreshed round-robin), so a dug-in packed line
+gets faster. Blocked → reverse 1.5 s nose towards the line, then aim 1.8 m further along; still stuck after two tries
+within 10 s, or on its side / roof for 1.5 s → `respawn` (Game: `physics.reset`) onto the path.
 
 ## Quality presets
 `QUALITY_PRESETS` in `core/config.ts` (low/medium/high/ultra): pixel ratio, shadow sizes, grass density, particle
 budget, AO, bloom, reflections, AA, terrain detail. Modules read `QualitySettings` at construction. Changing quality
-reloads the page (`Game.setQuality`).
+reloads the page (`Game.setQuality`, async: the garden is saved first). A WebGL context loss pauses the game, saves
+the garden and reloads once the context is restored (baked render targets are not rebuilt in place). A
+devicePixelRatio change (moving the window to another display) resizes the pipeline.
 
 ## Performance budget (M2 Pro, 1280×720, quality=high)
 ≥ 60 fps steady while driving with particles; init ≤ 3 s. Simulation (physics + ground) ≤ 3 ms/frame.
@@ -143,6 +163,7 @@ node scripts/shot.mjs --params "test=1&autopilot=figure8&warp=40&cam=top" --out 
 node scripts/shot.mjs --params "test=1&time=night&autopilot=circle&warp=5" --wait 4 \
      --eval "window.__game.stats()" --out shots/me/night.png
 node scripts/shot.mjs --params "test=1" --shots "cam=chase;cam=cockpit;cam=standing&view=1;time=night" --out shots/me/multi.png
+node scripts/shot.mjs --params "test=1" --eval-file /path/to/probe.js   # probe expression from a file (may be async)
 ```
 URL params (`src/core/params.ts`): `test=1` (fresh garden, no saving, muted), `cam=chase|cockpit|standing|orbit|top`,
 `view=<i>` (standing viewpoint), `time=day|morning|dusk|night|<hour>`, `autopilot=circle|figure8|track|wander`,

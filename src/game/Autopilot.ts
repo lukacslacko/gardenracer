@@ -1,4 +1,9 @@
 // Simple pure-pursuit driver used for demos, test warps (?autopilot=...&warp=...) and attract mode.
+//
+// Speed planning reads the ground's grip along the path (under both wheel lines), so a packed racing line that
+// the car has dug in itself is driven faster, and lawn or gravel slower. Recovery: blocked -> reverse out with
+// the nose swinging towards the line, then aim further along the path for a moment; still stuck after two
+// tries, or lying on its side / roof -> put back onto the path (like a player pressing R).
 import * as THREE from 'three';
 import { clamp } from '../core/math';
 import type { ControlInput, TrackDef, VehicleState } from '../core/types';
@@ -6,6 +11,19 @@ import { DIRT_PATCH } from '../world/layout';
 import { passageCentre } from '../track/trackGeom';
 
 export type AutopilotMode = 'off' | 'circle' | 'figure8' | 'track' | 'wander';
+
+/** surface grip (SurfaceSample.mu) the nominal latAccel / brakeDecel are tuned for: the pristine dirt patch */
+const MU_REF = 0.86;
+/** path grip samples refreshed per drive() call (round robin; the whole path is re-read within a second) */
+const MU_REFRESH = 3;
+/** blocked: reverse this long (s) ... */
+const REVERSE_TIME = 1.5;
+/** ... then aim this much further along the path (m) for RECOVER_TIME seconds */
+const RECOVER_LOOKAHEAD = 1.8;
+const RECOVER_TIME = 1.5;
+/** unstick attempts within ATTEMPT_WINDOW seconds before the car is put back onto the path */
+const MAX_ATTEMPTS = 2;
+const ATTEMPT_WINDOW = 10;
 
 export class Autopilot {
   mode: AutopilotMode = 'off';
@@ -16,10 +34,30 @@ export class Autopilot {
   maxSteer = 0.52;
   /** speed-dependent steering limit of the vehicle (set by Game to physics.steerLimit) */
   steerLimit: ((speed: number) => number) | null = null;
+  /** peak surface friction at (x, z) (GroundSim SurfaceSample.mu; set by Game). Null: MU_REF everywhere. */
+  surfaceMu: ((x: number, z: number) => number) | null = null;
+  /** put the car back on its wheels at (x, z) facing yaw (set by Game to physics.reset) */
+  respawn: ((x: number, z: number, yaw: number) => void) | null = null;
+  /** half the distance between left and right wheels: grip is read under both wheel lines */
+  halfTrack = 0.18;
+  /** lateral acceleration the planner allows (m/s^2) and braking deceleration it assumes, at grip MU_REF */
+  latAccel = 5.5;
+  brakeDecel = 5;
   path: Array<[number, number]> = [];
+  /** number of times the car was put back onto the path (tests) */
+  respawns = 0;
+
+  private pathMu = new Float32Array(0);
+  private muCursor = 0;
   private idx = 0;
+  private clock = 0;
   private stuckT = 0;
   private reverseT = 0;
+  private reverseSteer = 0;
+  private recoverT = 0;
+  private attempts = 0;
+  private attemptT0 = -1e9;
+  private flippedT = 0;
   private readonly fwd = new THREE.Vector3();
 
   setMode(mode: string, track: TrackDef | null = null): void {
@@ -51,6 +89,11 @@ export class Autopilot {
       this.path = catmullRomClosed(pts, 24);
       this.mode = m;
     }
+    this.pathMu = new Float32Array(this.path.length);
+    for (let i = 0; i < this.path.length; i++) this.pathMu[i] = this.sampleMu(i);
+    this.muCursor = 0;
+    this.stuckT = this.reverseT = this.recoverT = this.flippedT = 0;
+    this.attempts = 0;
   }
 
   /** Writes controls for the current state into `out` and returns it. */
@@ -61,6 +104,7 @@ export class Autopilot {
       out.steer = 0;
       return out;
     }
+    this.clock += dt;
     const p = s.position;
     const n = this.path.length;
     // advance closest index (local search)
@@ -87,8 +131,21 @@ export class Autopilot {
       }
     }
     this.idx = best;
+    for (let k = 0; k < MU_REFRESH; k++) {
+      this.pathMu[this.muCursor] = this.sampleMu(this.muCursor);
+      this.muCursor = (this.muCursor + 1) % n;
+    }
+
+    // on its side or roof for a while: back onto the path
+    const qt = s.quaternion;
+    const upY = 1 - 2 * (qt.x * qt.x + qt.z * qt.z);
+    this.flippedT = upY < 0.3 ? this.flippedT + dt : 0;
+    if (this.flippedT > 1.5) return this.putBack(best, out);
+
     const speed = s.forwardSpeed;
-    const look = 1.0 + 0.22 * Math.abs(speed);
+    if (this.recoverT > 0) this.recoverT -= dt;
+    // after backing away from an obstacle, aim further along so the car does not head straight back into it
+    const look = 1.0 + 0.22 * Math.abs(speed) + (this.recoverT > 0 ? RECOVER_LOOKAHEAD : 0);
     let acc = 0;
     let ti = best;
     while (acc < look) {
@@ -112,37 +169,94 @@ export class Autopilot {
     const lim = this.steerLimit ? Math.max(0.05, this.steerLimit(Math.abs(speed))) : this.maxSteer;
     let steer = Math.atan(kappa * this.wheelbase) / lim;
     if (lon < 0) steer = Math.sign(lat || 1);
-    // speed planning: lateral-grip limit from the path curvature ahead, with braking distance
+    // speed planning: lateral-grip limit from the path curvature and surface grip ahead, with braking distance
     const vT = this.plannedSpeed(best, Math.abs(speed));
     let throttle = clamp(0.6 * (vT - speed) + 0.15, -1, 1);
 
     // unstick: reverse out if blocked
     if (this.reverseT > 0) {
       this.reverseT -= dt;
+      // blocked behind as well: give up reversing early
+      if (this.reverseT < REVERSE_TIME - 0.6 && Math.abs(speed) < 0.1) this.reverseT = 0;
+      if (this.reverseT <= 0) this.recoverT = RECOVER_TIME;
       out.throttle = -0.7;
-      out.steer = -clamp(steer, -1, 1);
+      out.steer = this.reverseSteer;
       return out;
     }
     if (throttle > 0.3 && Math.abs(speed) < 0.25) this.stuckT += dt;
     else this.stuckT = Math.max(0, this.stuckT - dt);
+    // pushing against something: do not dig a hole spinning the wheels
+    if (this.stuckT > 0.4 && Math.abs(speed) < 0.3) throttle = Math.min(throttle, 0.4);
     if (this.stuckT > 1.5) {
       this.stuckT = 0;
-      this.reverseT = 1.0;
+      if (this.clock - this.attemptT0 > ATTEMPT_WINDOW) {
+        this.attempts = 0;
+        this.attemptT0 = this.clock;
+      }
+      if (++this.attempts > MAX_ATTEMPTS) return this.putBack(best, out);
+      this.reverseT = REVERSE_TIME;
+      // reversing with the wheels turned away from the target swings the nose towards it
+      this.reverseSteer = lat >= 0 ? -1 : 1;
+      out.throttle = -0.7;
+      out.steer = this.reverseSteer;
+      return out;
     }
     out.throttle = throttle;
     out.steer = clamp(steer, -1, 1);
     return out;
   }
 
-  /** lateral acceleration the planner allows (m/s^2) and braking deceleration it assumes */
-  latAccel = 5.5;
-  brakeDecel = 5;
+  /** Put the car back on the path a little ahead of path point `from`, facing along it. */
+  private putBack(from: number, out: ControlInput): ControlInput {
+    const n = this.path.length;
+    let i = from;
+    let d = 0;
+    while (d < 1.2) {
+      const a = this.path[i];
+      const b = this.path[(i + 1) % n];
+      d += Math.hypot(b[0] - a[0], b[1] - a[1]);
+      i = (i + 1) % n;
+      if (i === from) break;
+    }
+    const a = this.path[i];
+    const b = this.path[(i + 2) % n];
+    this.respawn?.(a[0], a[1], Math.atan2(-(b[0] - a[0]), -(b[1] - a[1])));
+    this.respawns++;
+    this.idx = i;
+    this.stuckT = this.reverseT = this.recoverT = this.flippedT = 0;
+    this.attempts = 0;
+    this.attemptT0 = this.clock;
+    out.throttle = 0;
+    out.steer = 0;
+    return out;
+  }
+
+  /** grip at path point i: mean of the two wheel lines (the worn ruts, not the hump between them) */
+  private sampleMu(i: number): number {
+    const f = this.surfaceMu;
+    if (!f) return MU_REF;
+    const n = this.path.length;
+    const a = this.path[(i - 1 + n) % n];
+    const b = this.path[(i + 1) % n];
+    const c = this.path[i];
+    let tx = b[0] - a[0];
+    let tz = b[1] - a[1];
+    const l = Math.hypot(tx, tz) || 1;
+    tx /= l;
+    tz /= l;
+    const h = this.halfTrack;
+    const mu = 0.5 * (f(c[0] - tz * h, c[1] + tx * h) + f(c[0] + tz * h, c[1] - tx * h));
+    return clamp(Number.isFinite(mu) ? mu : MU_REF, 0.4, 1.15);
+  }
 
   private plannedSpeed(from: number, v: number): number {
     const n = this.path.length;
+    const mu = this.pathMu;
     const horizon = 2 + (v * v) / (2 * this.brakeDecel);
     let dist = 0;
     let vMax = this.targetSpeed;
+    // the worst grip between here and a point limits how hard the car can brake for it
+    let gMin = 2;
     let i = from;
     for (let k = 0; k < n && dist < horizon; k++) {
       const a = this.path[i];
@@ -153,9 +267,11 @@ export class Autopilot {
       let dh = Math.abs(Math.atan2(c[1] - b[1], c[0] - b[0]) - Math.atan2(b[1] - a[1], b[0] - a[0]));
       if (dh > Math.PI) dh = 2 * Math.PI - dh;
       const kappa = dh / Math.max(1e-3, 0.5 * (l1 + l2));
-      const vCurve = Math.sqrt(this.latAccel / Math.max(kappa, 1e-4));
+      const g = (mu.length === n ? mu[(i + 1) % n] : MU_REF) / MU_REF;
+      if (g < gMin) gMin = g;
+      const vCurve = Math.sqrt((this.latAccel * g) / Math.max(kappa, 1e-4));
       // speed we may still carry here given we can brake over `dist` metres before reaching it
-      vMax = Math.min(vMax, Math.sqrt(vCurve * vCurve + 2 * this.brakeDecel * dist));
+      vMax = Math.min(vMax, Math.sqrt(vCurve * vCurve + 2 * this.brakeDecel * gMin * dist));
       dist += l1;
       i = (i + 1) % n;
     }
