@@ -19,6 +19,7 @@ import { GateMarkers } from '../track/GateMarkers';
 import { LapTimer } from '../track/LapTimer';
 import { TrackEditor } from '../track/TrackEditor';
 import { TrackStore } from '../track/TrackStore';
+import { startPose } from '../track/trackGeom';
 import { Hud } from '../ui/Hud';
 import { CarModel } from '../vehicle/CarModel';
 import { VehiclePhysics } from '../vehicle/VehiclePhysics';
@@ -109,11 +110,12 @@ export class Game {
     this.grass = new Grass(scene, this.ground, this.groundTex, q);
     this.garden = new Garden(scene, this.ground, q, renderer);
     this.garden.setGroundUniforms(this.groundTex.uniforms);
+    this.ground.waterDepthProvider = (x, z) => this.garden.waterDepthAt(x, z);
 
     this.physics = new VehiclePhysics(this.ground, DEFAULT_SPEC);
-    this.car = new CarModel(DEFAULT_SPEC);
+    this.car = new CarModel(DEFAULT_SPEC, { quality: q });
     scene.add(this.car.root);
-    this.ghost = new CarModel(DEFAULT_SPEC, { ghost: true });
+    this.ghost = new CarModel(DEFAULT_SPEC, { ghost: true, quality: q });
     this.ghost.root.visible = false;
     scene.add(this.ghost.root);
 
@@ -135,7 +137,15 @@ export class Game {
     this.lapTimer = new LapTimer();
     this.gateMarkers = new GateMarkers(scene, this.ground);
     this.editor = new TrackEditor(container, this.ground, this.trackStore);
-    this.editor.onTrackChanged = (t) => this.setTrack(t);
+    this.editor.onTrackChanged = (t) => {
+      const switched = (t?.id ?? null) !== (this.lapTimer.track?.id ?? null);
+      this.setTrack(t);
+      // a newly chosen track: put the car on its start line
+      if (switched && t) {
+        const sp = startPose(t);
+        if (sp) this.physics.reset(sp.x, sp.z, sp.yaw);
+      }
+    };
     this.editor.onOpenChange = (open) => {
       this.input.enabled = !open;
     };
@@ -164,6 +174,7 @@ export class Game {
     if (this.params.cam) this.cameraRig.setMode(this.params.cam);
     if (this.params.view !== null) this.cameraRig.view = this.params.view;
     this.autopilot.targetSpeed = this.params.apSpeed;
+    this.autopilot.steerLimit = (v) => this.physics.steerLimit(v);
     if (this.params.autopilot) this.autopilot.setMode(this.params.autopilot, this.lapTimer.track);
     this.hud.setVisible(this.params.hud);
     this.paused = this.params.pause;
@@ -256,7 +267,7 @@ export class Game {
     this.particles.update(pdt, cam, night);
     this.groundTex.sync();
     this.car.update(pdt, rs, night);
-    const gp = this.lapTimer.ghostPose();
+    const gp = this.lapTimer.ghostPose(this.paused ? 1 : this.acc / TICK_DT);
     this.ghost.root.visible = !!gp;
     if (gp) {
       this.ghost.root.position.set(gp.x, gp.y, gp.z);

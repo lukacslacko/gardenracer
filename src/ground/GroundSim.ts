@@ -424,8 +424,15 @@ export class GroundSim {
    * fades out over the outer rim). Low ground near the puddle that is not connected to it stays dry.
    */
   waterDepthAt(x: number, z: number): number {
+    if (this.waterDepthProvider) return this.waterDepthProvider(x, z);
     return this.waterAbove(x, z, this.heightAt(x, z));
   }
+
+  /**
+   * Optional override set by Game: the water depth as drawn by the Garden's volume-conserving puddle, so the car
+   * feels exactly the water the player sees. When null, the built-in fixed-level puddle model is used.
+   */
+  waterDepthProvider: ((x: number, z: number) => number) | null = null;
 
   private waterAbove(x: number, z: number, h: number): number {
     let d = 0;
@@ -501,7 +508,7 @@ export class GroundSim {
     out.loose = lerp4(this.loose, k, this.nx, tx, tz);
     out.compaction = lerp4(this.compaction, k, this.nx, tx, tz);
     out.wetness = lerp4(this.wetness, k, this.nx, tx, tz);
-    out.water = this.waterAbove(x, z, out.height);
+    out.water = this.waterDepthProvider ? this.waterDepthProvider(x, z) : this.waterAbove(x, z, out.height);
     return deriveSurface(out);
   }
 

@@ -3,6 +3,7 @@ import * as THREE from 'three';
 import { clamp } from '../core/math';
 import type { ControlInput, TrackDef, VehicleState } from '../core/types';
 import { DIRT_PATCH } from '../world/layout';
+import { passageCentre } from '../track/trackGeom';
 
 export type AutopilotMode = 'off' | 'circle' | 'figure8' | 'track' | 'wander';
 
@@ -13,6 +14,8 @@ export class Autopilot {
   /** steering wheelbase / max angle used for the pursuit law */
   wheelbase = 0.36;
   maxSteer = 0.52;
+  /** speed-dependent steering limit of the vehicle (set by Game to physics.steerLimit) */
+  steerLimit: ((speed: number) => number) | null = null;
   path: Array<[number, number]> = [];
   private idx = 0;
   private stuckT = 0;
@@ -37,7 +40,11 @@ export class Autopilot {
         this.path.push([DIRT_PATCH.x + 3.3 * Math.sin(t), DIRT_PATCH.z + 2.1 * Math.sin(2 * t)]);
       }
     } else if (m === 'track' && track && track.gates.length >= 2) {
-      const mids = track.gates.map((g) => [(g.a.x + g.b.x) / 2, (g.a.z + g.b.z) / 2] as [number, number]);
+      const c = { x: 0, z: 0 };
+      const mids = track.gates.map((g) => {
+        passageCentre(g, c);
+        return [c.x, c.z] as [number, number];
+      });
       this.path = catmullRomClosed(mids, 24);
     } else if (m === 'wander' || m === 'track') {
       const pts: Array<[number, number]> = [[-8, -2.5], [-10.5, 1.8], [-4, 6.2], [3.7, 5.4], [10.4, 1.2], [4.5, -6.4]];
@@ -102,7 +109,8 @@ export class Autopilot {
     const lon = (dx * fx + dz * fz) / fl;
     const L2 = Math.max(0.25, dx * dx + dz * dz);
     const kappa = (2 * lat) / L2;
-    let steer = Math.atan(kappa * this.wheelbase) / this.maxSteer;
+    const lim = this.steerLimit ? Math.max(0.05, this.steerLimit(Math.abs(speed))) : this.maxSteer;
+    let steer = Math.atan(kappa * this.wheelbase) / lim;
     if (lon < 0) steer = Math.sign(lat || 1);
     // curvature ahead for speed planning
     const a = this.path[best];
@@ -112,7 +120,7 @@ export class Autopilot {
     const h2 = Math.atan2(b[1] - m[1], b[0] - m[0]);
     let dh = Math.abs(h2 - h1);
     if (dh > Math.PI) dh = 2 * Math.PI - dh;
-    const vT = this.targetSpeed / (1 + 2.2 * dh);
+    const vT = this.targetSpeed / (1 + (2.2 + 0.25 * this.targetSpeed) * dh);
     let throttle = clamp(0.5 * (vT - speed) + 0.12, -1, 1);
 
     // unstick: reverse out if blocked
