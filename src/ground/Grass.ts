@@ -6,7 +6,8 @@
 //     (nearest first), drops tiles outside the view frustum / range / without grass and sorts the rest into
 //     eight LOD buckets by distance. Each bucket is one instanced draw (instance = tile) of a blade patch with
 //     fewer segments and fewer blades further away -> <= 8 draw calls, front-to-back, no per-blade CPU work
-//     (~0.1 ms CPU per frame).
+//     (~0.1 ms CPU per frame). For zoomed-in cameras (the standing views' telephoto framing) the LOD distance is
+//     scaled by the zoom (settings.zoomDensity caps it), so density follows the on-screen blade size.
 //   * All per-blade work happens in the vertex shader (grassShader.ts): position from a hashed R2 pattern
 //     (stable in world space), ground height / cover / flattening from GroundTextures, static lawn character
 //     from grassMask.ts, wind, car push, LOD fade.
@@ -25,6 +26,9 @@ import { GrassLights } from './grassLights';
 import { buildGrassMask } from './grassMask';
 import { createGrassMaterial, createGrassUniforms, type GrassUniforms } from './grassShader';
 import { createGrassTerrainUniforms, type GrassTerrainUniforms } from './grassTerrain';
+
+/** tan of half the field of view below which the blade LOD follows the zoom (fov 50 deg) */
+const ZOOM_LOD_TAN = Math.tan((25 * Math.PI) / 180);
 
 interface Bucket {
   /** tiles whose nearest point is closer than this (m) */
@@ -54,6 +58,12 @@ export interface GrassSettings {
   translucency: number;
   stripes: number;
   ao: number;
+  /** max density gain for zoomed-in (telephoto) cameras: blade density follows the on-screen size, i.e. the
+   *  distance scaled by tan(fov/2) / tan(25 deg), down to 1 / zoomDensity (1 = off; fov >= 50 deg is never affected) */
+  zoomDensity: number;
+  /** 0..1: how much distant pristine lawn drops its per-blade highlights (bleached tips, grazing sheen, single dry
+   *  blades) so it reads as a smooth lawn rather than pale whiskers (1 = default, 0 = every blade as up close) */
+  farCalm: number;
 }
 
 export class Grass {
@@ -120,6 +130,8 @@ export class Grass {
       translucency: 1,
       stripes: 1,
       ao: 1,
+      farCalm: 1,
+      zoomDensity: 2,
     };
     this.bladesPerTile = Math.round(4200 * Math.min(1.6, q) * GRASS_TILE * GRASS_TILE);
 
@@ -203,17 +215,25 @@ export class Grass {
     u.uCamPos.value.set(cx, cy, cz);
     u.uTime.value = time;
     let pixAngle = 0.0012;
+    // LOD distance scale: the standing cameras zoom in to frame the car (fov down to ~10 deg); there a blade 12 m
+    // away is drawn as large as one 3 m away in the chase view, and the distance-based density left a sparse
+    // stubble of single blades over the terrain. Density (and the LOD bucket) follow the on-screen size instead,
+    // capped by settings.zoomDensity (a narrow frustum holds few tiles, so the blade count stays below the chase
+    // view's).
+    let lodScale = 1;
     if ((camera as THREE.PerspectiveCamera).isPerspectiveCamera) {
       const pc = camera as THREE.PerspectiveCamera;
       const hPx = Math.max(240, window.innerHeight * Math.min(window.devicePixelRatio || 1, this.pixelRatioCap));
-      pixAngle = (2 * Math.tan(THREE.MathUtils.degToRad(pc.fov) * 0.5)) / (pc.zoom * hPx);
+      const tanHalf = Math.tan(THREE.MathUtils.degToRad(pc.fov) * 0.5) / pc.zoom;
+      pixAngle = (2 * tanHalf) / hPx;
+      lodScale = Math.min(1, Math.max(1 / Math.max(1, s.zoomDensity), tanHalf / ZOOM_LOD_TAN));
     }
     u.uPixelAngle.value = pixAngle;
-    u.uLod.value.set(s.fullDensityRadius, s.falloff, s.range, 0);
+    u.uLod.value.set(s.fullDensityRadius, s.falloff, s.range, lodScale);
     this.terrainUniforms.uGrassLod.value.set(s.fullDensityRadius, s.falloff, s.range, this.object.visible ? 1 : 0);
     const spacing = 1 / Math.sqrt(this.bladesPerTile / (GRASS_TILE * GRASS_TILE));
     u.uBlade.value.set(s.minHeight, s.maxHeight, s.width, spacing * 0.55);
-    u.uLook.value.set(s.translucency, s.stripes, s.ao, 0);
+    u.uLook.value.set(s.translucency, s.stripes, s.ao, Math.min(1, Math.max(0, s.farCalm)));
     const w = this.wind;
     if (w.auto) {
       const a = 0.65 + 0.35 * Math.sin(time * 0.031) + 0.15 * Math.sin(time * 0.083 + 1.7);
@@ -268,7 +288,8 @@ export class Grass {
       this.box.max.set(x0 + T + 0.05, y1, z0 + T + 0.05);
       if (!this.frustum.intersectsBox(this.box)) continue;
       let b = 0;
-      while (d >= B[b].maxDist) b++;
+      const dl = d * lodScale;
+      while (dl >= B[b].maxDist) b++;
       const bk = B[b];
       const arr = bk.tiles.array as Float32Array;
       arr[bk.n * 2] = tx;

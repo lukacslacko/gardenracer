@@ -31,7 +31,7 @@ export interface GrassUniforms {
   uCamPos: THREE.IUniform<THREE.Vector3>;
   /** world size of one pixel per metre of distance */
   uPixelAngle: THREE.IUniform<number>;
-  /** x full-density radius D0, y density falloff exponent, z max range, w unused */
+  /** x full-density radius D0, y density falloff exponent, z max range, w LOD distance scale (telephoto zoom, <= 1) */
   uLod: THREE.IUniform<THREE.Vector4>;
   /** x min height, y max height, z base width, w root jitter amplitude (m) */
   uBlade: THREE.IUniform<THREE.Vector4>;
@@ -58,7 +58,7 @@ export interface GrassUniforms {
   uColWorn: THREE.IUniform<THREE.Color>;
   uColClover: THREE.IUniform<THREE.Color>;
   uColSoil: THREE.IUniform<THREE.Color>;
-  /** x translucency strength, y stripe sheen strength, z AO strength, w unused */
+  /** x translucency strength, y stripe sheen strength, z AO strength, w distant-lawn calming strength */
   uLook: THREE.IUniform<THREE.Vector4>;
 }
 
@@ -69,7 +69,7 @@ export function createGrassUniforms(mask: THREE.Texture, maskXform: THREE.Vector
     uTime: { value: 0 },
     uCamPos: { value: new THREE.Vector3() },
     uPixelAngle: { value: 0.001 },
-    uLod: { value: new THREE.Vector4(2.5, 1.4, 20, 0) },
+    uLod: { value: new THREE.Vector4(2.5, 1.4, 20, 1) },
     uBlade: { value: new THREE.Vector4(0.03, 0.065, 0.004, 0.004) },
     uWind: { value: new THREE.Vector4(0.8, 0.6, 0.08, 0) },
     uWindOfs: { value: new THREE.Vector2() },
@@ -89,7 +89,7 @@ export function createGrassUniforms(mask: THREE.Texture, maskXform: THREE.Vector
     uColWorn: { value: lin(0x8a7d45) },
     uColClover: { value: lin(0x3a6e31) },
     uColSoil: { value: lin(0x5a4430) },
-    uLook: { value: new THREE.Vector4(1, 1, 1, 0) },
+    uLook: { value: new THREE.Vector4(1, 1, 1, 1) },
   };
 }
 
@@ -126,7 +126,7 @@ uniform vec3 uColSoil;
 uniform vec4 uLook;
 varying vec4 vGrassA;   // t, side, ao, kind (0 grass, 1 clover, 2 daisy)
 varying vec3 vGrassCol; // linear albedo
-varying vec4 vGrassB;   // roughness, translucency, far blend, unused
+varying vec4 vGrassB;   // roughness, translucency, far blend, specular scale
 varying vec3 vGrassRound; // view-space cross-section rounding (added after the double-side flip)
 
 uint gHash(uint x) {
@@ -177,13 +177,14 @@ const VERT_MAIN = /* glsl */ `
   float gDh = length(gFromCam);
   // the 3D distance below is >= gDh, so blades whose rank is above the density at gDh are gone anyway:
   // reject them before any texture fetch (the LOD buckets over-provision blades by up to ~40 %)
-  if (gDh > uLod.z || gRank >= min(1.0, pow(uLod.x / max(gDh, 0.01), uLod.y))) {
+  // (density follows the on-screen size: uLod.w < 1 scales the distance down for zoomed-in cameras)
+  if (gDh > uLod.z || gRank >= min(1.0, pow(uLod.x / max(gDh * uLod.w, 0.01), uLod.y))) {
     gl_Position = vec4(0.0, 0.0, -2.0, 1.0); return;
   }
   float gGround = groundHeight(gRoot);
   float gD = length(vec3(gFromCam.x, gGround - uCamPos.y, gFromCam.y));
   // LOD: blades of rank above the local density shrink away smoothly
-  float gDens = min(1.0, pow(uLod.x / max(gD, 0.01), uLod.y));
+  float gDens = min(1.0, pow(uLod.x / max(gD * uLod.w, 0.01), uLod.y));
   float gFade = (1.0 - smoothstep(gDens * 0.72, gDens, gRank)) * (1.0 - smoothstep(uLod.z * 0.62, uLod.z, gD));
   if (gFade <= 0.002) { gl_Position = vec4(0.0, 0.0, -2.0, 1.0); return; }
 
@@ -402,16 +403,28 @@ const VERT_MAIN = /* glsl */ `
 
   // ---- appearance ----
   float gFar = 0.22 + 0.6 * smoothstep(2.0, 14.0, gD);
+  // Distant lawn: a blade there stands for a patch of lawn and is drawn >= 1 px wide, so its own highlights (a sun-
+  // bleached tip, the specular sheen at grazing angles, mostly toward the sun or the bright sky) and single straw-
+  // coloured blades of a dry patch turn into pale upright whiskers / a frosted look, far brighter than the lawn
+  // they stand for. They fade out with distance so the pristine lawn converges to a smooth, slightly varied green
+  // (dry patches to a muted, uniform tint); pressed blades (the tracks' mowing-stripe sheen) keep theirs.
+  float gCalm = smoothstep(2.5, 9.0, gD) * uLook.w;
+  float gCalmS = gCalm * (1.0 - gFlat);
   float gDry = gM.b;
   // large-scale lushness follows the mask's height variation (taller = lusher, darker, bluer)
   float gLushV = clamp((gM.g * 2.0 - 1.0) * 5.0, -1.0, 1.0);
-  vec3 gCol = mix(uColLush, uColMid, clamp(gB(gH1, 1) - 0.35 * gLushV, 0.0, 1.0));
-  gCol = mix(gCol, uColYellow, smoothstep(0.55, 1.0, gB(gH3, 2)) * 0.55);
+  // per-blade shade variation; far away pulled 60 % toward its mean (0.5 resp. E[smoothstep(0.55, 1, u)] * 0.55),
+  // so single yellow-green blades do not read as pale strokes either
+  float gVarK = 1.0 - 0.6 * gCalm;
+  vec3 gCol = mix(uColLush, uColMid, clamp(mix(0.5, gB(gH1, 1), gVarK) - 0.35 * gLushV, 0.0, 1.0));
+  gCol = mix(gCol, uColYellow, mix(0.124, smoothstep(0.55, 1.0, gB(gH3, 2)) * 0.55, gVarK));
   gCol *= 1.0 - 0.12 * gLushV;
-  gCol = mix(gCol, uColDry, smoothstep(0.1, 0.8, gDry) * (0.3 + 0.7 * gB(gH3, 3)) * 0.9);
+  // (far away the straw colour is also darkened: the terrain under the blades has no dry patches, and straw blades
+  // ~2x brighter than the green would stand out against it one by one)
+  gCol = mix(gCol, uColDry * (1.0 - 0.25 * gCalm), smoothstep(0.1, 0.8, gDry) * mix(0.3 + 0.7 * gB(gH3, 3), 0.3, gCalm) * 0.9);
   float gTipK = gB(gH1, 2) < 0.22 + 0.5 * gDry ? 0.8 : 0.15;
   // pressed blades are bruised rather than sun-bleached at the tips
-  gTipK *= 1.0 - 0.8 * gFlat;
+  gTipK *= (1.0 - 0.8 * gFlat) * (1.0 - 0.85 * gCalm);
   gCol = mix(gCol, uColTip, smoothstep(0.5, 1.0, gT) * gTipK);
   float gWear = 1.0 - smoothstep(0.35, 0.95, gS1.r);
   gCol = mix(gCol, uColWorn, gWear * 0.7);
@@ -445,7 +458,10 @@ const VERT_MAIN = /* glsl */ `
   float gRough = mix(0.5, 0.28, gWet) + gLie * (0.1 * gNearK - 0.06 * (1.0 - gNearK) * max(gAway, 0.0));
   gRough = mix(gRough, 0.66, gClover);
   gRough = mix(gRough, 0.55, gFlower);
-  vGrassB = vec4(gRough, uLook.x * mix(0.45, 1.0, gT) * mix(1.0, 0.6, gLeafy) * (1.0 - gDust), mix(gFar, 0.25 * gHead, gFlower), 0.0);
+  // distant pristine lawn: duller, weaker specular (w = specular scale, applied to F0 and F90 in the fragment stage)
+  gRough = mix(gRough, max(gRough, 0.7), gCalmS * (1.0 - 0.6 * gWet));
+  float gSpec = 1.0 - 0.8 * gCalmS;
+  vGrassB = vec4(gRough, uLook.x * mix(0.45, 1.0, gT) * mix(1.0, 0.6, gLeafy) * (1.0 - gDust) * (1.0 - 0.35 * gCalmS), mix(gFar, 0.25 * gHead, gFlower), gSpec);
   vGrassRound = normalMatrix * (gSv * (gSide * 0.6 * (1.0 - gFar) * (1.0 - 0.7 * gLeafy) * (1.0 - gHead)));
 `;
 
@@ -493,6 +509,14 @@ const FRAG_COLOR = /* glsl */ `
     gAlb = mix( gAlb, vec3( 0.15, 0.21, 0.13 ), gBand * 0.45 );
   }
   diffuseColor.rgb = gAlb * vGrassA.z;
+`;
+
+// specular scale (distant pristine lawn): F0 and F90, so direct and IBL specular both drop and the diffuse layer
+// keeps the energy (three's 1 - F weighting)
+const FRAG_SPECULAR = /* glsl */ `
+  material.specularColor *= vGrassB.w;
+  material.specularColorBlended *= vGrassB.w;
+  material.specularF90 *= vGrassB.w;
 `;
 
 const FRAG_NORMAL = /* glsl */ `
@@ -564,6 +588,7 @@ export function createGrassMaterial(
       .replace('#include <lights_physical_pars_fragment>', `#include <lights_physical_pars_fragment>\n${FRAG_LIGHT}`)
       .replace('#include <color_fragment>', FRAG_COLOR)
       .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\nroughnessFactor = vGrassB.x;')
+      .replace('#include <lights_physical_fragment>', `#include <lights_physical_fragment>\n${FRAG_SPECULAR}`)
       .replace('#include <normal_fragment_begin>', `#include <normal_fragment_begin>\n${FRAG_NORMAL}`)
       .replace(
         '#include <lights_fragment_end>',
