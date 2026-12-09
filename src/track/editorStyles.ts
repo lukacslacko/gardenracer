@@ -173,8 +173,12 @@ export const EDITOR_CSS = /* css */ `
   border-radius: 8px; opacity: 0; pointer-events: none; transition: opacity 90ms;
   background: linear-gradient(90deg, rgba(27,34,31,0) 0, rgba(27,34,31,0.97) 20px);
 }
-.tp-gate.sel .tp-gact { background: linear-gradient(90deg, rgba(31,44,52,0) 0, rgba(31,44,52,0.98) 20px); }
 .tp-gate:hover .tp-gact, .tp-gate.sel .tp-gact { opacity: 1; pointer-events: auto; }
+/* the selected gate keeps its full name readable: its actions get a line of their own under the label */
+.tp-gate.sel .tp-glabel div:first-child { white-space: normal; overflow-wrap: anywhere; }
+.tp-gate.sel .tp-gact {
+  position: static; transform: none; grid-column: 2; justify-self: start; padding: 2px 0 0; margin-left: -4px; background: none;
+}
 .tp-gdir { display: inline-flex; vertical-align: -3px; margin-left: 2px; color: var(--tp-text); opacity: 0.8; }
 .tp-gact .tp-btn { width: 24px; height: 24px; padding: 0; border: none; background: transparent; border-radius: 6px; color: var(--tp-muted); }
 .tp-gact .tp-btn:hover { background: rgba(255,255,255,0.1); color: var(--tp-text); }

@@ -40,6 +40,8 @@ export interface GateOpening {
   length: number;
   /** obstacles (not anchors) whose body lies on the gate line */
   blockers: Obstacle[];
+  /** the gate lies along the fence (never far enough from it for the car to drive through) */
+  alongFence?: boolean;
 }
 
 const clamp01 = (v: number) => (v < 0 ? 0 : v > 1 ? 1 : v);
@@ -212,6 +214,42 @@ function freeIntervals(covered: Interval[]): Interval[] {
   return out;
 }
 
+/**
+ * Parameter interval [t0, t1] of the segment a->b inside the garden rectangle shrunk by `inset` (Liang-Barsky), or
+ * null when it stays outside. `out` receives the interval.
+ */
+function clipToGarden(ax: number, az: number, bx: number, bz: number, inset: number, out: Interval): Interval | null {
+  const dx = bx - ax;
+  const dz = bz - az;
+  let t0 = 0;
+  let t1 = 1;
+  const edge = (p: number, q: number): boolean => {
+    // p * t <= q must hold
+    if (Math.abs(p) < 1e-12) return q >= 0;
+    const r = q / p;
+    if (p < 0) {
+      if (r > t1) return false;
+      if (r > t0) t0 = r;
+    } else {
+      if (r < t0) return false;
+      if (r < t1) t1 = r;
+    }
+    return true;
+  };
+  if (
+    !edge(-dx, ax - (WORLD.minX + inset)) ||
+    !edge(dx, WORLD.maxX - inset - ax) ||
+    !edge(-dz, az - (WORLD.minZ + inset)) ||
+    !edge(dz, WORLD.maxZ - inset - az)
+  ) {
+    return null;
+  }
+  if (t1 <= t0) return null;
+  out.t0 = t0;
+  out.t1 = t1;
+  return out;
+}
+
 /** Analyse the passage a gate leaves for the car (obstacle bodies, anchors, fence). */
 export function gateOpening(g: Gate): GateOpening {
   const ax = g.a.x;
@@ -229,6 +267,37 @@ export function gateOpening(g: Gate): GateOpening {
     if (!o.soft) hard.push({ t0: hit.t0, t1: hit.t1 });
     if (o.id !== g.a.anchor && o.id !== g.b.anchor) blockers.push(o);
   }
+  // The fence is a body like any other: the parts of the gate beyond its inner face are covered. And the car's centre
+  // never gets closer to the boards than half its width, so a gate that never gets that far into the garden (both
+  // ends on the same fence side, a line hugging the fence) cannot be driven through at all.
+  let alongFence = false;
+  const iv: Interval = { t0: 0, t1: 1 };
+  if (length > 1e-6) {
+    const reach = clipToGarden(ax, az, bx, bz, FENCE_INSET + CAR_WIDTH * 0.5, iv);
+    if (!reach || (reach.t1 - reach.t0) * length < 0.01) {
+      alongFence = true;
+      hard.push({ t0: 0, t1: 1 });
+      all.push({ t0: 0, t1: 1 });
+    } else {
+      // tolerance: endpoints anchored to the fence sit exactly on its inner face
+      const inside = clipToGarden(ax, az, bx, bz, FENCE_INSET - 1e-4, iv);
+      if (!inside) {
+        hard.push({ t0: 0, t1: 1 });
+        all.push({ t0: 0, t1: 1 });
+      } else {
+        const i0 = inside.t0;
+        const i1 = inside.t1;
+        if (i0 > 0) {
+          hard.push({ t0: 0, t1: i0 });
+          all.push({ t0: 0, t1: i0 });
+        }
+        if (i1 < 1) {
+          hard.push({ t0: i1, t1: 1 });
+          all.push({ t0: i1, t1: 1 });
+        }
+      }
+    }
+  }
   const best = (iv: Interval[]): Interval => {
     let b: Interval = { t0: 0.5, t1: 0.5 };
     for (const f of iv) if (f.t1 - f.t0 > b.t1 - b.t0) b = f;
@@ -236,7 +305,7 @@ export function gateOpening(g: Gate): GateOpening {
   };
   const main = best(freeIntervals(hard));
   const clear = best(freeIntervals(all));
-  return {
+  const out: GateOpening = {
     t0: main.t0,
     t1: main.t1,
     width: (main.t1 - main.t0) * length,
@@ -244,6 +313,8 @@ export function gateOpening(g: Gate): GateOpening {
     length,
     blockers,
   };
+  if (alongFence) out.alongFence = true;
+  return out;
 }
 
 export const gateMidX = (g: Gate) => (g.a.x + g.b.x) * 0.5;
@@ -329,16 +400,40 @@ export function gateNormal(g: Gate, out: { x: number; z: number }): { x: number;
 export function startPose(t: TrackDef, back = 1.6): { x: number; z: number; yaw: number } | null {
   const g = t.gates[0];
   if (!g) return null;
-  const c = passageCentre(g, { x: 0, z: 0 });
+  const op = gateOpening(g);
+  const tc = (op.t0 + op.t1) * 0.5;
+  const c = { x: g.a.x + (g.b.x - g.a.x) * tc, z: g.a.z + (g.b.z - g.a.z) * tc };
   let n = gateNormal(g, { x: 0, z: 0 });
   if (g.dir === 0 && t.gates.length > 1) {
     // either-way start: face towards gate 1
     const g1 = passageCentre(t.gates[1], { x: 0, z: 0 });
     if ((g1.x - c.x) * n.x + (g1.z - c.z) * n.z < 0) n = { x: -n.x, z: -n.z };
   }
-  const x = c.x - n.x * back;
-  const z = c.z - n.z * back;
-  return { x, z, yaw: Math.atan2(-n.x, -n.z) };
+  const yaw = Math.atan2(-n.x, -n.z);
+  // the car must not start outside the fence or inside a trunk / bush: come closer to the line (down to 0.5 m),
+  // then try sliding along the passage
+  const len = op.length || 1;
+  const ux = (g.b.x - g.a.x) / len;
+  const uz = (g.b.z - g.a.z) / len;
+  const half = ((op.t1 - op.t0) * len) / 2;
+  const slides = [0, 0.15, -0.15, 0.3, -0.3, 0.45, -0.45, 0.6, -0.6];
+  for (const s of slides) {
+    if (s !== 0 && Math.abs(s) > half - CAR_WIDTH * 0.5) continue;
+    for (let b = back; b >= 0.5 - 1e-9; b -= 0.1) {
+      const x = c.x + ux * s - n.x * b;
+      const z = c.z + uz * s - n.z * b;
+      if (startClear(x, z)) return { x, z, yaw };
+    }
+  }
+  return { x: c.x - n.x * back, z: c.z - n.z * back, yaw };
+}
+
+/** Room for the car body at (x, z): a car width from the fence boards and from every obstacle body. */
+function startClear(x: number, z: number): boolean {
+  const m = FENCE_INSET + CAR_WIDTH;
+  if (x < WORLD.minX + m || x > WORLD.maxX - m || z < WORLD.minZ + m || z > WORLD.maxZ - m) return false;
+  for (const o of OBSTACLES) if (obstacleSurfaceDist(o, x, z) < CAR_WIDTH) return false;
+  return true;
 }
 
 /** Stable short hash of a track's gate geometry: records (best lap, ghost) are only valid for the same gates. */
@@ -389,7 +484,11 @@ export function validateTrack(t: TrackDef): TrackIssue[] {
       out.push({
         level: 'error',
         gate: i,
-        msg: by.length ? `Blocked by ${by.join(', ')} — no ${cm(CAR_WIDTH)} gap left.` : `Gap ${cm(Math.max(0, o.width))} is narrower than the car (${cm(CAR_WIDTH)}).`,
+        msg: o.alongFence
+          ? 'Runs along the fence — the car cannot drive through it. Put one end across the gap.'
+          : by.length
+            ? `Blocked by ${by.join(', ')} — no ${cm(CAR_WIDTH)} gap left.`
+            : `Gap ${cm(Math.max(0, o.width))} is narrower than the car (${cm(CAR_WIDTH)}).`,
       });
     } else {
       const hardBlock = o.blockers.filter((b) => !b.soft);
@@ -410,17 +509,30 @@ export function validateTrack(t: TrackDef): TrackIssue[] {
         out.push({ level: 'warn', gate: i, msg: `Very close to gate ${gateName((i + 1) % n)}.` });
       }
     }
+    // an automatic direction that came out "either way": the line from the previous gate to the next runs almost
+    // along this one (or doubles back through it) — a gate placed like that is nearly always a mistake, and it turns
+    // off the wrong-way check for it
+    const tg = g as TrackGate;
+    if (n >= 3 && tg.autoDir && g.dir === 0 && o.width >= CAR_WIDTH + 0.04) {
+      out.push({ level: 'warn', gate: i, msg: 'The line runs almost along this gate — turn it across the line, or it counts either way.' });
+    }
   }
-  routeCrossings(t, out);
+  routeChecks(t, out);
   return out;
 }
 
+/** Clearance (m) the line between gates should keep from hard bodies and the fence: half the car plus a margin. */
+const LINE_CLEARANCE = CAR_WIDTH * 0.5 + 0.1;
+
 /**
- * The natural line from gate i to gate i+1 (the same Catmull-Rom through the passage centres the planner draws)
- * must not run through a gate that is still to come (or the finish): the lap timer would count that gate early and
- * the lap would be thrown out as "missed". Warn on the gate that gets in the way.
+ * The natural line from gate i to gate i+1 (the same Catmull-Rom through the passage centres the planner draws and the
+ * autopilot drives):
+ *  - must not run through a gate that is still to come (or the finish): the lap timer would count that gate early
+ *    and the lap would be thrown out as "missed" (warned on the gate that gets in the way);
+ *  - should keep the car clear of trunks, lamp posts, rocks, the shed and the fence (warned on gate i+1, the one to
+ *    move or to add a gate before).
  */
-function routeCrossings(t: TrackDef, out: TrackIssue[]): void {
+function routeChecks(t: TrackDef, out: TrackIssue[]): void {
   const n = t.gates.length;
   if (n < 3) return;
   const px: number[] = [];
@@ -431,16 +543,23 @@ function routeCrossings(t: TrackDef, out: TrackIssue[]): void {
     px.push(c.x);
     pz.push(c.z);
   }
-  const PER = 16;
+  const PER = 24;
   const flagged = new Set<number>();
+  const clipped = new Set<string>();
+  const fx0 = WORLD.minX + FENCE_INSET + LINE_CLEARANCE;
+  const fx1 = WORLD.maxX - FENCE_INSET - LINE_CLEARANCE;
+  const fz0 = WORLD.minZ + FENCE_INSET + LINE_CLEARANCE;
+  const fz1 = WORLD.maxZ - FENCE_INSET - LINE_CLEARANCE;
   for (let i = 0; i < n; i++) {
     const i0 = (i - 1 + n) % n;
     const i2 = (i + 1) % n;
     const i3 = (i + 2) % n;
     // last leg (towards the finish): every other gate is already passed, the timer ignores them
-    if (i2 === 0) continue;
+    const checkGates = i2 !== 0;
+    const leg = `${gateName(i)} to ${gateName(i2)}`;
     let lx = px[i];
     let lz = pz[i];
+    let fenceHit = false;
     for (let s = 1; s <= PER; s++) {
       const u = s / PER;
       const u2 = u * u;
@@ -449,6 +568,26 @@ function routeCrossings(t: TrackDef, out: TrackIssue[]): void {
         0.5 * (2 * b + (-a + cc) * u + (2 * a - 5 * b + 4 * cc - d) * u2 + (-a + 3 * b - 3 * cc + d) * u3);
       const x = cr(px[i0], px[i], px[i2], px[i3]);
       const z = cr(pz[i0], pz[i], pz[i2], pz[i3]);
+      // hard bodies near the line (distance from the body to this piece of the line)
+      for (const o of OBSTACLES) {
+        if (o.soft) continue;
+        const key = `${i}|${o.id}`;
+        if (clipped.has(key)) continue;
+        const d = o.shape === 'box' ? obstacleSurfaceDist(o, x, z) : distToSegment(o.x, o.z, lx, lz, x, z) - o.radius;
+        if (d < LINE_CLEARANCE) {
+          clipped.add(key);
+          out.push({ level: 'warn', gate: i2, msg: `The line from ${leg} clips ${o.name} — move a gate or add one to steer round it.` });
+        }
+      }
+      if (!fenceHit && (x < fx0 || x > fx1 || z < fz0 || z > fz1)) {
+        fenceHit = true;
+        out.push({ level: 'warn', gate: i2, msg: `The line from ${leg} runs into the fence — move a gate or add one to steer round it.` });
+      }
+      if (!checkGates) {
+        lx = x;
+        lz = z;
+        continue;
+      }
       for (let j = 0; j < n; j++) {
         // only gates still to come on this leg (later ones and the finish) matter; passed gates are ignored by the timer
         if (j === i || j === i2 || flagged.has(j) || (j !== 0 && j < i2)) continue;

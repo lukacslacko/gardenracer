@@ -282,7 +282,7 @@ export class Game {
     this.grass.update(pdt, cam, this.time, night, rs);
     this.garden.update(pdt, this.time, night, cam, rs);
     this.lighting.update(dt, rs.position, cam);
-    this.gateMarkers.update(dt, this.lapTimer.state, night, this.time);
+    this.gateMarkers.update(dt, this.lapTimer.state, night, this.time, rs);
     if (this.editor.isOpen) {
       _fwd.set(0, 0, -1).applyQuaternion(rs.quaternion);
       this.editor.setCar(rs.position.x, rs.position.z, Math.atan2(-_fwd.x, -_fwd.z));
