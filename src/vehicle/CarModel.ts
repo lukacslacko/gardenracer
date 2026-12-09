@@ -12,6 +12,7 @@ import type { QualitySettings } from '../core/config';
 import { bus } from '../core/events';
 import { clamp, damp } from '../core/math';
 import type { VehicleState } from '../core/types';
+import { HEADLIGHT, makeHeadlightCookie, TAIL_GLOW, TailGlowDecal } from './modelLights';
 import { makeCarMaterials, makeDirtUniforms, makeGhostMaterial, type CarMaterials, type DirtUniforms } from './modelMaterials';
 import { buildCarParts, type CarParts } from './modelParts';
 import { CarRig, SPUR, PINION } from './modelRig';
@@ -38,6 +39,7 @@ interface SharedGeometry {
 
 const geometryCache = new WeakMap<VehicleSpec, SharedGeometry>();
 let sharedTextures: { atlas: THREE.Texture; livery: THREE.Texture; pbr: THREE.Texture; sidewall: THREE.Texture; noise: THREE.Texture } | null = null;
+let headlightCookie: THREE.DataTexture | null = null;
 
 function getTextures(quality?: QualitySettings) {
   if (!sharedTextures) {
@@ -49,21 +51,17 @@ function getTextures(quality?: QualitySettings) {
 }
 
 /**
- * Headlights: the two LED pods drive two SpotLights with different jobs. A light 9 cm above the ground lights the
- * ground with E = I h / r^3, so one symmetric cone either burns out the first metre or never reaches the garden. So:
- *  - [1] "beam": narrow, aimed slightly UP, casts the shadow: its lower edge meets the ground ~1 m out and it lights
- *        tree trunks / fence / bushes far ahead (what the cockpit camera needs at night);
- *  - [0] "flood": wide, dim, aimed down: the pool of light right in front of the car.
- * Intensities in candela, angles in rad, aim = elevation of the cone axis (rad, + up). Tunable at integration.
+ * Headlights: both LED pods are represented by ONE shadow-casting SpotLight between them whose beam pattern comes
+ * from a cookie texture (see modelLights.ts): dim steeply downwards, a broad hot spot near the horizon. Every light
+ * is shaded in every lit fragment of the garden, so the car owns exactly one. The red tail / brake glow on the
+ * ground is an additive decal instead of a PointLight. Tunables: HEADLIGHT / TAIL_GLOW in modelLights.ts.
  */
-export const HEADLIGHT = {
-  beam: { cd: 40, angle: 0.22, penumbra: 0.7, aim: 0.06, distance: 24 },
-  flood: { cd: 1.3, angle: 0.85, penumbra: 1.0, aim: -0.2, distance: 6 },
-  /** LED lens emissive level (bloom) */
-  lens: 14,
-};
-/** tail/brake glow point light (candela) at level 1 (tail ~0.1, brake ~0.4) */
-const TAIL_CD = 0.05;
+export { HEADLIGHT, TAIL_GLOW };
+/** headlight mount (chassis frame): centred between the two LED pods, just ahead of their lenses */
+const HEAD_POS = new THREE.Vector3(0, -0.002, -0.279);
+/** colours of the ground glow (linear) */
+const GLOW_RED = new THREE.Color(0xff2412);
+const GLOW_WHITE = new THREE.Color(0xfff4ea);
 const IDENTITY = new THREE.Matrix4();
 const G_UP = 9.81;
 /** sim substep */
@@ -73,26 +71,31 @@ export class CarModel {
   readonly root = new THREE.Group();
   /**
    * cockpit ("sitting in the car") eye position in chassis-local coordinates: a scale driver's eyes inside the cab,
-   * ~5 cm behind the steering wheel, 3 cm under the roof; the A-pillars, roof and dash frame the view (works with a
-   * near plane down to 0.01 and a vertical FOV up to ~80 deg). Set from the built geometry.
+   * just behind the windscreen top and ~2 cm under the roof; roof edge, thin A-pillars and the dash frame the view
+   * (works with a near plane down to 0.01 and a vertical FOV up to ~80 deg). Set from the built geometry; updated
+   * every frame so it rides on the body (shell wobble) like the cab around it.
    */
-  readonly cockpitEye = new THREE.Vector3(0, 0.094, -0.004);
-  /** bumper camera position in chassis-local coordinates (just above the front bumper, ahead of the nose) */
-  readonly hoodEye = new THREE.Vector3(0, 0.0065, -0.268);
+  readonly cockpitEye = new THREE.Vector3(0, 0.103, -0.026);
+  /** bumper camera position in chassis-local coordinates (above the nose tip, over the lawn's grass blades) */
+  readonly hoodEye = new THREE.Vector3(0, 0.042, -0.254);
   headlightsOn = false;
 
   /** current dirt state 0..1 (read-only for HUD/debug; use setDirt()/clean() to change) */
   readonly dirt = { chassis: 0, body: 0, tyre: 0, wet: 0, mud: 0 };
 
   private readonly ghost: boolean;
+  /** cockpit eye with the body at rest (cockpitEye follows the body's wobble) */
+  private readonly eyeBase = new THREE.Vector3();
   private readonly chassis = new THREE.Group();
   private readonly rig: CarRig;
   private readonly springs: SpringSet;
   private readonly meshes: THREE.SkinnedMesh[] = [];
   private readonly mats: CarMaterials | null = null;
   private readonly dirtU: DirtUniforms | null = null;
-  private readonly headSpots: THREE.SpotLight[] = [];
-  private readonly tailGlow: THREE.PointLight | null = null;
+  private readonly headSpot: THREE.SpotLight | null = null;
+  private readonly lightList: THREE.Light[] = [];
+  private readonly tailGlow: TailGlowDecal | null = null;
+  private glowFade = 0;
   private headLevel = 0;
   private brakeLevel = 0;
   private reverseLevel = 0;
@@ -152,6 +155,7 @@ export class CarModel {
       geometryCache.set(spec, shared);
     }
     this.cockpitEye.copy(shared.parts.cockpitEye);
+    this.eyeBase.copy(shared.parts.cockpitEye);
     this.hoodEye.copy(shared.parts.hoodEye);
     this.springs = new SpringSet(this.rig);
 
@@ -195,42 +199,51 @@ export class CarModel {
       add(shared.uber, this.mats.uber, true, true, 'car-parts');
       add(shared.tyre, this.mats.tyre, true, true, 'car-tyres');
       add(this.springs.geometry, this.mats.spring, true, true, 'car-springs');
-      add(shared.shell, this.mats.shell, true, true, 'car-shell');
+      const shellMesh = add(shared.shell, this.mats.shell, true, true, 'car-shell');
+      // inside of the cab: dark backing coat from outside, light from the driver's seat (see modelMaterials BACKING)
+      const cabView = this.mats.cabView;
+      shellMesh.onBeforeRender = (_r, _s, camera) => {
+        _cam.setFromMatrixPosition(camera.matrixWorld);
+        this.chassis.worldToLocal(_cam);
+        cabView.value = Math.abs(_cam.x) < CAB.halfX && _cam.y > CAB.y0 && _cam.y < CAB.y1 && _cam.z > CAB.z0 && _cam.z < CAB.z1 ? 1 : 0;
+      };
       add(shared.glass, this.mats.glass, false, false, 'car-glass', 1);
       add(shared.led, this.mats.led, false, false, 'car-leds');
 
-      // lights: created once, only intensities animate afterwards (see ARCHITECTURE.md)
+      // lights: created once, only intensities animate afterwards (see ARCHITECTURE.md). The cookie must be there
+      // from the start (adding / removing a map later changes the light state and recompiles every program).
       const spotShadow = opts.quality ? opts.quality.spotShadowMapSize : 1024;
-      shared.parts.headlights.forEach((p, i) => {
-        const h = i === 1 ? HEADLIGHT.beam : HEADLIGHT.flood;
-        const s = new THREE.SpotLight(0xfff1de, 0, h.distance, h.angle, h.penumbra, 2);
-        s.name = `car-headlight-${i === 1 ? 'beam' : 'flood'}`;
-        s.position.copy(p);
-        const t = new THREE.Object3D();
-        t.position.set(p.x, p.y + Math.tan(h.aim) * 4, p.z - 4.0);
-        this.root.add(t);
-        s.target = t;
-        if (i === 1 && spotShadow > 0) {
-          s.castShadow = true;
-          s.shadow.mapSize.set(spotShadow, spotShadow);
-          s.shadow.camera.near = 0.04;
-          s.shadow.camera.far = 16;
-          s.shadow.bias = -0.00015;
-          s.shadow.normalBias = 0.012;
-          s.shadow.autoUpdate = false;
-        }
-        this.root.add(s);
-        this.headSpots.push(s);
-      });
-      const pl = new THREE.PointLight(0xff2412, 0, 0.42, 2);
-      pl.name = 'car-tailglow';
-      pl.position.copy(shared.parts.tailLight);
-      this.root.add(pl);
-      this.tailGlow = pl;
+      const H = HEADLIGHT;
+      const s = new THREE.SpotLight(0xfff1de, 0, H.distance, H.angle, H.penumbra, H.decay);
+      s.name = 'car-headlight';
+      s.position.copy(HEAD_POS);
+      s.map = headlightCookie ??= makeHeadlightCookie();
+      const t = new THREE.Object3D();
+      t.position.set(HEAD_POS.x, HEAD_POS.y, HEAD_POS.z - 4.0);
+      this.root.add(t);
+      s.target = t;
+      // Texture units: on 'ultra' (a shadow map for every garden lamp) the terrain shader already samples 16 textures,
+      // the hardware limit on most GPUs; the cookie takes one more. There the headlight gives up its shadow map and
+      // keeps the cookie (the beam pattern is what keeps the lawn ahead of the car from burning out).
+      const unitsTight = opts.quality?.level === 'ultra';
+      if (spotShadow > 0 && !unitsTight) {
+        s.castShadow = true;
+        s.shadow.mapSize.set(spotShadow, spotShadow);
+        s.shadow.camera.near = 0.04;
+        s.shadow.camera.far = H.distance;
+        s.shadow.bias = -0.00015;
+        s.shadow.normalBias = 0.012;
+        s.shadow.autoUpdate = false;
+      }
+      this.root.add(s);
+      this.headSpot = s;
+      this.lightList.push(s);
+      this.tailGlow = new TailGlowDecal();
+      this.root.add(this.tailGlow.mesh);
 
       // shadow LOD: only the major parts go into shadow maps (screws, gear teeth, tread knobs... are skipped via the
       // draw range), and nothing at all into our own headlight's map (the whole car sits behind that light)
-      const own = this.headSpots[1]?.castShadow ? this.headSpots[1].shadow.camera : null;
+      const own = s.castShadow ? s.shadow.camera : null;
       for (const m of this.meshes) {
         if (!m.castShadow) continue;
         const major = (m.geometry.userData.shadowCount as number | undefined) ?? Infinity;
@@ -259,14 +272,12 @@ export class CarModel {
 
   /** All real light objects of the car (Game toggles their visibility via `lightsActive`, see ARCHITECTURE.md). */
   get lights(): THREE.Light[] {
-    const out: THREE.Light[] = [...this.headSpots];
-    if (this.tailGlow) out.push(this.tailGlow);
-    return out;
+    return this.lightList;
   }
 
-  /** True while any car light is (fading) on — Game hides the light objects otherwise to save GPU time. */
+  /** True while the headlight is (fading) on — Game hides the light object otherwise to save GPU time. */
   get lightsActive(): boolean {
-    return this.headlightsOn || this.headLevel > 0.002 || this.tailLevel > 0.002;
+    return this.headlightsOn || this.headLevel > 0.002;
   }
 
   /** Wash the car (removes all dust and mud). */
@@ -316,6 +327,11 @@ export class CarModel {
     if (dt > 0) this.simulate(dt, state);
     rig.poseBody(this.roll, this.pitch, this.heave);
     rig.poseAntenna(this.antX, this.antZ);
+    // the driver sits in the cab: the cockpit eye rides on the body like the dash and the pillars around it
+    if (!this.ghost) {
+      const body = rig.bone(rig.bBody);
+      this.cockpitEye.copy(this.eyeBase).applyQuaternion(body.quaternion).add(body.position);
+    }
     const motorRad = (Math.abs(state.motorRpm) * Math.PI * 2) / 60;
     this.fan += dt * (70 + 160 * Math.abs(state.throttle) + 0.002 * motorRad);
     this.spur += dt * motorRad * (PINION.r / SPUR.r) * Math.sign(state.forwardSpeed || 1);
@@ -337,16 +353,18 @@ export class CarModel {
     const tailOn = this.headlightsOn || night > 0.35 ? 1 : 0;
     this.tailLevel += (tailOn - this.tailLevel) * damp(6, ldt);
     const head = this.headLevel * this.headLevel * (3 - 2 * this.headLevel);
-    const hs = this.headSpots;
-    if (hs.length === 2) {
-      hs[0].intensity = HEADLIGHT.flood.cd * head;
-      hs[1].intensity = HEADLIGHT.beam.cd * head;
-      if (hs[1].castShadow) hs[1].shadow.autoUpdate = head > 0.01;
+    const hs = this.headSpot;
+    if (hs) {
+      hs.intensity = HEADLIGHT.cdBase * head;
+      if (hs.castShadow) hs.shadow.autoUpdate = head > 0.01;
+      // the cookie is projected through the shadow camera: keep its "up" on the car's up so the beam pattern rolls
+      // and pitches with the car
+      hs.shadow.camera.up.set(0, 1, 0).applyQuaternion(state.quaternion);
     }
-    // the glow on the ground only reads in the dark (in daylight it would just tint the rear parts red)
+    // the glow on the ground only reads in the dark
     const n = clamp((night - 0.08) / 0.55, 0, 1);
     const dark = n * n * (3 - 2 * n);
-    if (this.tailGlow) this.tailGlow.intensity = TAIL_CD * dark * (this.tailLevel * 0.1 + this.brakeLevel * 0.4 + this.reverseLevel * 0.12);
+    if (this.tailGlow) this.placeGlow(state, dark, ldt);
     const lv = this.mats!.ledLevels.value;
     lv.x = head * HEADLIGHT.lens;
     lv.y = this.tailLevel * 1.8 + this.brakeLevel * 5;
@@ -389,17 +407,21 @@ export class CarModel {
     const fx = this.felt.x, fy = this.felt.y - G_UP, fz = this.felt.z;
     const v = s.forwardSpeed;
     this.simAcc = Math.min(this.simAcc + dt, 0.1);
-    // body on posts: ~7 Hz, light damping; antenna: ~3.2 Hz, very light damping
-    const wb = 2 * Math.PI * 7, zb = 0.22;
+    // Body on its posts: a soft ~5 Hz rock that lags the chassis, lightly damped. The gains exaggerate what the
+    // rubber-mounted shell really does so the lean reads from the chase camera: ~3.4 deg of extra roll at 0.8 g on
+    // top of the chassis' own ~2.3 deg, ~2.5 deg of extra squat / dive. Heave stays stiffer (~7 Hz).
+    // Antenna: ~3.2 Hz, very light damping.
+    const wb = 2 * Math.PI * 5, zb = 0.24;
+    const wh = 2 * Math.PI * 7, zh = 0.22;
     const wa = 2 * Math.PI * 3.2, za = 0.07;
     while (this.simAcc >= SIM_DT) {
       this.simAcc -= SIM_DT;
       const h = SIM_DT;
-      this.rollV += (-wb * wb * this.roll - 2 * zb * wb * this.rollV + 5.0 * fx - 0.25 * this.angAcc.z) * h;
+      this.rollV += (-wb * wb * this.roll - 2 * zb * wb * this.rollV + 7.5 * fx - 0.35 * this.angAcc.z) * h;
       this.roll += this.rollV * h;
-      this.pitchV += (-wb * wb * this.pitch - 2 * zb * wb * this.pitchV - 4.0 * fz - 0.25 * this.angAcc.x) * h;
+      this.pitchV += (-wb * wb * this.pitch - 2 * zb * wb * this.pitchV - 5.5 * fz - 0.35 * this.angAcc.x) * h;
       this.pitch += this.pitchV * h;
-      this.heaveV += (-wb * wb * this.heave - 2 * zb * wb * this.heaveV - 0.55 * fy) * h;
+      this.heaveV += (-wh * wh * this.heave - 2 * zh * wh * this.heaveV - 0.55 * fy) * h;
       this.heave += this.heaveV * h;
       const drag = 0.0016 * v * Math.abs(v);
       this.antXV += (-wa * wa * (this.antX - drag) - 2 * za * wa * this.antXV - 4.6 * fz - 0.9 * this.angAcc.x) * h;
@@ -407,8 +429,8 @@ export class CarModel {
       this.antZV += (-wa * wa * this.antZ - 2 * za * wa * this.antZV + 4.6 * fx - 0.9 * this.angAcc.z) * h;
       this.antZ += this.antZV * h;
     }
-    this.roll = clamp(this.roll, -0.06, 0.06);
-    this.pitch = clamp(this.pitch, -0.045, 0.045);
+    this.roll = clamp(this.roll, -0.11, 0.11);
+    this.pitch = clamp(this.pitch, -0.08, 0.08);
     this.heave = clamp(this.heave, -0.007, 0.005);
     this.antX = clamp(this.antX, -1.0, 1.0);
     this.antZ = clamp(this.antZ, -1.0, 1.0);
@@ -416,6 +438,48 @@ export class CarModel {
     if (!Number.isFinite(this.roll + this.rollV + this.pitch + this.pitchV + this.heave + this.heaveV + this.antX + this.antXV + this.antZ + this.antZV)) {
       this.resetMotion();
     }
+  }
+
+  /** Tail / brake / reverse glow decal on the plane through the rear tyre contacts (fades out in the air). */
+  private placeGlow(s: VehicleState, dark: number, dt: number): void {
+    const glow = this.tailGlow!;
+    const G = TAIL_GLOW;
+    const k = (G.cd * G.albedo) / Math.PI;
+    const red = k * dark * (this.tailLevel * 0.1 + this.brakeLevel * 0.4);
+    const white = k * dark * this.reverseLevel * 0.12;
+    let n = 0;
+    _gc.set(0, 0, 0);
+    _gn.set(0, 0, 0);
+    for (let i = 2; i < 4; i++) {
+      const w = s.wheels[i];
+      if (!w.contact) continue;
+      _gc.add(w.contactPoint);
+      _gn.add(w.contactNormal);
+      n++;
+    }
+    this.glowFade += ((n > 0 ? 1 : 0) - this.glowFade) * damp(n > 0 ? 12 : 25, dt);
+    const level = (red + white) * this.glowFade;
+    const m = glow.mesh;
+    if (n === 0 || !(level > 1e-5) || !(_gn.lengthSq() > 1e-8)) {
+      m.visible = false;
+      return;
+    }
+    // world -> chassis frame
+    _qi.copy(s.quaternion).invert();
+    _gc.multiplyScalar(1 / n).sub(s.position).applyQuaternion(_qi);
+    _gn.normalize().applyQuaternion(_qi);
+    // height of the virtual source above that plane; the decal lies on the plane right under it
+    const h = Math.max(_gs.copy(G.src).sub(_gc).dot(_gn), 0.012);
+    if (!Number.isFinite(h) || h > 0.3) {
+      m.visible = false;
+      return;
+    }
+    m.position.copy(G.src).addScaledVector(_gn, 0.003 - h);
+    m.quaternion.setFromUnitVectors(_up, _gn);
+    glow.params.value.set(h, 0, G.range);
+    const a = red * this.glowFade, b = white * this.glowFade;
+    glow.color.value.setRGB(GLOW_RED.r * a + GLOW_WHITE.r * b, GLOW_RED.g * a + GLOW_WHITE.g * b, GLOW_RED.b * a + GLOW_WHITE.b * b);
+    m.visible = true;
   }
 
   private resetMotion(): void {
@@ -517,3 +581,10 @@ const _qi = new THREE.Quaternion();
 const _a = new THREE.Vector3();
 const _w = new THREE.Vector3();
 const _fw = new THREE.Vector3();
+const _cam = new THREE.Vector3();
+/** the cab volume (chassis frame) inside which the camera counts as "sitting in the car" */
+const CAB = { halfX: 0.075, y0: 0.05, y1: 0.13, z0: -0.12, z1: 0.07 };
+const _gc = new THREE.Vector3();
+const _gn = new THREE.Vector3();
+const _gs = new THREE.Vector3();
+const _up = new THREE.Vector3(0, 1, 0);

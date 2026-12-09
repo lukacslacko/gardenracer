@@ -94,8 +94,8 @@ const BLEND_K = 0.016;
 const CAB_Z0 = -0.14;
 
 /** front/back edges of the windscreen + side windows (z) */
-export const WINDSCREEN = { z0: -0.114, z1: -0.044, pillar: 0.0068 };
-export const SIDE_WINDOW = { z0: -0.101, z1: 0.064, top: 0.0055, bottom: 0.0045 };
+export const WINDSCREEN = { z0: -0.114, z1: -0.044, pillar: 0.0042 };
+export const SIDE_WINDOW = { z0: -0.101, z1: 0.064, top: 0.0038, bottom: 0.0045 };
 export const REAR_WINDOW = { z0: 0.062, z1: 0.106, halfX: 0.036 };
 
 function smax(a: number, b: number, k: number): number {

@@ -362,12 +362,18 @@ export function buildCarParts(rig: CarRig): CarParts {
     roundPoly(rb, rpts, 0.003);
     uber.add(plateXZ(rb, -0.035, 0.022, 0.002, 6), R0, LOOK.plastic);
     uber.add(box(0.096, 0.004, 0.04, 0.0015), R0, LOOK.plastic, mat(0, -0.0365, 0.225, -0.15));
+    // LED blocks sit in the curved back face of the bumper (embedded 1.5 mm, standing 4.5 mm proud, square to it)
+    const rEdge = (x: number) => 0.252 - 0.01 * (x / 0.076) ** 2;
+    const rTilt = (x: number) => Math.atan((2 * 0.01 * x) / 0.076 ** 2);
     for (const sx of [-1, 1]) {
+      const x = sx * 0.052;
       led.extraValue = 1;
-      led.add(box(0.016, 0.0065, 0.002, 0.0008), R0, { color: '#ff1a12', rough: 0.4, metal: 0 }, mat(sx * 0.052, -0.022, 0.2525));
+      led.add(box(0.016, 0.0065, 0.006, 0.0008), R0, { color: '#ff1a12', rough: 0.4, metal: 0 }, mat(x, -0.022, rEdge(x) + 0.0015, 0, rTilt(x), 0));
+      // reverse lights: a pair of small white LEDs inboard of the tail lights
+      const xr = sx * 0.029;
+      led.extraValue = 2;
+      led.add(box(0.009, 0.0055, 0.006, 0.0008), R0, { color: '#ffffff', rough: 0.4, metal: 0 }, mat(xr, -0.022, rEdge(xr) + 0.0015, 0, rTilt(xr), 0));
     }
-    led.extraValue = 2;
-    led.add(box(0.01, 0.0055, 0.002, 0.0008), R0, { color: '#ffffff', rough: 0.4, metal: 0 }, mat(0, -0.022, 0.2522));
     led.extraValue = 0;
 
     // wing mount struts (rear tower -> wing)
@@ -437,9 +443,12 @@ export function buildCarParts(rig: CarRig): CarParts {
 
   buildInterior(rig, uber, led);
 
-  // camera points: cockpit eye inside the cab, hood cam above the nose
-  const cockpitEye = v3(0, 0.094, -0.004);
-  const hoodEye = v3(0, 0.0065, -0.268);
+  // camera points. Cockpit: a scale driver's eyes just behind the windscreen top, 2 cm under the roof: the roof
+  // edge sits at the top of a ~77 deg frame, the A-pillars and the dash frame the sides and the bottom and the
+  // bonnet line (~15 deg down) leaves the ground from ~0.4 m ahead of the nose in view. Bumper cam: just above the
+  // nose tip, high enough (~13 cm above the ground) to look over the lawn instead of into the grass blades.
+  const cockpitEye = v3(0, 0.103, -0.026);
+  const hoodEye = v3(0, 0.042, -0.254);
 
   return {
     uber, tyre, shell, glass, led, shellData,
@@ -463,8 +472,8 @@ function interiorHalfWidth(z: number, y: number, inset: number): number {
 /** Scale cockpit: carbon dash following the cab's inner shape, two gauges, steering wheel (bone, turns). */
 function buildInterior(rig: CarRig, uber: SkinBatch, led: SkinBatch): void {
   const B = rig.bBody;
-  const z0 = -0.1132, z1 = -0.066;
-  const yAt = (z: number) => 0.068 - ((z - z0) / (z1 - z0)) * 0.004;
+  const z0 = -0.1132, z1 = -0.074;
+  const yAt = (z: number) => 0.068 - ((z - z0) / (z1 - z0)) * 0.0035;
   const NZ = 10, NX = 12;
   const P: number[] = [], U: number[] = [], I: number[] = [];
   const cr = ATLAS.carbon;
@@ -484,14 +493,14 @@ function buildInterior(rig: CarRig, uber: SkinBatch, led: SkinBatch): void {
       I.push(a, c, b, b, c, d);
     }
   }
-  // fascia: vertical face at the back edge dropping 16 mm
+  // fascia: vertical face at the back edge dropping 8 mm
   const base = P.length / 3;
   const yb = yAt(z1);
   const hwb = interiorHalfWidth(z1, yb, 0.0018);
   for (let i = 0; i <= NX; i++) {
     const x = -hwb + (2 * hwb * i) / NX;
-    P.push(x, yb, z1, x, yb - 0.016, z1 + 0.002);
-    U.push(cr[0] + ((x + 0.07) / 0.14) * (cr[2] - cr[0]), cr[1], cr[0] + ((x + 0.07) / 0.14) * (cr[2] - cr[0]), cr[1] + 0.03);
+    P.push(x, yb, z1, x, yb - 0.008, z1 + 0.0015);
+    U.push(cr[0] + ((x + 0.07) / 0.14) * (cr[2] - cr[0]), cr[1], cr[0] + ((x + 0.07) / 0.14) * (cr[2] - cr[0]), cr[1] + 0.015);
   }
   for (let i = 0; i < NX; i++) {
     const a = base + i * 2, b = a + 1, c = a + 2, d = a + 3;
@@ -502,11 +511,11 @@ function buildInterior(rig: CarRig, uber: SkinBatch, led: SkinBatch): void {
   dash.setAttribute('uv', new THREE.Float32BufferAttribute(U, 2));
   dash.setIndex(I);
   dash.computeVertexNormals();
-  uber.add(dash, B, { color: '#ffffff', rough: 0.38, metal: 0.1, uvRect: [0, 0, 1, 1] });
+  uber.add(dash, B, { color: '#ffffff', rough: 0.5, metal: 0.05, uvRect: [0, 0, 1, 1] });
   // gauge binnacle + dials
   const g = ATLAS.gauge;
   for (const x of [-0.016, 0.016]) {
-    const m = mat(x, yAt(-0.074) + 0.0032, -0.074, -1.05);
+    const m = mat(x, yAt(-0.084) + 0.0032, -0.084, -1.05);
     uber.add(cylZ(0.0058, 0.006, 18), B, LOOK.plastic, chain(mat(0, 0, -0.003), m));
     const face = new THREE.CircleGeometry(0.0049, 20);
     uber.add(face, B, { color: '#ffffff', rough: 0.25, metal: 0, uvRect: g }, chain(mat(0, 0, 0.0002), m));
