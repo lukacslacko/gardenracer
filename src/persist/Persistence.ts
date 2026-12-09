@@ -37,6 +37,8 @@ export class GroundPersistence {
   private fp = 0;
   private generation = 0;
   private saving: Promise<void> | null = null;
+  /** the running save should stop yielding (page hidden) */
+  private urgent = false;
   private savedVersion = -1;
   private timer: ReturnType<typeof setInterval> | null = null;
   private readonly key: string;
@@ -119,19 +121,24 @@ export class GroundPersistence {
     }
   }
 
-  /** Save now (no-op if a save is already running). `urgent` = do not yield between work slices. */
+  /**
+   * Save now. `urgent` = do not yield between work slices (page being hidden: timers are throttled there). If a
+   * save is already running it is returned instead — switched to urgent mode when this call is urgent.
+   */
   save(urgent = false): Promise<void> {
+    if (urgent) this.urgent = true;
     if (this.saving) return this.saving;
     const gen = this.generation;
     const version = this.ground.version;
+    const isUrgent = () => this.urgent;
     this.saving = (async () => {
       const t0 = performance.now();
       try {
         const db = await this.openDb();
         if (!db || gen !== this.generation) return;
-        const raw = await encodeGround(this.ground, this.fingerprint(), urgent, () => gen !== this.generation);
+        const raw = await encodeGround(this.ground, this.fingerprint(), isUrgent, () => gen !== this.generation);
         if (!raw || gen !== this.generation) return;
-        const packed = await gzip(raw, urgent);
+        const packed = await gzip(raw, isUrgent);
         if (gen !== this.generation) return;
         const rec: SaveRecord = {
           fp: this.fingerprint(), savedAt: Date.now(), compressed: packed !== null,
@@ -149,6 +156,7 @@ export class GroundPersistence {
       }
     })().finally(() => {
       this.saving = null;
+      this.urgent = false;
     });
     return this.saving;
   }
@@ -162,29 +170,35 @@ export class GroundPersistence {
     await this.request(db, 'readwrite', (s) => s.delete(this.key));
   }
 
+  private maybeSave(urgent: boolean): void {
+    if (this.ground.version !== this.savedVersion) void this.save(urgent);
+  }
+
+  private readonly onVisibility = (): void => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') this.maybeSave(true);
+  };
+
+  private readonly onPageHide = (): void => this.maybeSave(true);
+
   /** Periodic autosave + save on page hide. */
   startAutoSave(intervalS = 20): void {
     if (this.timer !== null) return;
-    const maybeSave = (urgent: boolean) => {
-      if (this.ground.version !== this.savedVersion) void this.save(urgent);
-    };
-    this.timer = setInterval(() => maybeSave(false), Math.max(2, intervalS) * 1000);
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'hidden') maybeSave(true);
-      });
-    }
-    if (typeof window !== 'undefined') window.addEventListener('pagehide', () => maybeSave(true));
+    this.timer = setInterval(() => this.maybeSave(false), Math.max(2, intervalS) * 1000);
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', this.onVisibility);
+    if (typeof window !== 'undefined') window.addEventListener('pagehide', this.onPageHide);
   }
 
+  /** Stop the periodic autosave and the save-on-hide listeners. */
   stopAutoSave(): void {
     if (this.timer !== null) clearInterval(this.timer);
     this.timer = null;
+    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', this.onVisibility);
+    if (typeof window !== 'undefined') window.removeEventListener('pagehide', this.onPageHide);
   }
 }
 
 /** gzip via CompressionStream, fed in chunks with yields so a large buffer never blocks a frame for long. */
-async function gzip(data: Uint8Array<ArrayBuffer>, urgent: boolean): Promise<ArrayBuffer | null> {
+async function gzip(data: Uint8Array<ArrayBuffer>, isUrgent: () => boolean): Promise<ArrayBuffer | null> {
   if (typeof CompressionStream === 'undefined') return null;
   try {
     const cs = new CompressionStream('gzip');
@@ -194,7 +208,7 @@ async function gzip(data: Uint8Array<ArrayBuffer>, urgent: boolean): Promise<Arr
     const CHUNK = 1 << 18;
     for (let off = 0; off < data.byteLength; off += CHUNK) {
       await writer.write(data.subarray(off, Math.min(data.byteLength, off + CHUNK)));
-      if (!urgent) await new Promise((r) => setTimeout(r, 0));
+      if (!isUrgent()) await new Promise((r) => setTimeout(r, 0));
     }
     await writer.close();
     return await result;

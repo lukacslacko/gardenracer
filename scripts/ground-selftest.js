@@ -124,6 +124,16 @@
   const d = net(1, 2);
   check('step independence: 4 substeps within 10 %', Math.abs(b / a - 1) < 0.1, b / a);
   check('step independence: half-rate calls within 10 %', Math.abs(d / a - 1) < 0.1, d / a);
+
+  // 9. a parked car only consolidates the soil under it (bounded dent, no bulldozed berms) and then stops changing
+  g.reset();
+  gp.vcar({ path: 'spin', ax: -4.0, az: -3.0, yaw: Math.PI / 2, speed: 0, seconds: 300, spin: 0, particles: false });
+  const pk = gp.defStats(-4.4, -3.4, -3.6, -2.6);
+  check('parked car: dent bounded (mm > -7)', pk.minMM > -7, pk.minMM);
+  check('parked car: no berms (mm < 0.5)', pk.maxMM < 0.5, pk.maxMM);
+  const v0 = g.version;
+  gp.vcar({ path: 'spin', ax: -4.0, az: -3.0, yaw: Math.PI / 2, speed: 0, seconds: 1, spin: 0, particles: false, tick: false });
+  check('parked car: ground settles (no version bumps)', g.version === v0, g.version - v0);
   g.reset();
 
   return { ok: checks.every((x) => x.ok), failed: checks.filter((x) => !x.ok).map((x) => x.name), checks };

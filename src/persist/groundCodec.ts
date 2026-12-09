@@ -63,11 +63,12 @@ const now = (): number => (typeof performance !== 'undefined' ? performance.now(
 const yieldToFrame = (): Promise<void> => new Promise((r) => setTimeout(r, 0));
 
 /**
- * Encode the current state. Work is sliced into chunks of ~`sliceMs` with yields in between (unless `urgent`).
+ * Encode the current state. Work is sliced into chunks of ~`sliceMs` with yields in between (unless `isUrgent()`,
+ * which is polled so a save that is already running can switch to unsliced mode when the page gets hidden).
  * `isCancelled` is polled between slices.
  */
 export async function encodeGround(
-  g: GroundSim, fingerprint: number, urgent: boolean, isCancelled: () => boolean, sliceMs = 3,
+  g: GroundSim, fingerprint: number, isUrgent: () => boolean, isCancelled: () => boolean, sliceMs = 3,
 ): Promise<Uint8Array<ArrayBuffer> | null> {
   const fields = g.persistentFields();
   const pristine = g.pristineFields();
@@ -120,7 +121,7 @@ export async function encodeGround(
           prev = d;
         }
       }
-      if (!urgent && (q & 15) === 15 && now() - sliceStart > sliceMs) {
+      if ((q & 15) === 15 && now() - sliceStart > sliceMs && !isUrgent()) {
         await yieldToFrame();
         if (isCancelled()) return null;
         sliceStart = now();

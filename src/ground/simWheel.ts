@@ -51,6 +51,8 @@ class WheelAcc {
   vpz = 0;
   /** wheel surface speed relative to the hub (m/s, + = rolling forward) */
   tread = 0;
+  /** wheelspin (true) vs braking / locked wheel (false) */
+  spinning = false;
   sl = 0;
   st = 0;
   aL = 1;
@@ -67,6 +69,7 @@ class WheelAcc {
     this.clip = this.cX = this.cZ = this.cAge = 0;
     this.dust = this.water = this.wAge = this.idle = 0;
     this.vpx = this.vpz = this.tread = this.sl = this.st = this.speed = 0;
+    this.spinning = false;
   }
 }
 
@@ -213,8 +216,12 @@ export class WheelDeformer {
     this.cAT = 1 - aL;
     this.cSlipPow = vs > 0.02 ? muAt * Math.tanh(vs / P.slipSat) * vs : 0;
     this.cSlipF = Math.tanh(vs / 1.5);
+    // wheelspin (forwards or in reverse): the tread runs faster than the ground in the same direction
+    // (slipLong and tread speed share the sign); otherwise the wheel is braking / locked and ploughs
+    const vLong0 = dist > 1e-7 ? (dx * fx + dz * fz) / dt : 0;
+    const spinning = sl * (vLong0 + sl) > 0;
     let ejL = P.ejectSpin * sstep(0.3, 3, asl);
-    if (sl < 0) ejL *= 0.25; // braking mostly ploughs material ahead
+    if (!spinning) ejL *= 0.25; // braking mostly ploughs material ahead
     const ejT = P.ejectSlide * sstep(0.8, 4, ast);
     let fEj = (aL * ejL + (1 - aL) * ejT) * (1 + 0.25 * sstep(0.5, 0.9, wetAt));
     if (fEj > 0.85) fEj = 0.85;
@@ -240,12 +247,14 @@ export class WheelDeformer {
     let nSeg = 1;
     if (dist > P.maxSegment) nSeg = Math.ceil(dist / P.maxSegment);
     const sdt = dt / nSeg;
+    let changed = false;
     for (let q = 0; q < nSeg; q++) {
       const a = q / nSeg;
       const b = (q + 1) / nSeg;
-      this.segment(x0 + dx * a, z0 + dz * a, x0 + dx * b, z0 + dz * b, sdt, 0);
+      if (this.segment(x0 + dx * a, z0 + dz * a, x0 + dx * b, z0 + dz * b, sdt, 0)) changed = true;
     }
-    g.version++;
+    // a parked car converges to a steady state: stop bumping the version (autosave) once nothing changes
+    if (changed) g.version++;
     if (this.picked > 0) g.tyreMud[wi] += this.picked * g.cell * g.cell;
 
     // ---- tyre water: wet tyres print wet tracks and dry over a few metres ----
@@ -267,6 +276,7 @@ export class WheelDeformer {
     }
     const vLong = A.vpx * fx + A.vpz * fz;
     A.tread = vLong + sl; // slipLong := wheel surface speed - ground speed along fwd
+    A.spinning = spinning;
     A.sl = sl;
     A.st = st;
     A.aL = aL;
@@ -332,7 +342,8 @@ export class WheelDeformer {
 
   // ------------------------------------------------------------------------------------------------
 
-  private segment(ax: number, az: number, bx: number, bz: number, dts: number, depth: number): void {
+  /** Deform the cells swept by the patch from a to b. Returns true if any cell value changed. */
+  private segment(ax: number, az: number, bx: number, bz: number, dts: number, depth: number): boolean {
     const g = this.g;
     const P = g.params;
     const nx = g.nx;
@@ -363,7 +374,7 @@ export class WheelDeformer {
     if (cj0 < 0) cj0 = 0;
     if (ci1 > nx - 1) ci1 = nx - 1;
     if (cj1 > nz - 1) cj1 = nz - 1;
-    if (ci1 < ci0 || cj1 < cj0) return;
+    if (ci1 < ci0 || cj1 < cj0) return false;
     const wi0 = Math.max(0, ci0 - MARGIN);
     const wi1 = Math.min(nx, ci1 + 1 + MARGIN);
     const wj0 = Math.max(0, cj0 - MARGIN);
@@ -374,10 +385,11 @@ export class WheelDeformer {
       if (depth < 8) {
         const mx = (ax + bx) * 0.5;
         const mz = (az + bz) * 0.5;
-        this.segment(ax, az, mx, mz, dts * 0.5, depth + 1);
-        this.segment(mx, mz, bx, bz, dts * 0.5, depth + 1);
+        const c1 = this.segment(ax, az, mx, mz, dts * 0.5, depth + 1);
+        const c2 = this.segment(mx, mz, bx, bz, dts * 0.5, depth + 1);
+        return c1 || c2;
       }
-      return;
+      return false;
     }
     this.wi0 = wi0;
     this.wj0 = wj0;
@@ -450,8 +462,11 @@ export class WheelDeformer {
     const kDigF = P.kDigFirm;
     const hdDry = P.hardDepthDry;
     const hdWet = P.hardDepthWet;
+    const floorDry = P.digFloorDry;
+    const floorWet = P.digFloorWet;
     const rand = g.rand;
     let compacted = 0;
+    let changed = false;
 
     for (let j = cj0; j <= cj1; j++) {
       const zc = minZ + (j + 0.5) * cell;
@@ -499,7 +514,11 @@ export class WheelDeformer {
         const pc = pPatch * prof;
         let pr = pc * invPRef;
         if (pr > 2.5) pr = 2.5;
-        const pf = dtau * (invChord + creep);
+        // rolling passes (load cycles) vs. sustained static load: a parked tyre consolidates the soil under it
+        // (compaction, bearing failure, grass flattening — all bounded) but does not bulldoze, scuff turf, push
+        // gravel aside or accumulate cyclic creep, which only load/unload cycles do.
+        const pfRoll = dtau * invChord;
+        const pf = pfRoll + dtau * creep;
         const tu = dts * dtau;
         const k = j * nx + i;
 
@@ -529,7 +548,9 @@ export class WheelDeformer {
           const fl0 = GF[k];
           let a = P.kFlatten * pf * pr;
           if (a > 1) a = 1;
-          GF[k] = fl0 + (1 - fl0) * a;
+          const nf = Math.fround(fl0 + (1 - fl0) * a);
+          if (nf !== fl0) changed = true;
+          GF[k] = nf;
           const wb = fl0 < 0.02 ? 1 : a;
           let ddx = FX[k] * (1 - wb) + mdx * wb;
           let ddz = FZ[k] * (1 - wb) + mdz * wb;
@@ -541,9 +562,10 @@ export class WheelDeformer {
             ddx = mdx;
             ddz = mdz;
           }
+          if (Math.fround(ddx) !== FX[k] || Math.fround(ddz) !== FZ[k]) changed = true;
           FX[k] = ddx;
           FZ[k] = ddz;
-          let tr = P.kTrample * pf * pr * (0.6 + 0.8 * wetF);
+          let tr = P.kTrample * pfRoll * pr * (0.6 + 0.8 * wetF);
           if (tr > gr) tr = gr;
           gr -= tr;
           this.anySlow = true;
@@ -553,31 +575,34 @@ export class WheelDeformer {
         if (L > 1e-7) {
           const sat = sstep(0.75, 1.0, wv);
           let lc = L * P.kLooseCompact * pf * pr * (1 - 0.7 * sat);
-          let lp = L * P.kLoosePush * pf * (0.35 + 0.65 * sstep(0, 0.01, L)) * slideK * (1 + wetF);
+          let lp = L * P.kLoosePush * pfRoll * (0.35 + 0.65 * sstep(0, 0.01, L)) * slideK * (1 + wetF);
           const tot = lc + lp;
-          if (tot > 0.9 * L) {
-            const f = (0.9 * L) / tot;
-            lc *= f;
-            lp *= f;
+          // below 0.01 um per call the layer is consolidated (a parked tyre would otherwise creep on for minutes)
+          if (tot > 1e-8) {
+            if (tot > 0.9 * L) {
+              const f = (0.9 * L) / tot;
+              lc *= f;
+              lp *= f;
+            }
+            L -= lc + lp;
+            const lost = lc * P.looseVoid;
+            h -= lost + lp;
+            compacted += lost;
+            // fresh soil incorporated into the firm top is less compacted
+            if (c > 0.3) {
+              let f = (lc - lost) / 0.02;
+              if (f > 1) f = 1;
+              c -= (c - 0.3) * f;
+            }
+            side += lp * (1 - bow);
+            fwdPile += lp * bow;
           }
-          L -= lc + lp;
-          const lost = lc * P.looseVoid;
-          h -= lost + lp;
-          compacted += lost;
-          // fresh soil incorporated into the firm top is less compacted
-          if (c > 0.3) {
-            let f = (lc - lost) / 0.02;
-            if (f > 1) f = 1;
-            c -= (c - 0.3) * f;
-          }
-          side += lp * (1 - bow);
-          fwdPile += lp * bow;
         }
 
         // 3. firm soil compaction towards c_eq(p)
         let ceq = P.cEqRef * Math.pow(pc * invPRef, P.cEqExp);
         if (ceq > 0.98) ceq = 0.98;
-        if (c < ceq) {
+        if (c < ceq - 1e-3) {
           const moist = wv < 0.6 ? 0.6 + wv : Math.max(0.3, 1.2 - 1.6 * (wv - 0.6));
           let rate = P.kCompact * pf * moist * (1 - P.rootCompactShield * gr) * (1 - 0.7 * gSh) * (1 - 0.5 * sstep(0, 0.015, L));
           if (rate > 1) rate = 1;
@@ -602,7 +627,7 @@ export class WheelDeformer {
         }
         // cyclic creep (permanent deformation per load cycle below failure)
         const rc = ratio < 1.5 ? ratio : 1.5;
-        dzp += P.zCyclic * pf * rc * rc * (1 - 0.85 * gr);
+        dzp += P.zCyclic * pfRoll * rc * rc * (1 - 0.85 * gr);
         if (dzp > 1e-9) {
           if (dzp > P.zPlasticMax) dzp = P.zPlasticMax;
           if (L >= dzp) L -= dzp;
@@ -621,7 +646,7 @@ export class WheelDeformer {
 
         // 5. gravel pushed aside and scattered
         if (G > 1e-6) {
-          let gp = G * P.kGravelPush * pf * pr * (1 + 2 * slipF);
+          let gp = G * P.kGravelPush * pfRoll * pr * (1 + 2 * slipF);
           if (gp > 0.5 * G) gp = 0.5 * G;
           G -= gp;
           h -= gp;
@@ -655,9 +680,13 @@ export class WheelDeformer {
             L -= dl;
           }
           if (E > 0) {
-            const kf = (kDigF * (1.25 - cEff) * (1 + P.wetDigBoost * wetF) * (1 - 0.92 * gr)) / (dd * dd);
-            df = E * kf;
-            if (df > P.maxDigPerCall) df = P.maxDigPerCall;
+            const floor = floorDry + (floorWet - floorDry) * wetF;
+            const hard = dpos > 0.6 * floor ? sstep(0.6 * floor, floor, dpos) : 0;
+            if (hard < 1) {
+              const kf = (kDigF * (1.25 - cEff) * (1 + P.wetDigBoost * wetF) * (1 - 0.92 * gr) * (1 - hard)) / (dd * dd);
+              df = E * kf;
+              if (df > P.maxDigPerCall) df = P.maxDigPerCall;
+            }
           }
           h -= dg + dl + df;
           const soil = dl + df;
@@ -671,7 +700,7 @@ export class WheelDeformer {
 
         // sticky mud clings to the tyre (shed again on drier ground, see below)
         if (mudPick && wetF > 0.45 && L > 1e-5 && this.mudRoom > 0) {
-          let pk = L * P.mudPick * pf * wetF;
+          let pk = L * P.mudPick * pfRoll * wetF;
           if (pk * ca > this.mudRoom) pk = this.mudRoom / ca;
           L -= pk;
           h -= pk;
@@ -691,11 +720,23 @@ export class WheelDeformer {
           }
         }
 
-        GV[k] = G > 0 ? G : 0;
-        LV[k] = L > 0 ? L : 0;
+        // (NaN-safe: a corrupted layer value is scrubbed to 0)
+        G = G > 0 ? G : 0;
+        L = L > 0 ? L : 0;
+        c = c > 0 ? (c < 1 ? c : 1) : 0;
+        gr = gr > 0 ? gr : 0;
+        if (
+          !changed &&
+          (Math.fround(h) !== H[k] || Math.fround(L) !== LV[k] || Math.fround(G) !== GV[k] ||
+            Math.fround(c) !== CV[k] || Math.fround(gr) !== GR[k] || Math.fround(wv) !== WV[k])
+        ) {
+          changed = true;
+        }
+        GV[k] = G;
+        LV[k] = L;
         H[k] = h;
-        CV[k] = c < 0 ? 0 : c > 1 ? 1 : c;
-        GR[k] = gr > 0 ? gr : 0;
+        CV[k] = c;
+        GR[k] = gr;
         WV[k] = wv;
 
         // ---- deferred placement of moved material ----
@@ -803,6 +844,7 @@ export class WheelDeformer {
         const a = addL[br + q];
         const b = addG[br + q];
         if (a !== 0 || b !== 0) {
+          changed = true;
           const k = row + q;
           LV[k] += a;
           GV[k] += b;
@@ -810,6 +852,7 @@ export class WheelDeformer {
         }
       }
     }
+    if (!changed) return false;
     const T = g.tiles;
     const i0 = Math.min(ci0, this.mi0);
     const i1 = Math.max(ci1, this.mi1) + 1;
@@ -818,6 +861,7 @@ export class WheelDeformer {
     T.mark(i0, j0, i1, j1, true);
     T.activateRelax(i0, j0, i1, j1, g.time + P.relaxHold);
     if (this.anySlow) T.activateSlow(ci0, cj0, ci1 + 1, cj1 + 1, g.time);
+    return true;
   }
 
   /** Bilinear splat of `a` (height units) at world (x, z) into an add buffer of the current window. */
@@ -918,8 +962,10 @@ export class WheelDeformer {
     let vy = 0.25 + 0.35 * rand();
     const aL = A.aL;
     const aT = 1 - aL;
-    if (A.sl > 0.05) {
+    const asl = A.sl < 0 ? -A.sl : A.sl;
+    if (A.spinning && asl > 0.05) {
       // wheelspin: lugs fling material off the tread (relative speed |tread|), backwards and up
+      // (towards the front of the car when spinning in reverse)
       const f = (0.45 + 0.35 * rand()) * aL;
       const el = 0.3 + 0.5 * rand(); // 17..46 deg
       const sp = Math.abs(A.tread) * f;
@@ -928,12 +974,12 @@ export class WheelDeformer {
       vx -= fx * ce;
       vz -= fz * ce;
       vy += Math.sin(el) * sp;
-    } else if (A.sl < -0.05) {
-      // braking: material ploughed ahead of the tyre, slower than the car
+    } else if (asl > 0.05) {
+      // braking: material ploughed ahead of the tyre (in the direction of travel), slower than the car
       const f = 0.3 + 0.4 * rand();
-      vx = A.vpx * (0.5 + 0.4 * rand()) + fx * Math.abs(A.sl) * f * aL;
-      vz = A.vpz * (0.5 + 0.4 * rand()) + fz * Math.abs(A.sl) * f * aL;
-      vy += Math.abs(A.sl) * 0.15 * rand();
+      vx = A.vpx * (0.5 + 0.4 * rand()) - fx * A.sl * f * aL;
+      vz = A.vpz * (0.5 + 0.4 * rand()) - fz * A.sl * f * aL;
+      vy += asl * 0.15 * rand();
     }
     if (aT > 0.05) {
       // lateral slide: the sidewall shoves material outwards

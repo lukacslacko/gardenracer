@@ -12,7 +12,11 @@ export const DEFAULT_SIM_PARAMS = {
   tyreStiffness: 4000,
   /** extra sinkage (m) at softness 1, lengthens the patch on soft ground */
   softSink: 0.008,
-  /** a stationary loaded tyre counts as one full rolling pass every `creepTime` seconds (slow sinking) */
+  /**
+   * sustained static load: a stationary loaded tyre counts as one consolidation pass every `creepTime` seconds
+   * (compaction, bearing failure, grass flattening — all bounded, so a parked car leaves a shallow imprint and the
+   * ground then stops changing). Bulldozing, turf wear, gravel push and cyclic creep need rolling load cycles.
+   */
   creepTime: 3,
   /** contact segments longer than this (m) are treated as a teleport (only the end point is applied) */
   teleportDist: 1.2,
@@ -78,6 +82,12 @@ export const DEFAULT_SIM_PARAMS = {
   wetDigBoost: 1.8,
   /** max firm soil dug per cell per call (m), keeps a single huge-slip call sane */
   maxDigPerCall: 0.004,
+  /**
+   * depth below the original surface (m) where the subsoil can no longer be dug by wheelspin (stony hardpan); firm
+   * digging fades out from 60 % of it. Holes from spinning in place saturate instead of deepening forever.
+   */
+  digFloorDry: 0.05,
+  digFloorWet: 0.08,
   /** share of dug material thrown as ejecta at high wheelspin / high lateral slide */
   ejectSpin: 0.72,
   ejectSlide: 0.35,

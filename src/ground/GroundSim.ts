@@ -37,15 +37,23 @@
 //       soil shows.
 //    6. Slip digging: slip work E = mu p tanh(v_slip / slipSat) v_slip * t_under (J/m^2) tears the turf (kTear)
 //       and excavates gravel, then loose, then firm soil (kDig*; firm soil resists more when compacted, deep, or
-//       protected by roots; wet soil churns easily). A share (up to ejectSpin / ejectSlide) is thrown as ejecta
-//       with the tread velocity (wheelspin: backwards, 17-46 deg up; sliding: outwards; braking: pushed ahead),
-//       the rest piles just behind the patch (roost mound) or beside it on the slide side (corner berms).
+//       protected by roots; wet soil churns easily; below digFloor (~5 cm dry, 8 cm wet) the subsoil can't be dug,
+//       so holes saturate). A share (up to ejectSpin / ejectSlide) is thrown as ejecta with the tread velocity
+//       (wheelspin: backwards — towards the front when spinning in reverse —, 17-46 deg up; sliding: outwards;
+//       braking: pushed ahead in the direction of travel), the rest piles just behind the patch (roost mound) or
+//       beside it on the slide side (corner berms).
+//   Steps 1 (flattening), 2 (loose compaction), 3 and 4 (bearing failure) also act under sustained static load
+//   (creepTime); trampling, bulldozing, cyclic creep, gravel push and mud pickup need rolling passes, so a parked
+//   car leaves a shallow, bounded imprint (~5 mm on the dirt patch) without berms, and the ground then settles
+//   (no further changes, no version bumps).
 //   Patch length grows with the local sinkage (a tyre spinning in its own hole touches a longer arc), so holes
 //   dug by wheelspin lengthen as they deepen. Segments much longer than the reported speed allows (respawn,
 //   landing after a jump) are not rolled over — only the end point is loaded.
 //   Water & mud: tyres that went through the puddle are wet and print darker wet tracks that dry within ~1-2 min;
 //   sticky mud clings to the tyres (`tyreMud`, counted in the volume balance) and is shed over the next metre or
-//   two. Water stands at the puddle level within 1.35x the puddle ellipse, so ruts dug there fill with water.
+//   two. Water stands at the puddle level within 1.35x the puddle ellipse wherever the ground is lower AND connected
+//   to the basin (flood fill, refreshed when the ground there changes), so ruts dug from the puddle fill with water
+//   while low ground beyond its rim stays dry.
 //   Visual-only ejecta: 'dust' on dry fast dirt, 'water' spray in the puddle, 'grass' clippings when turf tears.
 //
 // tick(dt) — slow processes on ACTIVE 16x16-cell tiles only (budgeted, round robin):
@@ -92,7 +100,13 @@ export interface GroundStats {
 
 const SEED = 0x6a7d3c1;
 
-interface PuddleBox {
+/**
+ * Where a puddle's water can stand: cells below the water level that are connected (4-neighbourhood, through
+ * cells below the level) to the puddle basin, within PUDDLE_REACH x the puddle ellipse. Recomputed (flood fill,
+ * ~0.1 ms) at most every 0.1 s after the ground inside the box changed. Renderers may use `mask` to clip a water
+ * surface at `level` (cell (i0 + a, j0 + b) ↔ mask[b * w + a]; `version` increments on every recompute).
+ */
+export interface PuddleWater {
   x: number;
   z: number;
   /** rotated ellipse axes scaled by 1/radius (u = (dx*c + dz*s) * iu, v = (-dx*s + dz*c) * iv) */
@@ -101,12 +115,26 @@ interface PuddleBox {
   iu: number;
   iv: number;
   level: number;
+  /** cell box of the reach ellipse */
+  i0: number;
+  j0: number;
+  w: number;
+  h: number;
+  /** 1 = water stands here (below the level and connected to the basin) */
+  mask: Uint8Array;
+  /** 1 = inside the reach ellipse (static) */
+  reach: Uint8Array;
+  version: number;
 }
 
 /** Water stands at the puddle level inside the puddle ellipse scaled by this (ruts dug at its rim fill up)... */
 const PUDDLE_REACH = 1.35;
 /** ...fading out over the outer part so a rut leaving the puddle does not end in a water cliff. */
 const PUDDLE_FADE0 = 1.15;
+/** cells inside this fraction of the puddle ellipse seed the flood fill (the basin) */
+const PUDDLE_SEED = 0.6;
+/** minimum time between two flood fills (s) */
+const PUDDLE_REFRESH = 0.1;
 
 export class GroundSim {
   readonly nx: number = GRID.nx;
@@ -166,10 +194,14 @@ export class GroundSim {
   /** seeded RNG used for every random decision (deterministic simulation) */
   rand: () => number = rng(SEED);
 
+  /** puddle water regions (see PuddleWater) */
+  readonly puddles: PuddleWater[];
+
   private readonly deformer: WheelDeformer;
   private readonly slow: SlowProcesses;
-  private readonly puddles: PuddleBox[];
   private readonly tmpSample: SurfaceSample = makeSurfaceSample();
+  private floodStack: Int32Array = new Int32Array(0);
+  private lastFlood = -1e9;
 
   constructor() {
     const n = this.nx * this.nz;
@@ -189,9 +221,7 @@ export class GroundSim {
     this.compaction0 = new Float32Array(n);
     this.wetness0 = new Float32Array(n);
     this.tiles = new TileTracker(this.nx, this.nz);
-    this.puddles = PUDDLES.map((p) => ({
-      x: p.x, z: p.z, c: Math.cos(p.rot), s: Math.sin(p.rot), iu: 1 / p.rx, iv: 1 / p.rz, level: p.level,
-    }));
+    this.puddles = PUDDLES.map((p) => this.makePuddle(p.x, p.z, p.rx, p.rz, p.rot, p.level));
     this.buildPristine();
     this.deformer = new WheelDeformer(this);
     this.slow = new SlowProcesses(this);
@@ -217,6 +247,86 @@ export class GroundSim {
     }
   }
 
+  private makePuddle(x: number, z: number, rx: number, rz: number, rot: number, level: number): PuddleWater {
+    const c = Math.cos(rot);
+    const s = Math.sin(rot);
+    // axis-aligned half extents of the rotated reach ellipse
+    const ex = Math.sqrt(rx * c * rx * c + rz * s * rz * s) * PUDDLE_REACH;
+    const ez = Math.sqrt(rx * s * rx * s + rz * c * rz * c) * PUDDLE_REACH;
+    const i0 = Math.max(0, Math.floor((x - ex - this.minX) / this.cell) - 1);
+    const j0 = Math.max(0, Math.floor((z - ez - this.minZ) / this.cell) - 1);
+    const i1 = Math.min(this.nx, Math.ceil((x + ex - this.minX) / this.cell) + 2);
+    const j1 = Math.min(this.nz, Math.ceil((z + ez - this.minZ) / this.cell) + 2);
+    const w = Math.max(0, i1 - i0);
+    const h = Math.max(0, j1 - j0);
+    const p: PuddleWater = {
+      x, z, c, s, iu: 1 / rx, iv: 1 / rz, level, i0, j0, w, h,
+      mask: new Uint8Array(w * h), reach: new Uint8Array(w * h), version: 0,
+    };
+    for (let b = 0; b < h; b++) {
+      const dz = this.minZ + (j0 + b + 0.5) * this.cell - z;
+      for (let a = 0; a < w; a++) {
+        const dx = this.minX + (i0 + a + 0.5) * this.cell - x;
+        const u = (dx * c + dz * s) * p.iu;
+        const v = (-dx * s + dz * c) * p.iv;
+        const r2 = u * u + v * v;
+        // 2 = basin seed, 1 = reachable
+        p.reach[b * w + a] = r2 < PUDDLE_SEED * PUDDLE_SEED ? 2 : r2 < PUDDLE_REACH * PUDDLE_REACH ? 1 : 0;
+      }
+    }
+    if (this.floodStack.length < w * h) this.floodStack = new Int32Array(w * h);
+    this.tiles.addWatch(i0, j0, i1, j1);
+    return p;
+  }
+
+  /** Recompute where the puddles' water stands (flood fill from the basin through cells below the level). */
+  private floodPuddles(): void {
+    this.lastFlood = this.time;
+    this.tiles.watchHit = false;
+    const H = this.height;
+    const nx = this.nx;
+    const st = this.floodStack;
+    for (let q = 0; q < this.puddles.length; q++) {
+      const p = this.puddles[q];
+      const { w, h, mask, reach, level } = p;
+      mask.fill(0);
+      let n = 0;
+      for (let b = 0; b < h; b++) {
+        const row = (p.j0 + b) * nx + p.i0;
+        for (let a = 0; a < w; a++) {
+          const m = b * w + a;
+          if (reach[m] === 2 && H[row + a] < level) {
+            mask[m] = 1;
+            st[n++] = m;
+          }
+        }
+      }
+      while (n > 0) {
+        const m = st[--n];
+        const b = (m / w) | 0;
+        const a = m - b * w;
+        const k = (p.j0 + b) * nx + p.i0 + a;
+        if (a > 0 && !mask[m - 1] && reach[m - 1] && H[k - 1] < level) {
+          mask[m - 1] = 1;
+          st[n++] = m - 1;
+        }
+        if (a + 1 < w && !mask[m + 1] && reach[m + 1] && H[k + 1] < level) {
+          mask[m + 1] = 1;
+          st[n++] = m + 1;
+        }
+        if (b > 0 && !mask[m - w] && reach[m - w] && H[k - nx] < level) {
+          mask[m - w] = 1;
+          st[n++] = m - w;
+        }
+        if (b + 1 < h && !mask[m + w] && reach[m + w] && H[k + nx] < level) {
+          mask[m + w] = 1;
+          st[n++] = m + w;
+        }
+      }
+      p.version++;
+    }
+  }
+
   /** Restore the pristine garden. */
   reset(): void {
     this.height.set(this.base);
@@ -239,6 +349,7 @@ export class GroundSim {
     st.compactedVolume = 0;
     st.lostVolume = 0;
     this.tiles.mark(0, 0, this.nx, this.nz, false);
+    this.floodPuddles();
     this.version++;
   }
 
@@ -257,6 +368,7 @@ export class GroundSim {
       T.slow.push(t);
     }
     T.mark(0, 0, this.nx, this.nz, false);
+    this.floodPuddles();
     this.version++;
   }
 
@@ -307,8 +419,9 @@ export class GroundSim {
   }
 
   /**
-   * Water depth above the ground at (x, z) (m). Water stands at the puddle level wherever the ground is lower,
-   * within 1.35x the puddle ellipse (so ruts dug into its rim fill with water; fades out over the outer rim).
+   * Water depth above the ground at (x, z) (m). Water stands at the puddle level wherever the ground is lower and
+   * connected to the puddle basin, within 1.35x the puddle ellipse (so ruts dug into its rim fill with water;
+   * fades out over the outer rim). Low ground near the puddle that is not connected to it stays dry.
    */
   waterDepthAt(x: number, z: number): number {
     return this.waterAbove(x, z, this.heightAt(x, z));
@@ -318,6 +431,7 @@ export class GroundSim {
     let d = 0;
     for (let q = 0; q < this.puddles.length; q++) {
       const p = this.puddles[q];
+      if (p.w < 2 || p.h < 2) continue;
       const dx = x - p.x;
       const dz = z - p.z;
       const u = (dx * p.c + dz * p.s) * p.iu;
@@ -326,6 +440,22 @@ export class GroundSim {
       if (!(r2 < PUDDLE_REACH * PUDDLE_REACH)) continue;
       let w = p.level - h;
       if (w <= 0) continue;
+      // connectivity: bilinear weight of the water mask (smooth shore line)
+      let fx = (x - this.minX) / this.cell - 0.5 - p.i0;
+      let fz = (z - this.minZ) / this.cell - 0.5 - p.j0;
+      if (!(fx > 0)) fx = 0;
+      else if (fx > p.w - 1.001) fx = p.w - 1.001;
+      if (!(fz > 0)) fz = 0;
+      else if (fz > p.h - 1.001) fz = p.h - 1.001;
+      const a = fx | 0;
+      const b = fz | 0;
+      const tx = fx - a;
+      const tz = fz - b;
+      const m = b * p.w + a;
+      const M = p.mask;
+      const wm = (M[m] + (M[m + 1] - M[m]) * tx) * (1 - tz) + (M[m + p.w] + (M[m + p.w + 1] - M[m + p.w]) * tx) * tz;
+      if (wm <= 0) continue;
+      w *= wm;
       const r = Math.sqrt(r2);
       if (r > PUDDLE_FADE0) {
         const t = (r - PUDDLE_FADE0) / (PUDDLE_REACH - PUDDLE_FADE0);
@@ -458,6 +588,7 @@ export class GroundSim {
     this.slow.relaxStep(P.relaxTilesPerTick);
     this.slow.slowStep(P.slowTilesPerTick);
     this.deformer.idle(dt);
+    if (this.tiles.watchHit && this.time - this.lastFlood >= PUDDLE_REFRESH) this.floodPuddles();
     const ms = performance.now() - t0;
     const st = this.stats;
     st.tickMsTotal += ms;

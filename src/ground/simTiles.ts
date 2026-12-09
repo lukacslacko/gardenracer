@@ -63,6 +63,9 @@ export class TileTracker {
   /** sim time of the last slow-process update of a tile */
   readonly slowLast: Float32Array;
   readonly slow: TileQueue;
+  /** tiles of interest (e.g. the puddle's surroundings); `watchHit` is set when any of them is marked dirty */
+  readonly watch: Uint8Array;
+  watchHit = false;
   private anyDirty = false;
   private readonly openA: DirtyRect[] = [];
   private readonly openB: DirtyRect[] = [];
@@ -78,6 +81,19 @@ export class TileTracker {
     this.relaxPending = new Float32Array(this.count);
     this.slowLast = new Float32Array(this.count);
     this.slow = new TileQueue(this.count);
+    this.watch = new Uint8Array(this.count);
+  }
+
+  /** Watch the tiles overlapping the cell rect [i0,i1) x [j0,j1) (see `watchHit`). */
+  addWatch(i0: number, j0: number, i1: number, j1: number): void {
+    i0 = Math.max(0, i0);
+    j0 = Math.max(0, j0);
+    i1 = Math.min(this.nx, i1);
+    j1 = Math.min(this.nz, j1);
+    if (!(i1 > i0 && j1 > j0)) return;
+    for (let u = j0 >> TILE_SHIFT; u <= (j1 - 1) >> TILE_SHIFT; u++) {
+      for (let t = i0 >> TILE_SHIFT; t <= (i1 - 1) >> TILE_SHIFT; t++) this.watch[u * this.tx + t] = 1;
+    }
   }
 
   reset(): void {
@@ -106,6 +122,7 @@ export class TileTracker {
       for (let t = ta; t <= tb; t++) {
         this.dirty[row + t] = 1;
         if (touch) this.touched[row + t] = 1;
+        if (this.watch[row + t]) this.watchHit = true;
       }
     }
     this.anyDirty = true;
@@ -114,6 +131,7 @@ export class TileTracker {
   markTile(t: number, touch: boolean): void {
     this.dirty[t] = 1;
     if (touch) this.touched[t] = 1;
+    if (this.watch[t]) this.watchHit = true;
     this.anyDirty = true;
   }
 
