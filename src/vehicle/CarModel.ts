@@ -12,7 +12,8 @@ import type { QualitySettings } from '../core/config';
 import { bus } from '../core/events';
 import { clamp, damp } from '../core/math';
 import type { VehicleState } from '../core/types';
-import { HEADLIGHT, makeHeadlightCookie, TAIL_GLOW, TailGlowDecal } from './modelLights';
+import { baseHeightAt, FENCE, OBSTACLES } from '../world/layout';
+import { HEADLIGHT, HeadlightNearField, makeHeadlightCookie, TAIL_GLOW, TailGlowDecal } from './modelLights';
 import { makeCarMaterials, makeDirtUniforms, makeGhostMaterial, type CarMaterials, type DirtUniforms } from './modelMaterials';
 import { buildCarParts, type CarParts } from './modelParts';
 import { CarRig, SPUR, PINION } from './modelRig';
@@ -40,6 +41,7 @@ interface SharedGeometry {
 const geometryCache = new WeakMap<VehicleSpec, SharedGeometry>();
 let sharedTextures: { atlas: THREE.Texture; livery: THREE.Texture; pbr: THREE.Texture; sidewall: THREE.Texture; noise: THREE.Texture } | null = null;
 let headlightCookie: THREE.DataTexture | null = null;
+let nearField: HeadlightNearField | null = null;
 
 function getTextures(quality?: QualitySettings) {
   if (!sharedTextures) {
@@ -79,6 +81,11 @@ export class CarModel {
   /** bumper camera position in chassis-local coordinates (above the nose tip, over the lawn's grass blades) */
   readonly hoodEye = new THREE.Vector3(0, 0.042, -0.254);
   headlightsOn = false;
+  /**
+   * Headlight point-blank limiter state (read-only, for debugging): `near` = intensity factor applied right now,
+   * `peakLux` = brightest irradiance the full beam would put on a nearby solid, `nearest` = its distance (m).
+   */
+  readonly beam = { near: 1, peakLux: 0, nearest: Infinity };
 
   /** current dirt state 0..1 (read-only for HUD/debug; use setDirt()/clean() to change) */
   readonly dirt = { chassis: 0, body: 0, tyre: 0, wet: 0, mud: 0 };
@@ -97,6 +104,8 @@ export class CarModel {
   private readonly tailGlow: TailGlowDecal | null = null;
   private glowFade = 0;
   private headLevel = 0;
+  /** smoothed point-blank factor of the headlight (HeadlightNearField) */
+  private nearLevel = 1;
   private brakeLevel = 0;
   private reverseLevel = 0;
   private tailLevel = 0;
@@ -222,11 +231,10 @@ export class CarModel {
       t.position.set(HEAD_POS.x, HEAD_POS.y, HEAD_POS.z - 4.0);
       this.root.add(t);
       s.target = t;
-      // Texture units: on 'ultra' (a shadow map for every garden lamp) the terrain shader already samples 16 textures,
-      // the hardware limit on most GPUs; the cookie takes one more. There the headlight gives up its shadow map and
-      // keeps the cookie (the beam pattern is what keeps the lawn ahead of the car from burning out).
-      const unitsTight = opts.quality?.level === 'ultra';
-      if (spotShadow > 0 && !unitsTight) {
+      // Texture units: the cookie and the shadow map take one sampler each in every lit material. With the garden's
+      // roaming lamp shadows (at most 3, on 'ultra') the busiest programs measure terrain 14 / car shell 13 of the
+      // 16 units WebGL2 guarantees, so every preset with spot shadows gives the headlight its shadow map too.
+      if (spotShadow > 0) {
         s.castShadow = true;
         s.shadow.mapSize.set(spotShadow, spotShadow);
         s.shadow.camera.near = 0.04;
@@ -240,6 +248,7 @@ export class CarModel {
       this.lightList.push(s);
       this.tailGlow = new TailGlowDecal();
       this.root.add(this.tailGlow.mesh);
+      nearField ??= new HeadlightNearField(OBSTACLES, FENCE, baseHeightAt);
 
       // shadow LOD: only the major parts go into shadow maps (screws, gear teeth, tread knobs... are skipped via the
       // draw range), and nothing at all into our own headlight's map (the whole car sits behind that light)
@@ -257,6 +266,8 @@ export class CarModel {
 
       bus.on('carReset', () => {
         this.hasPrev = false;
+        // teleported: the limiter must not fade down from wherever the car was (a flash against a wall)
+        this.nearLevel = -1;
       });
       // "restore the garden" is a fresh start: the car comes back washed too
       bus.on('groundReset', () => this.clean());
@@ -355,7 +366,23 @@ export class CarModel {
     const head = this.headLevel * this.headLevel * (3 - 2 * this.headLevel);
     const hs = this.headSpot;
     if (hs) {
-      hs.intensity = HEADLIGHT.cdBase * head;
+      // point-blank limiter: a rock / the shed / the fence / a bush right in front of the lenses would get hundreds
+      // of lux (nothing meters the frame): scale the beam so the nearest solid gets at most HEADLIGHT.nearEv. Down
+      // fast, back up over ~0.2 s (hides the switch when the beam slides off a corner).
+      const bm = this.beam;
+      let near = 1;
+      if (head > 0.002 && nearField) {
+        const q = state.quaternion;
+        _lp.copy(HEAD_POS).applyQuaternion(q).add(state.position);
+        _fw.set(0, 0, -1).applyQuaternion(q);
+        near = nearField.evaluate(_lp.x, _lp.y, _lp.z, _fw.x, _fw.y, _fw.z);
+        bm.peakLux = nearField.peakLux;
+        bm.nearest = nearField.nearest;
+      }
+      if (this.nearLevel < 0) this.nearLevel = near;
+      else this.nearLevel += (near - this.nearLevel) * damp(near < this.nearLevel ? 25 : 5, ldt);
+      bm.near = this.nearLevel;
+      hs.intensity = HEADLIGHT.cdBase * head * this.nearLevel;
       if (hs.castShadow) hs.shadow.autoUpdate = head > 0.01;
       // the cookie is projected through the shadow camera: keep its "up" on the car's up so the beam pattern rolls
       // and pitches with the car
@@ -582,6 +609,7 @@ const _a = new THREE.Vector3();
 const _w = new THREE.Vector3();
 const _fw = new THREE.Vector3();
 const _cam = new THREE.Vector3();
+const _lp = new THREE.Vector3();
 /** the cab volume (chassis frame) inside which the camera counts as "sitting in the car" */
 const CAB = { halfX: 0.075, y0: 0.05, y1: 0.13, z0: -0.12, z1: 0.07 };
 const _gc = new THREE.Vector3();
