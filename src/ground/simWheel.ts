@@ -16,6 +16,22 @@ import type { GroundSim } from './GroundSim';
 const SCR = 64;
 const MARGIN = 8;
 const MAXW = 8;
+/** lateral samples of the tread's pressure profile (across the tyre width, edge to edge) */
+const NLAT = 9;
+/** sample positions across the tread as a fraction of the width (-0.5 .. 0.5) */
+const LAT_U = new Float32Array(NLAT);
+/** flat-ground pressure profile at the samples: crowned tread 1 - (2v/W)^4, 5 % at the shoulders */
+const LAT_P0 = new Float32Array(NLAT);
+let LAT_SUU = 0;
+let LAT_SP0 = 0;
+for (let i = 0; i < NLAT; i++) {
+  const u = i / (NLAT - 1) - 0.5;
+  LAT_U[i] = u;
+  const q = (2 * u) ** 4;
+  LAT_P0[i] = Math.max(0.05, 1 - q);
+  LAT_SUU += u * u;
+  LAT_SP0 += LAT_P0[i];
+}
 
 const sstep = (e0: number, e1: number, x: number): number => {
   let t = (x - e0) / (e1 - e0);
@@ -87,6 +103,9 @@ export class WheelDeformer {
   private mj1 = 0;
   private readonly acc: WheelAcc[] = [];
   private readonly ej: Ejecta = { kind: 'dirt', x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, volume: 0, size: 0.004, count: 1 };
+  /** lateral pressure profile of this call (relative to the patch mean pressure * 1.25, see buildLateral) */
+  private readonly latProf = new Float32Array(NLAT);
+  private readonly latH = new Float32Array(NLAT);
 
   // ---- per-call constants ----
   private cFx = 0;
@@ -195,7 +214,10 @@ export class WheelDeformer {
     let defl = load / P.tyreStiffness;
     if (defl > 0.4 * R) defl = 0.4 * R;
     // a tyre sitting in a hole / rut touches a longer arc: Lp = 2 sqrt(2 R (deflection + sinkage))
-    let sunk = g.sampleField(g.base, x1, z1) - hAt;
+    // (a hollow along the rolling direction: a wheelspin hole or the end of a rut. A long rut of even depth does
+    // not lengthen the patch — the tyre rolls on its flat floor like on the surface, so the pressure stays up)
+    const ra = 0.6 * R;
+    let sunk = 0.5 * (g.heightAt(x1 + fx * ra, z1 + fz * ra) + g.heightAt(x1 - fx * ra, z1 - fz * ra)) - hAt;
     if (!(sunk > 0)) sunk = 0;
     else if (sunk > 0.5 * R) sunk = 0.5 * R;
     let Lp = 2 * Math.sqrt(2 * R * (defl + s.softness * P.softSink + 0.5 * sunk));
@@ -207,6 +229,8 @@ export class WheelDeformer {
     this.cHW = W * 0.5;
     this.cHL = Lp * 0.5;
     this.cP = load / (W * Lp);
+    // the tread rests on the high spots across its width (rut walls, ridges between grooves, berm crests)
+    this.buildLateral(x1, z1, -fz, fx, W, defl + s.softness * P.softSink);
 
     // ---- slip ----
     const asl = Math.abs(sl);
@@ -346,6 +370,67 @@ export class WheelDeformer {
 
   // ------------------------------------------------------------------------------------------------
 
+  /**
+   * Lateral pressure distribution of the tread at (x, z) (axle direction (rx, rz), width W). On flat ground it is
+   * the crowned profile LAT_P0. The tyre + soil act like a Winkler foundation with an effective penetration `d0`
+   * (tyre deflection + sinkage): pressure ~ max(0, ground - tread surface). Relief narrower than the tyre (rut
+   * walls, ridges between parallel grooves, berm crests) therefore carries more of the load and the hollows less,
+   * while the mean cross slope (camber, the tyre tilts with the car) is removed first. The total load is unchanged.
+   * Consequence: a tyre running a little off an existing rut erodes the wall it rides on instead of carving a
+   * second groove beside it, ridges between grooves are flattened, and repeated passes with some line wander
+   * dig one flat-bottomed trough with walls at the edges of the used band — a groove that holds the car.
+   */
+  private buildLateral(x: number, z: number, rx: number, rz: number, W: number, d0: number): void {
+    const g = this.g;
+    const h = this.latH;
+    const out = this.latProf;
+    let sh = 0;
+    let suh = 0;
+    for (let i = 0; i < NLAT; i++) {
+      const v = LAT_U[i] * W;
+      const hi = g.heightAt(x + rx * v, z + rz * v);
+      h[i] = hi;
+      sh += hi;
+      suh += LAT_U[i] * hi;
+    }
+    const mean = sh / NLAT;
+    const slope = suh / LAT_SUU;
+    let dev = 0;
+    for (let i = 0; i < NLAT; i++) {
+      const r = h[i] - mean - slope * LAT_U[i];
+      h[i] = r;
+      const a = r < 0 ? -r : r;
+      if (a > dev) dev = a;
+    }
+    if (!(d0 > 5e-4)) d0 = 5e-4;
+    if (!(dev > 0.03 * d0) || !(dev < 1)) {
+      out.set(LAT_P0);
+      return;
+    }
+    // tread surface at height c - d0 * P0: find c with sum(max(0, h + d0 P0 - c)) = d0 * sum(P0)
+    const target = d0 * LAT_SP0;
+    let lo = -dev - d0;
+    let hi = dev + d0;
+    for (let it = 0; it < 16; it++) {
+      const c = 0.5 * (lo + hi);
+      let f = 0;
+      for (let i = 0; i < NLAT; i++) {
+        const p = h[i] + d0 * LAT_P0[i] - c;
+        if (p > 0) f += p;
+      }
+      if (f > target) lo = c;
+      else hi = c;
+    }
+    const c = 0.5 * (lo + hi);
+    const inv = 1 / d0;
+    for (let i = 0; i < NLAT; i++) {
+      let p = (h[i] + d0 * LAT_P0[i] - c) * inv;
+      if (!(p > 0.02)) p = 0.02;
+      else if (p > 3) p = 3;
+      out[i] = p;
+    }
+  }
+
   /** Deform the cells swept by the patch from a to b. Returns true if any cell value changed. */
   private segment(ax: number, az: number, bx: number, bz: number, dts: number, depth: number): boolean {
     const g = this.g;
@@ -446,7 +531,9 @@ export class WheelDeformer {
     const fEj = this.cFEj;
     const keep = 1 - fEj;
     const aL = this.cAL;
-    const sideR = this.cSideR;
+    const sideR0 = this.cSideR;
+    const sideK = 0.5 - Math.abs(sideR0 - 0.5);
+    const latProf = this.latProf;
     const slideK = 1 + this.cSlide;
     const pushLoad = this.cPushLoad;
     const bow = P.bowShare;
@@ -472,6 +559,8 @@ export class WheelDeformer {
     const kDigF = P.kDigFirm;
     const hdDry = P.hardDepthDry;
     const hdWet = P.hardDepthWet;
+    const hdc0 = P.creepDepthDry;
+    const hdc1 = P.creepDepthWet;
     const floorDry = P.digFloorDry;
     const floorWet = P.digFloorWet;
     const rand = g.rand;
@@ -516,11 +605,17 @@ export class WheelDeformer {
         const tm = 0.5 * (lo + hi);
         const um = u - Du * tm;
         const vm = v - Dv * tm;
-        let q = (2 * vm) / W;
-        q *= q;
-        q *= q;
-        let prof = 1 - q;
-        if (prof < 0.05) prof = 0.05;
+        // lateral pressure profile (relief-aware, see buildLateral)
+        let lt = (vm / W + 0.5) * (NLAT - 1);
+        if (!(lt > 0)) lt = 0;
+        else if (lt > NLAT - 1.0001) lt = NLAT - 1.0001;
+        const li = lt | 0;
+        const prof = latProf[li] + (latProf[li + 1] - latProf[li]) * (lt - li);
+        // soil squeezed / swept from under the right half of the tread leaves over its right edge (Prandtl
+        // failure is symmetric about the load), shifted to the slide side when the tyre slips sideways
+        let sv = (4 * vm) / W;
+        sv = sv > 1 ? 1 : sv < -1 ? -1 : sv;
+        const sideR = sideR0 + sideK * sv;
         const pc = pPatch * prof;
         let pr = pc * invPRef;
         if (pr > 2.5) pr = 2.5;
@@ -634,7 +729,8 @@ export class WheelDeformer {
         const cEff = c + (1 - c) * P.rootStrength * gr;
         const hd = hdDry + (hdWet - hdDry) * wetF;
         const dd = 1 + dpos / hd;
-        const qb = P.qBear * (0.2 + 0.8 * cEff * Math.sqrt(cEff)) * (1 - 0.8 * wetF) * dd * dd * (1 + 2 * gSh);
+        const q0 = P.qBear * (1 - 0.8 * wetF) * (1 + 2 * gSh);
+        const qb = q0 * (0.2 + 0.8 * cEff * Math.sqrt(cEff)) * dd * dd;
         const ratio = pc / qb;
         let dzp = 0;
         if (ratio > 1) {
@@ -642,9 +738,17 @@ export class WheelDeformer {
           if (over > 2) over = 2;
           dzp = P.zPlastic * pf * over;
         }
-        // cyclic creep (permanent deformation per load cycle below failure)
-        const rc = ratio < 1.5 ? ratio : 1.5;
-        dzp += P.zCyclic * pfRoll * rc * rc * (1 - 0.85 * gr);
+        // cyclic creep (permanent deformation per load cycle below failure). Packing and depth slow it far less
+        // than they raise the failure load, so a used line keeps deepening lap after lap; it fades out towards the
+        // subsoil floor (digFloor), so ruts stay bounded.
+        if (pfRoll > 0) {
+          const ddc = 1 + dpos / (hdc0 + (hdc1 - hdc0) * wetF);
+          let rc = pc / (q0 * (0.45 + 0.55 * cEff) * ddc);
+          if (rc > P.creepRatioMax) rc = P.creepRatioMax;
+          const floor = floorDry + (floorWet - floorDry) * wetF;
+          const fade = dpos > 0.6 * floor ? 1 - sstep(0.6 * floor, floor, dpos) : 1;
+          dzp += P.zCyclic * pfRoll * rc * rc * (1 - 0.85 * gr) * fade;
+        }
         if (dzp > 1e-9) {
           if (dzp > P.zPlasticMax) dzp = P.zPlasticMax;
           if (L >= dzp) L -= dzp;

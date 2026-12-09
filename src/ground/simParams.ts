@@ -71,11 +71,18 @@ export const DEFAULT_SIM_PARAMS = {
   /** hard cap per pass (m) */
   zPlasticMax: 0.004,
   /**
-   * cyclic creep below the bearing capacity (m per pass at p = q_b): every load cycle leaves a little permanent
-   * shear deformation (soil flows to the sides). Decays as (p/q_b)^2, i.e. strongly with depth hardening, so ruts
-   * keep deepening over many laps but saturate. Turf suppresses it.
+   * cyclic creep below the bearing capacity (m per pass at p = q_c): every load cycle leaves a little permanent
+   * shear deformation (soil flows to the sides, into the berms). Rate ~ (p/q_c)^2 with q_c = qBear (0.45 + 0.55 c)
+   * (1 + depth/creepDepth): packing and depth slow it gently (far less than they raise the failure load), so a
+   * used line keeps deepening lap after lap — dry dirt-patch wheel lines reach ~1.5-2 cm after 50-100 laps — and it
+   * fades out towards the subsoil floor (digFloor*), so ruts stay bounded. Turf suppresses it.
    */
-  zCyclic: 0.0012,
+  zCyclic: 0.0024,
+  creepDepthDry: 0.016,
+  creepDepthWet: 0.03,
+  /** creep stress ratio cap: above it the soil fails plastically (zPlastic) instead; keeps jump faces and landings
+   *  (2-3x load) from being dug out much faster than the line */
+  creepRatioMax: 1.5,
   /** share of bulldozed material that ends up in front of the tyre (bow wave), the rest goes to the sides */
   bowShare: 0.12,
 

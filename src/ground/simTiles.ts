@@ -53,6 +53,11 @@ export class TileTracker {
   readonly count: number;
   /** 1 = tile differs (or may differ) from the pristine garden; used by persistence */
   readonly touched: Uint8Array;
+  /**
+   * 1 = tile was worked (wheels, deposits, relaxation — every `touch` mark) since persistence last synced with the
+   * stored garden. Persistence clears it after a save and uses it to merge with a garden saved by another tab.
+   */
+  readonly changed: Uint8Array;
   /** 1 = tile changed since the last takeDirtyRects() */
   readonly dirty: Uint8Array;
   /** relaxation keeps running on a tile at least until this sim time */
@@ -75,6 +80,7 @@ export class TileTracker {
     this.tz = Math.ceil(nz / TILE);
     this.count = this.tx * this.tz;
     this.touched = new Uint8Array(this.count);
+    this.changed = new Uint8Array(this.count);
     this.dirty = new Uint8Array(this.count);
     this.relaxUntil = new Float32Array(this.count);
     this.relax = new TileQueue(this.count);
@@ -98,6 +104,7 @@ export class TileTracker {
 
   reset(): void {
     this.touched.fill(0);
+    this.changed.fill(0);
     this.relaxUntil.fill(0);
     this.relax.clear();
     this.relaxPending.fill(0);
@@ -121,7 +128,7 @@ export class TileTracker {
       const row = u * tx;
       for (let t = ta; t <= tb; t++) {
         this.dirty[row + t] = 1;
-        if (touch) this.touched[row + t] = 1;
+        if (touch) this.touched[row + t] = this.changed[row + t] = 1;
         if (this.watch[row + t]) this.watchHit = true;
       }
     }
@@ -130,7 +137,7 @@ export class TileTracker {
 
   markTile(t: number, touch: boolean): void {
     this.dirty[t] = 1;
-    if (touch) this.touched[t] = 1;
+    if (touch) this.touched[t] = this.changed[t] = 1;
     if (this.watch[t]) this.watchHit = true;
     this.anyDirty = true;
   }

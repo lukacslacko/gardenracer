@@ -156,8 +156,12 @@ function* encodeSteps(g: GroundSim, fingerprint: number, sliceMs: number): Gener
   return bytes;
 }
 
-/** Decode into the ground. Returns the touched tile list, or null if the data does not fit this garden. */
-export function decodeGround(g: GroundSim, data: ArrayBuffer, fingerprint: number): Uint32Array | null {
+/**
+ * Decode into the ground. Returns the touched tile list, or null if the data does not fit this garden (then nothing
+ * was written). Tiles flagged in `keep` are left as they are (merging with another tab's save: this tab's own
+ * unsaved work wins there); every other stored tile is overwritten.
+ */
+export function decodeGround(g: GroundSim, data: ArrayBuffer, fingerprint: number, keep: Uint8Array | null = null): Uint32Array | null {
   const dv = new DataView(data);
   if (data.byteLength < 8) return null;
   const hLenRaw = dv.getUint32(0, true);
@@ -191,18 +195,19 @@ export function decodeGround(g: GroundSim, data: ArrayBuffer, fingerprint: numbe
     let acc = 0;
     for (let q = 0; q < nT; q++) {
       const [i0, j0, i1, j1] = tileRange(g, tiles[q]);
+      const skip = keep !== null && keep[tiles[q]] === 1;
       for (let j = j0; j < j1; j++) {
         const row = j * g.nx;
         for (let i = i0; i < i1; i++) {
-          const k = row + i;
-          acc = (acc + src[o++]) << 16 >> 16;
-          dst[k] = (ref ? ref[k] : 0) + acc * fd.scale;
+          acc = (acc + src[o++]) << 16 >> 16; // (the Sub predictor runs on through skipped tiles)
+          if (!skip) dst[row + i] = (ref ? ref[row + i] : 0) + acc * fd.scale;
         }
       }
     }
   }
   // keep the column consistent: layers are never negative
   for (let q = 0; q < nT; q++) {
+    if (keep !== null && keep[tiles[q]] === 1) continue;
     const [i0, j0, i1, j1] = tileRange(g, tiles[q]);
     for (let j = j0; j < j1; j++) {
       const row = j * g.nx;
@@ -216,4 +221,21 @@ export function decodeGround(g: GroundSim, data: ArrayBuffer, fingerprint: numbe
     }
   }
   return tiles;
+}
+
+/** Put tile t of every persistent field back to its pristine value (merging: a tile the stored garden lacks). */
+export function restorePristineTile(g: GroundSim, t: number): void {
+  const fields = g.persistentFields();
+  const pristine = g.pristineFields();
+  const [i0, j0, i1, j1] = tileRange(g, t);
+  for (const name of Object.keys(fields)) {
+    const dst = fields[name];
+    const ref = pristine[name] ?? null;
+    for (let j = j0; j < j1; j++) {
+      const a = j * g.nx + i0;
+      const b = j * g.nx + i1;
+      if (ref) dst.set(ref.subarray(a, b), a);
+      else dst.fill(0, a, b);
+    }
+  }
 }
