@@ -284,6 +284,7 @@ export class CarSound {
   }
 
   private set(i: number, v: number, t: number, tc: number): void {
+    if (!Number.isFinite(v)) return; // (AudioParam setters throw on NaN / Infinity)
     const l = this.last[i];
     if (Math.abs(v - l) <= Math.abs(l) * 0.002 + 1e-5) return;
     this.last[i] = v;

@@ -168,7 +168,11 @@ export class ParticleWorld {
     const z = pz[i];
     // perimeter fence (inner faces); a closed garden gate counts as fence
     const lim = 0.025 + r;
-    if (py[i] < this.fenceH + 0.02 + this.heightAt(x, z)) {
+    // (cheap bounds test first: the height lookup is only needed right at the fence)
+    if (
+      (x < WORLD.minX + lim || x > WORLD.maxX - lim || z < WORLD.minZ + lim || z > WORLD.maxZ - lim) &&
+      py[i] < this.fenceH + 0.02 + this.heightAt(x, z)
+    ) {
       if (x < WORLD.minX + lim && vx[i] < 0) {
         px[i] = WORLD.minX + lim;
         this.setHit(1, 0, 0, 0.3);

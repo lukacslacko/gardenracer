@@ -85,6 +85,8 @@ export class Particles {
   private clearedVolume = 0;
 
   // scratch (no allocation in spawn paths)
+  /** private, sanitised copy of the ejecta being spawned (the caller reuses its object) */
+  private readonly ej: Ejecta = { kind: 'dirt', x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, volume: 0, size: 0, count: 1 };
   private readonly sizes = new Float32Array(128);
   private readonly col = new Float32Array(3);
   private vx = 0;
@@ -157,14 +159,22 @@ export class Particles {
   // ---- public API --------------------------------------------------------------------------------------------
 
   /** Called synchronously from GroundSim.onEjecta (the Ejecta object may be reused by the caller — copy it). */
-  spawn(e: Ejecta): void {
+  spawn(src: Ejecta): void {
     this.spawnCalls++;
-    const vol = e.volume > 0 && Number.isFinite(e.volume) ? e.volume : 0;
+    const vol = src.volume > 0 && Number.isFinite(src.volume) ? src.volume : 0;
     if (vol > 0) this.world.ejected += vol;
-    if (!Number.isFinite(e.x + e.y + e.z + e.vx + e.vy + e.vz)) {
-      if (vol > 0) this.world.deposit(e.x || 0, e.z || 0, vol, KIND_INDEX[e.kind] ?? K_DIRT, 0.02);
+    if (!Number.isFinite(src.x + src.y + src.z + src.vx + src.vy + src.vz)) {
+      if (vol > 0) this.world.deposit(Number.isFinite(src.x) ? src.x : 0, Number.isFinite(src.z) ? src.z : 0, vol, KIND_INDEX[src.kind] ?? K_DIRT, 0.02);
       return;
     }
+    // copy + sanitise: a NaN / absurd count or size must not poison the token buckets and accumulators
+    const e = this.ej;
+    e.kind = src.kind;
+    e.x = src.x; e.y = src.y; e.z = src.z;
+    e.vx = src.vx; e.vy = src.vy; e.vz = src.vz;
+    e.volume = vol;
+    e.size = src.size > 0 && Number.isFinite(src.size) ? src.size : 0;
+    e.count = src.count > 0 && Number.isFinite(src.count) ? Math.min(src.count, 1000) : src.count === 0 ? 0 : 1;
     switch (e.kind) {
       case 'dirt':
         this.spawnDirt(e, vol);
@@ -338,7 +348,7 @@ export class Particles {
     const mud = wet > 0.55;
     const dark = 1 - 0.5 * wet;
     const y0 = Math.max(e.y, this.world.heightAt(e.x, e.z) + 0.004);
-    const sc = this.visScale(e.x, y0, e.z, this.clods.n / this.clods.cap);
+    const sc = this.visScale(e.x, y0, e.z, this.clods.pressure);
     const base = Math.max(1, e.count);
     const nClod = Math.min(48, this.sround(base * sc));
     const nSpray = Math.min(64, this.sround(base * 1.6 * sc * (mud ? 0.6 : 1)));
@@ -369,7 +379,8 @@ export class Particles {
       const idx = this.clods.add(
         e.x + (this.rnd() - 0.5) * 0.03, y0 + this.rnd() * 0.01, e.z + (this.rnd() - 0.5) * 0.03,
         this.vx, this.vy, this.vz, r, ax, ay, az,
-        sphereKq(r, mud ? 1800 : 1400), mud ? 0.03 : 0.3, mud ? 1.3 : 0.75, mud ? 0 : 0.15, 6, v, sod ? K_GRASS : K_DIRT,
+        // (a sod-covered lump still gives back the dirt the ground handed us)
+        sphereKq(r, mud ? 1800 : 1400), mud ? 0.03 : 0.3, mud ? 1.3 : 0.75, mud ? 0 : 0.15, 6, v, K_DIRT,
       );
       if (idx < 0) continue;
       left -= v;
@@ -400,7 +411,7 @@ export class Particles {
     const k = this.surfaceAt(e.x, e.z);
     const wet = saturate(g.wetness[k]);
     const y0 = Math.max(e.y, this.world.heightAt(e.x, e.z) + 0.005);
-    const sc = this.visScale(e.x, y0, e.z, this.stones.n / this.stones.cap);
+    const sc = this.visScale(e.x, y0, e.z, this.stones.pressure);
     const base = Math.max(1, e.count);
     const n = Math.min(40, this.sround(base * sc));
     const meanR = clamp(e.size > 0 ? e.size : 0.005, 0.002, 0.009);
@@ -443,9 +454,9 @@ export class Particles {
     const wet = saturate(g.wetness[k]);
     const y0 = Math.max(e.y, this.world.heightAt(e.x, e.z) + 0.008);
     const base = Math.max(1, e.count);
-    const sc = this.visScale(e.x, y0, e.z, this.cards.n / this.cards.cap);
+    const sc = this.visScale(e.x, y0, e.z, this.cards.pressure);
     const nClip = Math.min(40, this.sround(base * 1.3 * sc));
-    const sodSc = this.visScale(e.x, y0, e.z, this.clods.n / this.clods.cap);
+    const sodSc = this.visScale(e.x, y0, e.z, this.clods.pressure);
     const nSod = vol > 0 ? Math.min(16, Math.max(1, this.sround(base * 0.35 * sodSc))) : this.sround(base * 0.15 * sodSc);
     const C = this.col;
     const S = this.sizes;
@@ -505,7 +516,7 @@ export class Particles {
     const sc = this.visScale(x, y, z, this.puffs.fill * 0.7);
     // token bucket: however often the ground reports dust, the cloud is built from a sane number of puffs
     const n = Math.min(12, Math.floor(this.dustTokens), this.sround(Math.max(1, count) * 0.5 * sc));
-    if (n <= 0) return;
+    if (!(n > 0)) return; // (also rejects NaN, which would poison the token bucket for good)
     this.dustTokens -= n;
     const C = this.col;
     const gy = this.world.heightAt(x, z);
@@ -525,8 +536,9 @@ export class Particles {
 
   private spawnWater(x: number, y: number, z: number, vx: number, vy: number, vz: number, count: number, size: number): void {
     const sc = this.visScale(x, y, z, this.sprites.fill);
-    const n = Math.min(60, Math.floor(this.dropTokens), this.sround(Math.max(1, count) * 2.2 * sc));
-    this.dropTokens -= Math.max(0, n);
+    let n = Math.min(60, Math.floor(this.dropTokens), this.sround(Math.max(1, count) * 2.2 * sc));
+    if (!(n > 0)) n = 0;
+    this.dropTokens -= n;
     const C = this.col;
     const gy = this.world.heightAt(x, z);
     const y0 = Math.max(y, Math.max(gy, this.world.waterLevel) + 0.005);
@@ -545,7 +557,7 @@ export class Particles {
       if (!ok) break;
     }
     // fine mist
-    const nm = this.sround(Math.max(0, count) * 0.12 * sc);
+    const nm = n > 0 ? this.sround(Math.max(0, count) * 0.12 * sc) : 0;
     for (let i = 0; i < Math.min(nm, 3); i++) {
       PAL.pick(PAL.MIST, this.rnd(), 0.03, 1, C, 0);
       this.puffs.add(
@@ -594,8 +606,9 @@ export class Particles {
 
   private onImpact(ev: ImpactEvent): void {
     if (this.impactBudget <= 0) return;
+    if (!Number.isFinite(ev.speed + ev.x + ev.y + ev.z + ev.nx + ev.ny + ev.nz)) return;
     const s = saturate((ev.speed - 0.4) / 4);
-    if (s <= 0.02) return;
+    if (!(s > 0.02)) return;
     if (!this.cooled(ev.target + (ev.targetId ?? ''), 0.06)) return;
     this.impactBudget--;
     const C = this.col;
@@ -723,6 +736,7 @@ export class Particles {
   }
 
   private onBush(id: string, intensity: number, x: number, z: number, vx: number, vz: number): void {
+    if (!Number.isFinite(intensity + x + z + vx + vz)) return;
     // events arrive every physics tick while the car pushes through; accumulate a leaf rate
     this.leafAcc += saturate(intensity) * 28 * (1 / 120) * this.qScale;
     if (this.leafAcc < 1) return;

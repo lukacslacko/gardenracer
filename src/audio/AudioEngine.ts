@@ -20,11 +20,6 @@ const sstep = (a: number, b: number, x: number) => {
 };
 const SPEED_OF_SOUND = 343;
 
-interface Voice {
-  gain: GainNode;
-  panner: PannerNode;
-}
-
 export interface AudioLevels {
   /** mixer levels (linear) — tweakable at runtime */
   master: number;
@@ -50,8 +45,8 @@ export class AudioEngine {
   private impactBus: GainNode | null = null;
   private ambBus: GainNode | null = null;
   private uiBus: GainNode | null = null;
-  private readonly voices: Voice[] = [];
-  private voiceIdx = 0;
+  /** impact sounds currently ringing (caps the node count when something rattles along the fence) */
+  private liveImpacts = 0;
   private failed = false;
   private hidden = false;
 
@@ -147,7 +142,15 @@ export class AudioEngine {
 
   update(dt: number, state: VehicleState, listener: THREE.Camera, paused: boolean): void {
     const ctx = this.ctx;
-    if (!ctx || ctx.state !== 'running' || !this.car || dt <= 0) {
+    if (!ctx || ctx.state !== 'running' || !this.car || !(dt > 0)) {
+      this.resync = true;
+      return;
+    }
+    // a broken physics state must never reach AudioParam setters (they throw on non-finite values)
+    const p = state.position;
+    const v = state.velocity;
+    if (!Number.isFinite(p.x + p.y + p.z + v.x + v.y + v.z + state.motorRpm + state.motorLoad + state.forwardSpeed)) {
+      this.car.setLevel(0, ctx.currentTime, 0.05);
       this.resync = true;
       return;
     }
@@ -189,12 +192,6 @@ export class AudioEngine {
     this.impactBus = ctx.createGain();
     this.impactBus.gain.value = this.levels.impacts;
     this.impactBus.connect(this.master);
-    for (let i = 0; i < 8; i++) {
-      const gain = ctx.createGain();
-      const panner = this.makePanner(ctx, 'equalpower');
-      gain.connect(panner).connect(this.impactBus);
-      this.voices.push({ gain, panner });
-    }
     this.ambBus = ctx.createGain();
     this.ambBus.gain.value = 1;
     this.ambBus.connect(this.master);
@@ -289,6 +286,7 @@ export class AudioEngine {
     const L = this.ctx!.listener;
     const e = cam.matrixWorld.elements;
     const x = e[12], y = e[13], z = e[14];
+    if (!Number.isFinite(x + y + z + e[4] + e[5] + e[6] + e[8] + e[9] + e[10])) return;
     if (this.hasCam) {
       const k = 1 - Math.exp(-dt * 8);
       this.camVX += ((x - this.camPX) / dt - this.camVX) * k;
@@ -477,8 +475,9 @@ export class AudioEngine {
     const ctx = this.ctx;
     const bank = this.bank;
     if (!ctx || !bank || ctx.state !== 'running') return;
+    if (!Number.isFinite(e.speed + e.x + e.y + e.z)) return;
     const strength = sat((e.speed - 0.25) / 5);
-    if (strength <= 0.01) return;
+    if (!(strength > 0.01)) return;
     const key = e.target;
     const last = this.targetCool.get(key) ?? -1;
     if (ctx.currentTime - last < 0.09) return;
@@ -502,25 +501,34 @@ export class AudioEngine {
     if (body > 0) this.playAt(pick(bank.plastic), e.x, e.y, e.z, g * body, 0.9 + this.rnd() * 0.2);
   }
 
+  /**
+   * One positioned one-shot. Each hit gets its own gain + (cheap equal-power) panner, so a new knock never changes
+   * the level or position of a clang that is still ringing out (no voice-stealing clicks).
+   */
   private playAt(b: AudioBuffer, x: number, y: number, z: number, gain: number, rate: number): void {
     const ctx = this.ctx!;
-    const v = this.voices[this.voiceIdx];
-    this.voiceIdx = (this.voiceIdx + 1) % this.voices.length;
-    const t = ctx.currentTime;
-    if (v.panner.positionX) {
-      v.panner.positionX.setValueAtTime(x, t);
-      v.panner.positionY.setValueAtTime(y, t);
-      v.panner.positionZ.setValueAtTime(z, t);
-    } else {
-      (v.panner as unknown as { setPosition(x: number, y: number, z: number): void }).setPosition(x, y, z);
-    }
-    v.gain.gain.setValueAtTime(gain, t);
+    if (this.liveImpacts >= 24 || !this.impactBus) return;
     const src = ctx.createBufferSource();
     src.buffer = b;
     src.playbackRate.value = rate;
-    src.connect(v.gain);
-    src.start(t);
-    src.onended = () => src.disconnect();
+    const g = ctx.createGain();
+    g.gain.value = gain;
+    const pn = this.makePanner(ctx, 'equalpower');
+    if (pn.positionX) {
+      pn.positionX.value = x;
+      pn.positionY.value = y;
+      pn.positionZ.value = z;
+    } else {
+      (pn as unknown as { setPosition(x: number, y: number, z: number): void }).setPosition(x, y, z);
+    }
+    src.connect(g).connect(pn).connect(this.impactBus);
+    this.liveImpacts++;
+    src.start();
+    src.onended = () => {
+      this.liveImpacts--;
+      src.disconnect();
+      pn.disconnect();
+    };
   }
 
   private onLap(e: LapEvent): void {

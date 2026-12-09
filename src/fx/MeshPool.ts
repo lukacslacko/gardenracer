@@ -23,6 +23,12 @@ export class MeshPool {
   readonly mesh: THREE.InstancedMesh;
   readonly cap: number;
   n = 0;
+  /**
+   * Particles lying on the ground (resting / sinking). Their material is already deposited, so when the pool is
+   * full they are recycled for new airborne debris instead of dropping it (a heavy roost stays visible).
+   */
+  nSettled = 0;
+  private updating = false;
 
   readonly px: Float32Array;
   readonly py: Float32Array;
@@ -116,6 +122,11 @@ export class MeshPool {
     return this.n >= this.cap;
   }
 
+  /** Pool load that matters for spawning visuals: airborne particles only (settled ones get recycled). */
+  get pressure(): number {
+    return Math.max(0, this.n - this.nSettled) / this.cap;
+  }
+
   private rnd(): number {
     // xorshift32 (cheap, allocation free)
     let s = this.seed;
@@ -135,7 +146,8 @@ export class MeshPool {
     size: number, ax: number, ay: number, az: number,
     kq: number, e: number, mu: number, roll: number, life: number, vol: number, kind: number,
   ): number {
-    if (this.n >= this.cap) return -1;
+    // full: make room by recycling a settled particle (never while update() iterates the arrays)
+    if (this.n >= this.cap && (this.updating || !this.evictSettled())) return -1;
     const i = this.n++;
     this.px[i] = x; this.py[i] = y; this.pz[i] = z;
     this.vx[i] = vx; this.vy[i] = vy; this.vz[i] = vz;
@@ -197,19 +209,32 @@ export class MeshPool {
     let v = 0;
     for (let i = 0; i < this.n; i++) v += this.vol[i];
     this.n = 0;
+    this.nSettled = 0;
     return v;
   }
 
-  /** Free the oldest resting particle slot (its material is already in the ground). */
-  evictResting(): boolean {
-    for (let k = 0; k < 48 && this.n > 0; k++) {
+  /**
+   * Free the slot of a settled particle (its material is already in the ground): one that is already sinking
+   * away if possible, otherwise the one closest to sinking. Random sampling keeps it O(1).
+   */
+  private evictSettled(): boolean {
+    if (this.nSettled <= 0 || this.n === 0) return false;
+    let best = -1;
+    let bestScore = Infinity;
+    for (let k = 0; k < 24; k++) {
       const i = Math.floor(this.rnd() * this.n);
-      if (this.state[i] !== MState.Flying) {
-        this.remove(i);
-        return true;
+      const st = this.state[i];
+      if (st === MState.Flying) continue;
+      const score = st === MState.Sinking ? this.timer[i] - 1000 : this.timer[i];
+      if (score < bestScore) {
+        bestScore = score;
+        best = i;
       }
     }
-    return false;
+    if (best < 0) return false;
+    this.remove(best);
+    this.nSettled--;
+    return true;
   }
 
   /** Sum of material still in the air. */
@@ -224,7 +249,19 @@ export class MeshPool {
    * `lingerScale` shortens it when the pool is busy. wind = (wx, wz) m/s.
    */
   update(dt: number, world: ParticleWorld, windX: number, windZ: number, lingerMin: number, lingerMax: number): void {
+    if (this.n === 0) this.nSettled = 0;
     if (this.n === 0 || dt <= 0) return;
+    this.updating = true;
+    try {
+      this.nSettled = this.step(dt, world, windX, windZ, lingerMin, lingerMax);
+    } finally {
+      this.updating = false;
+    }
+  }
+
+  /** The simulation step proper; returns how many particles are settled (resting / sinking) afterwards. */
+  private step(dt: number, world: ParticleWorld, windX: number, windZ: number, lingerMin: number, lingerMax: number): number {
+    let settledCount = 0;
     const steps = Math.max(1, Math.ceil(dt / (1 / 60)));
     const h = dt / steps;
     const cards = this.opt.cards;
@@ -248,8 +285,10 @@ export class MeshPool {
             this.timer[i] = sinkTime;
           } else {
             this.remove(i);
+            continue;
           }
         }
+        settledCount++;
         if (cards && st === MState.Resting) this.flatten(i, world, Math.min(1, dt * 10));
         continue;
       }
@@ -360,8 +399,12 @@ export class MeshPool {
         continue;
       }
       this.age[i] += dt;
-      if (settled || this.age[i] > this.life[i]) this.settle(i, world, lingerMin, lingerMax, lingerScale);
+      if (settled || this.age[i] > this.life[i]) {
+        this.settle(i, world, lingerMin, lingerMax, lingerScale);
+        settledCount++;
+      }
     }
+    return settledCount;
   }
 
   /** Break particle i into 2-4 smaller lumps that share its volume and carry on with the bounce. */

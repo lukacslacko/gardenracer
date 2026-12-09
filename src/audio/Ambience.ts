@@ -2,23 +2,17 @@
 // sometimes answering each other), crickets and the odd owl at night.
 import type { SampleBank } from './samples';
 
-interface BirdVoice {
-  gain: GainNode;
-  pan: StereoPannerNode;
-  lp: BiquadFilterNode;
-}
-
 export class Ambience {
   private readonly windGain: GainNode;
   private readonly rustleGain: GainNode;
   private readonly cricketGain: GainNode;
   private readonly birdBus: GainNode;
-  private readonly voices: BirdVoice[] = [];
+  /** night calls (owl) have their own bus: the bird bus fades out at night */
+  private readonly owlBus: GainNode;
   private readonly srcs: AudioBufferSourceNode[] = [];
   private nextBird = 0;
   private nextGust = 0;
   private nextOwl = 0;
-  private voice = 0;
   private gust = 0.5;
   private seed = 0x2545f491;
   private lastNight = -1;
@@ -70,15 +64,9 @@ export class Ambience {
     this.birdBus = ctx.createGain();
     this.birdBus.gain.value = 0;
     this.birdBus.connect(out);
-    for (let i = 0; i < 4; i++) {
-      const gain = ctx.createGain();
-      const pan = ctx.createStereoPanner();
-      const lpf = ctx.createBiquadFilter();
-      lpf.type = 'lowpass';
-      lpf.frequency.value = 12000;
-      gain.connect(lpf).connect(pan).connect(this.birdBus);
-      this.voices.push({ gain, pan, lp: lpf });
-    }
+    this.owlBus = ctx.createGain();
+    this.owlBus.gain.value = 1;
+    this.owlBus.connect(out);
   }
 
   start(): void {
@@ -134,7 +122,7 @@ export class Ambience {
     if (night > 0.7 && t >= this.nextOwl) {
       if (this.rnd() < 0.5) {
         const b = this.bank.owl[Math.floor(this.rnd() * this.bank.owl.length)];
-        this.play(b, t + 0.05, this.rnd() * 1.6 - 0.8, 0.12 * level * night, 1500, 0.96 + this.rnd() * 0.08);
+        this.play(this.owlBus, b, t + 0.05, this.rnd() * 1.6 - 0.8, 0.12 * level * night, 1500, 0.96 + this.rnd() * 0.08);
       }
       this.nextOwl = t + 25 + this.rnd() * 40;
     }
@@ -144,20 +132,30 @@ export class Ambience {
     const birds = this.bank.birds;
     const b = birds[idx >= 0 ? idx : Math.floor(this.rnd() * birds.length)];
     const dist = this.rnd();
-    this.play(b, when, pan, 0.25 + 0.75 * (1 - dist), 12000 - dist * 7000, 0.93 + this.rnd() * 0.14);
+    this.play(this.birdBus, b, when, pan, 0.25 + 0.75 * (1 - dist), 12000 - dist * 7000, 0.93 + this.rnd() * 0.14);
   }
 
-  private play(b: AudioBuffer, when: number, pan: number, gain: number, lp: number, rate: number): void {
-    const v = this.voices[this.voice];
-    this.voice = (this.voice + 1) % this.voices.length;
-    const s = this.ctx.createBufferSource();
+  /**
+   * One call: its own gain / distance filter / pan nodes (a few nodes every few seconds), so a new phrase never
+   * changes the level or position of one that is still ringing out.
+   */
+  private play(dest: AudioNode, b: AudioBuffer, when: number, pan: number, gain: number, lp: number, rate: number): void {
+    const ctx = this.ctx;
+    const s = ctx.createBufferSource();
     s.buffer = b;
     s.playbackRate.value = rate;
-    v.gain.gain.setValueAtTime(gain, when);
-    v.pan.pan.setValueAtTime(pan, when);
-    v.lp.frequency.setValueAtTime(lp, when);
-    s.connect(v.gain);
+    const g = ctx.createGain();
+    g.gain.value = gain;
+    const f = ctx.createBiquadFilter();
+    f.type = 'lowpass';
+    f.frequency.value = lp;
+    const p = ctx.createStereoPanner();
+    p.pan.value = pan;
+    s.connect(g).connect(f).connect(p).connect(dest);
     s.start(when);
-    s.onended = () => s.disconnect();
+    s.onended = () => {
+      s.disconnect();
+      p.disconnect();
+    };
   }
 }
