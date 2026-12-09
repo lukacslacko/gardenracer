@@ -30,7 +30,7 @@ textures/geometry/audio are generated procedurally at startup (small generated f
 |---|---|---|
 | `src/core/*` | integrator | config, shared types, event bus, URL params, math/noise |
 | `src/world/layout.ts` | integrator (frozen) | authored garden: obstacles, fence, surfaces, base height, puddle, viewpoints, default track |
-| `src/game/Game.ts`, `src/main.ts`, `src/game/Autopilot.ts` | integrator | construction, main loop, actions, test hooks |
+| `src/game/Game.ts`, `src/game/gpuWarmup.ts`, `src/main.ts`, `src/game/Autopilot.ts`, `index.html` | integrator | construction, GPU warm-up, loading screen, main loop, actions, test hooks |
 | `src/ground/GroundSim.ts`, `src/persist/Persistence.ts` | **ground-sim** | CPU deformation model, surface properties, ejecta, persistence |
 | `src/ground/GroundTextures.ts`, `src/ground/TerrainRenderer.ts` (+ new `src/ground/terrain*`) | **terrain-render** | GPU mirrors of ground fields, LOD terrain mesh, PBR ground materials |
 | `src/ground/Grass.ts` (+ new `src/ground/grass*`) | **grass** | instanced 3D grass reacting to wear/flattening |
@@ -52,9 +52,10 @@ Rules for module owners: edit only your files (create new ones inside your area 
 (track planner open > 2 frames: input.poll, editor.update, audio (silenced), hud — nothing else, no 3D render)
 input.poll(dt)
 while (acc >= TICK_DT): tick()          // autopilot|input → physics.step(TICK_DT) → ground.tick → lapTimer.tick
-                                         // (no ticks while paused or while the planner is open)
+                                         // (no ticks while paused or while the planner is open; no physics step
+                                         // while the marshal holds a righted car, see Tracks)
 renderState = lerp(prev, current pose)   // wheels shared with physics.state
-driver hints (upside down / stuck → "Press R" toast)
+driver hints (on its side / roof → "Press R"; pushing into an obstacle → "back out with S"; blocked both ways → R)
 particles.update(dt, camera, night)
 groundTex.sync()                         // dirty rects → GPU
 car.update(dt, renderState, night); ghost pose
@@ -67,7 +68,9 @@ pipeline.render(camera, dt, night)
 
 Construction order: RenderPipeline → Lighting → GroundSim (+ Persistence.load) → GroundTextures → TerrainRenderer →
 Grass → Garden → VehiclePhysics → CarModel (+ ghost CarModel) → Particles (ground.onEjecta → particles.spawn) →
-CameraRig → Input → Hud → AudioEngine → TrackStore/LapTimer/GateMarkers/TrackEditor.
+CameraRig → Input → Hud → AudioEngine → TrackStore/LapTimer/GateMarkers/TrackEditor → GPU warm-up
+(`Game.prewarmGpu`, see the lights section) → `ready`. `index.html` shows a loading screen until then (main.ts fades
+it out once init() resolves; removed at once with `?test=1`).
 
 ## Key contracts (see the TypeScript for exact signatures)
 
@@ -114,11 +117,21 @@ option `{ghost: true}` (translucent, no lights, no shadows).
 - CarModel: 2 headlight `SpotLight`s (≤ 1 casts shadow) + ≤ 1 `PointLight`, listed in `car.lights`; `car.lightsActive`.
 - **Visibility policy (Game.applyLightVisibility):** every light costs shading time in every lit material even at
   intensity 0, so Game hides the lamp lights by day (night ≤ 0.02 *and* every lamp light faded below 0.01 cd) and the
-  car lights while they are off (`car.lightsActive`). Game prewarms all four light combinations right after startup
-  (`compileAsync` with a render target bound — programs for render targets differ from screen programs — then two
-  real warm-up frames per extra state with the still-dark lights switched on, which also builds the spot-shadow
-  depth variants), so toggles switch to cached programs. Modules must NOT toggle `visible`/`castShadow` themselves
-  and must not add/remove lights after the first frame — animate `intensity` instead.
+  car lights while they are off (`car.lightsActive`).
+- **GPU warm-up (Game.prewarmGpu, before `ready`, behind the loading screen):** (1) `compileAsync` of the scene for
+  all four lamp/car light combinations in parallel, with a render target bound (programs for render targets differ
+  from screen programs); (2) real off-screen draws at ¼ internal resolution with `SceneExposure` (gpuWarmup.ts:
+  frustum culling off, hidden objects shown, empty instanced pools given one instance), by day (sun) through the
+  light combinations in an order that contains every ordered pair of states (a frame's shadow passes still use the
+  previous frame's light counts, so each toggle needs its own shadow-depth programs) and by night (moon) through each
+  combination once, every shadow map redrawn each time; per state the puddle reflection is rendered from a camera over the puddle, and by
+  day one frame looks into the sun (shaft passes). This builds programs, shadow-depth programs, the driver's
+  pipeline state per target format (MSAA scene target, reflection target, shadow maps) and texture uploads, so
+  day/night and headlight toggles, the first sunrise and the first dirt at night do not stall (worst frame ≈ the
+  steady-state frame). Anything visible to a camera must therefore be in the scene by the end of init. With
+  `?debug=1`, `ProgramWatch` logs every program compiled after the warm-up and any program within 2 samplers of
+  `MAX_TEXTURE_IMAGE_UNITS`. Modules must NOT toggle `visible`/`castShadow` of lights themselves and must not
+  add/remove lights after init — animate `intensity` instead.
 - Headlights switch on by themselves when night rises above 0.06 (~20:10, before the lamps) and off when it falls below
   0.02 (edge-triggered, so a manual L toggle sticks until the next dusk / dawn).
 - r187 removed `PCFSoftShadowMap`; Lighting patches the shadow filter (`src/render/ShadowFilter.ts`).
@@ -132,9 +145,13 @@ option `{ghost: true}` (translucent, no lights, no shadows).
 start/finish; gates must be passed in order. Anchors are obstacle ids from `layout.ts` or `'fence'`.
 The car starts at `Game.startPoseFor(activeTrack)`: the authored `SPAWN` when driving straight on from it crosses
 gate 0 the right way within 8 m (the built-in tracks), else `startPose(track)` just behind gate 0. Choosing a track
-or "Race this track" in the planner, and T (restart lap), put the car there; R (reset) rights it in place and
-abandons the running lap ("Lap restarted" toast). `carReset` carries `{inPlace?}` for listeners that could keep a lap
-on in-place resets (VehiclePhysics / LapTimer do not use it yet).
+or "Race this track" in the planner, and T (restart lap), put the car there and restart the lap. R (gamepad B,
+`Game.respawn`) is a marshal's rescue: it rights the car in place (`physics.reset(…, inPlace = true)`, `carReset
+{inPlace: true}`, which LapTimer ignores, so the running lap continues) but only when the car needs it
+(`Game.canRight`: tilted beyond 60° or on its roof, slower than 0.5 m/s, or stalled within 0.4 m for 1 s). A car that
+is fine on its wheels is left alone (toast), so R is never a free brake or spin-catcher. While a lap runs the righted
+car is held for 0.7 s with the clock running ("Marshal!" toast). Every other reset (T, track choice, autopilot
+respawn, `?spawn=`) is a move and restarts the lap.
 
 ### Autopilot (`src/game/Autopilot.ts`)
 Pure pursuit along a closed path (circle / figure8 / the active track's gate centres / wander). Plans speed from path
