@@ -48,9 +48,22 @@ function getTextures(quality?: QualitySettings) {
   return sharedTextures;
 }
 
-/** Headlight spot intensity (candela) at full power, tail glow point light (candela). */
-const HEAD_CD = 10;
-const TAIL_CD = 0.22;
+/**
+ * Headlights: the two LED pods drive two SpotLights with different jobs. A light 9 cm above the ground lights the
+ * ground with E = I h / r^3, so one symmetric cone either burns out the first metre or never reaches the garden. So:
+ *  - [1] "beam": narrow, aimed slightly UP, casts the shadow: its lower edge meets the ground ~1 m out and it lights
+ *        tree trunks / fence / bushes far ahead (what the cockpit camera needs at night);
+ *  - [0] "flood": wide, dim, aimed down: the pool of light right in front of the car.
+ * Intensities in candela, angles in rad, aim = elevation of the cone axis (rad, + up). Tunable at integration.
+ */
+export const HEADLIGHT = {
+  beam: { cd: 40, angle: 0.22, penumbra: 0.7, aim: 0.06, distance: 24 },
+  flood: { cd: 1.3, angle: 0.85, penumbra: 1.0, aim: -0.2, distance: 6 },
+  /** LED lens emissive level (bloom) */
+  lens: 14,
+};
+/** tail/brake glow point light (candela) at level 1 (tail ~0.1, brake ~0.4) */
+const TAIL_CD = 0.05;
 const IDENTITY = new THREE.Matrix4();
 const G_UP = 9.81;
 /** sim substep */
@@ -170,11 +183,12 @@ export class CarModel {
       // lights: created once, only intensities animate afterwards (see ARCHITECTURE.md)
       const spotShadow = opts.quality ? opts.quality.spotShadowMapSize : 1024;
       shared.parts.headlights.forEach((p, i) => {
-        const s = new THREE.SpotLight(0xfff1de, 0, 18, 0.52, 0.72, 2);
-        s.name = `car-headlight-${i}`;
+        const h = i === 1 ? HEADLIGHT.beam : HEADLIGHT.flood;
+        const s = new THREE.SpotLight(0xfff1de, 0, h.distance, h.angle, h.penumbra, 2);
+        s.name = `car-headlight-${i === 1 ? 'beam' : 'flood'}`;
         s.position.copy(p);
         const t = new THREE.Object3D();
-        t.position.set(p.x * 3.2, p.y - 0.24, p.z - 4.0);
+        t.position.set(p.x, p.y + Math.tan(h.aim) * 4, p.z - 4.0);
         this.root.add(t);
         s.target = t;
         if (i === 1 && spotShadow > 0) {
@@ -283,14 +297,18 @@ export class CarModel {
     const tailOn = this.headlightsOn || night > 0.35 ? 1 : 0;
     this.tailLevel += (tailOn - this.tailLevel) * damp(6, dt);
     const head = this.headLevel * this.headLevel * (3 - 2 * this.headLevel);
-    for (const s of this.headSpots) s.intensity = HEAD_CD * head;
-    const sh = this.headSpots[1];
-    if (sh && sh.castShadow) sh.shadow.autoUpdate = head > 0.01;
-    // the glow on the ground only reads in the dark (the sun would swamp it)
-    const dark = 0.06 + 0.94 * clamp(night, 0, 1);
-    if (this.tailGlow) this.tailGlow.intensity = TAIL_CD * dark * (this.tailLevel * 0.28 + this.brakeLevel * 1.7 + this.reverseLevel * 0.25);
+    const hs = this.headSpots;
+    if (hs.length === 2) {
+      hs[0].intensity = HEADLIGHT.flood.cd * head;
+      hs[1].intensity = HEADLIGHT.beam.cd * head;
+      if (hs[1].castShadow) hs[1].shadow.autoUpdate = head > 0.01;
+    }
+    // the glow on the ground only reads in the dark (in daylight it would just tint the rear parts red)
+    const n = clamp((night - 0.08) / 0.55, 0, 1);
+    const dark = n * n * (3 - 2 * n);
+    if (this.tailGlow) this.tailGlow.intensity = TAIL_CD * dark * (this.tailLevel * 0.1 + this.brakeLevel * 0.4 + this.reverseLevel * 0.12);
     const lv = this.mats!.ledLevels.value;
-    lv.x = head * 14;
+    lv.x = head * HEADLIGHT.lens;
     lv.y = this.tailLevel * 2.2 + this.brakeLevel * 9;
     lv.z = this.reverseLevel * 9;
     lv.w = 1.2 + 0.8 * Math.max(0, Math.sin(this.time * 3.2));
@@ -366,7 +384,10 @@ export class CarModel {
       const f = w.surface;
       const bare = (1 - clamp(f.grass, 0, 1)) * (1 - 0.75 * clamp(f.gravel / 0.012, 0, 1));
       const loose = clamp(f.loose / 0.008, 0, 1);
-      const wet = Math.max(clamp(f.wetness, 0, 1), f.water > 0.002 ? 1 : 0);
+      // ordinary garden soil carries ~0.1-0.2 moisture: that is dust, not mud. Only properly wet ground (the
+      // puddle margins, the shade under the oak) or standing water makes the dirt wet.
+      const wm = clamp((f.wetness - 0.3) / 0.45, 0, 1);
+      const wet = Math.max(wm * wm * (3 - 2 * wm), f.water > 0.002 ? 1 : 0);
       const agit = speed * 0.22 + w.slipSpeed;
       tyreGain += bare * (0.35 + loose + wet) * agit;
       bodyGain += bare * (0.15 + loose + 1.5 * wet) * (w.slipSpeed * 0.8 + speed * 0.08) * (w.slipSpeed > 0.3 || speed > 1.5 ? 1 : 0.2);
@@ -374,14 +395,16 @@ export class CarModel {
       if (f.water > 0.002) splash += speed * Math.min(f.water / 0.02, 1.5);
       wipe += clamp(f.grass, 0, 1) * speed;
     }
-    d.tyre += (1 - d.tyre) * Math.min(1, tyreGain * dt * 0.0045) - d.tyre * Math.min(1, wipe * dt * 0.0012);
+    // tyres load up fastest (and from puddles almost at once); rolling through grass wipes them a little
+    d.tyre += (1 - d.tyre) * Math.min(1, tyreGain * dt * 0.0045 + splash * dt * 0.06) - d.tyre * Math.min(1, wipe * dt * 0.0012);
     d.chassis += (1 - d.chassis) * Math.min(1, bodyGain * dt * 0.0022);
     d.body += (1 - d.body) * Math.min(1, bodyGain * dt * 0.0013);
-    if (wetGain > 0) d.wet += (1 - d.wet) * Math.min(1, wetGain * dt * 0.08);
-    else d.wet = Math.max(0, d.wet - dt / 120);
+    // wet dirt: soaks up quickly on wet ground, dries over ~1.5 minutes elsewhere
+    d.wet += (1 - d.wet) * Math.min(1, wetGain * dt * 0.08);
+    d.wet = Math.max(0, d.wet - (dt / 90) * (1 - Math.min(1, wetGain)));
     d.mud = clamp(d.mud + splash * dt * 0.02 - dt * 0.0012, 0, 1);
     // drying mud turns into dust that stays
-    if (d.mud > 0 && wetGain === 0) d.body = Math.max(d.body, d.mud * 0.6);
+    if (d.mud > 0 && wetGain < 0.05) d.body = Math.max(d.body, d.mud * 0.6);
     this.updateLevels();
   }
 
