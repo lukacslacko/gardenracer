@@ -243,11 +243,11 @@ function hedge(out: SurroundOut, atlas: LeafAtlas, cx: number, cz: number, sx: n
   const geo0 = new THREE.BoxGeometry(sx, h, sz, Math.max(3, Math.round(sx * res)), Math.max(6, Math.round(h * res)), Math.max(3, Math.round(sz * res)));
   const pos = geo0.getAttribute('position') as THREE.BufferAttribute;
   const hx = sx / 2, hy = h / 2, hz = sz / 2;
-  const rr = Math.min(0.42, hx * 0.6, hz * 0.6);
+  const rr = Math.min(0.26, hx * 0.5, hz * 0.5);
   const inner = new THREE.Vector3();
   const p = new THREE.Vector3();
   const lumpN = (x: number, y: number, z: number) =>
-    Math.sin(x * 2.1 + seed) * Math.cos(z * 1.7 + y * 1.3) * 0.09 + Math.sin(x * 5.3 + z * 4.1 + y * 3.1) * 0.035 + Math.sin(x * 0.9 + z * 0.7 + seed * 2) * 0.08;
+    Math.sin(x * 2.1 + seed) * Math.cos(z * 1.7 + y * 1.3) * 0.045 + Math.sin(x * 5.3 + z * 4.1 + y * 3.1) * 0.025 + Math.sin(x * 0.9 + z * 0.7 + seed * 2) * 0.035;
   for (let i = 0; i < pos.count; i++) {
     p.fromBufferAttribute(pos, i);
     inner.set(THREE.MathUtils.clamp(p.x, -hx + rr, hx - rr), Math.min(p.y, hy - rr), THREE.MathUtils.clamp(p.z, -hz + rr, hz - rr));
@@ -257,7 +257,7 @@ function hedge(out: SurroundOut, atlas: LeafAtlas, cx: number, cz: number, sx: n
     const nrm = d.normalize();
     const n = lumpN(p.x, p.y, p.z) * (p.y > -hy + 0.2 ? 1 : 0.3);
     // the top is cut a little uneven and the sides bulge slightly towards the top
-    const top = THREE.MathUtils.smoothstep(p.y, hy - rr, hy) * Math.sin(p.x * 1.3 + p.z * 1.1 + seed) * 0.08;
+    const top = THREE.MathUtils.smoothstep(p.y, hy - rr, hy) * Math.sin(p.x * 1.3 + p.z * 1.1 + seed) * 0.035;
     pos.setXYZ(i, p.x + nrm.x * n, p.y + nrm.y * n + top, p.z + nrm.z * n);
   }
   // weld the six faces so the rounded edges shade smoothly
