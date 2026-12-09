@@ -582,15 +582,16 @@ export function paintAtlas(size = 1024): THREE.CanvasTexture {
   }
   // carbon weave
   {
+    // fine, low-contrast twill (the dash fills the bottom of the cockpit view: a coarse checker reads as floor tiles)
     const [x, y, w, h] = rect(ATLAS.carbon);
-    const cell = 8;
+    const cell = 4;
     for (let j = 0; j < h; j += cell) {
       for (let i = 0; i < w; i += cell) {
         const k = ((i / cell) + (j / cell)) % 2;
         const gr = c.createLinearGradient(x + i, y + j, x + i + (k ? cell : 0), y + j + (k ? 0 : cell));
-        gr.addColorStop(0, '#0e0f11');
-        gr.addColorStop(0.5, '#2a2c31');
-        gr.addColorStop(1, '#0e0f11');
+        gr.addColorStop(0, '#2a2c31');
+        gr.addColorStop(0.5, '#43464d');
+        gr.addColorStop(1, '#2a2c31');
         c.fillStyle = gr;
         c.fillRect(x + i, y + j, cell, cell);
       }

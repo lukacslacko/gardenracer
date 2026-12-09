@@ -94,17 +94,41 @@ const DIRT_EVAL = /* glsl */ `
 `;
 
 /**
- * Inside of the lexan: the shell carries a dark backing coat behind the colours (frames the cockpit view); the wing
- * (z > 0.16, behind the shell) is painted on its underside, so from below the livery shows directly, matte.
+ * Inside of the lexan. Seen from outside (through the tinted windows, the wheel arches) the shell shows a dark
+ * backing coat, so the windows read as dark glass. Seen from the driver's seat (uCabView = 1, set per frame from the
+ * camera position) it is a light satin silver backing coat: the cab frames the view instead of swallowing it, the
+ * way the eye adapts to a car's interior. The wing (z > 0.16, behind the shell) is painted on its underside, so from
+ * below the livery shows directly, matte.
  */
 const BACKING = `
   if ( !gl_FrontFacing ) {
-    if ( vCarPos.z < 0.16 ) { diffuseColor.rgb = vec3( 0.018, 0.019, 0.022 ); roughnessFactor = 0.75; metalnessFactor = 0.0; }
+    if ( vCarPos.z < 0.16 ) {
+      vec3 cabCol = mix( vec3( 0.42, 0.43, 0.45 ), paintCol, uCabLook.x ) * uCabLook.y;
+      diffuseColor.rgb = mix( vec3( 0.018, 0.019, 0.022 ), cabCol, uCabView );
+      roughnessFactor = mix( 0.75, 0.6, uCabView ); metalnessFactor = 0.0;
+    }
     else { diffuseColor.rgb *= 0.86; roughnessFactor = max( roughnessFactor, 0.62 ); metalnessFactor *= 0.4; }
+  }`;
+
+/**
+ * Seen from the driver's seat the thin painted lexan glows a little with the sky light falling on its outside
+ * (uCabLook.z = transmission). Hemisphere light only: it carries no shadow, the sun would shine through the roof
+ * under a tree as well.
+ */
+const CAB_TRANSMISSION = `
+  if ( !gl_FrontFacing && vCarPos.z < 0.16 && uCabView > 0.0 ) {
+    vec3 cabTr = vec3( 0.0 );
+    #if NUM_HEMI_LIGHTS > 0
+      cabTr += getHemisphereLightIrradiance( hemisphereLights[ 0 ], -normal );
+    #endif
+    reflectedLight.indirectDiffuse += cabTr * BRDF_Lambert( diffuseColor.rgb ) * uCabLook.z * uCabView;
   }`;
 
 interface MatOpts {
   mode: DirtMode;
+  /** shell only: 0 camera outside the cab .. 1 camera in the driver's seat; interior look (see BACKING) */
+  cabView?: { value: number };
+  cabLook?: { value: THREE.Vector4 };
   /** per-vertex roughness/metalness attribute (aRM) */
   vertexRM?: boolean;
   /** extra code key */
@@ -120,6 +144,8 @@ function inject(mat: THREE.MeshStandardMaterial, dirt: DirtUniforms | null, o: M
       shader.uniforms.uMud = dirt.uMud;
       shader.uniforms.uDirtNoise = dirt.uDirtNoise;
     }
+    if (o.cabView) shader.uniforms.uCabView = o.cabView;
+    if (o.cabLook) shader.uniforms.uCabLook = o.cabLook;
     let vs = shader.vertexShader;
     let fs = shader.fragmentShader;
     if (o.mode === 'tyre') shader.defines = { ...(shader.defines ?? {}), DIRT_TYRE: '' };
@@ -129,7 +155,7 @@ function inject(mat: THREE.MeshStandardMaterial, dirt: DirtUniforms | null, o: M
       '#include <skinning_vertex>',
       `#include <skinning_vertex>\n  vCarPos = transformed;\n  vCarNrm = objectNormal;\n  vLocalPos = position;\n${o.vertexRM ? '  vRM = aRM;' : ''}`,
     );
-    fs = fs.replace('#include <common>', `#include <common>\n${useDirt ? DIRT_PARS_FRAG : ''}\n${o.vertexRM ? 'varying vec2 vRM;' : ''}`);
+    fs = fs.replace('#include <common>', `#include <common>\n${useDirt ? DIRT_PARS_FRAG : ''}\n${o.vertexRM ? 'varying vec2 vRM;' : ''}\n${o.cabView ? 'uniform float uCabView;\nuniform vec4 uCabLook;' : ''}`);
     if (o.vertexRM) {
       fs = fs.replace('#include <roughnessmap_fragment>', 'float roughnessFactor = vRM.x;');
       fs = fs.replace('#include <metalnessmap_fragment>', 'float metalnessFactor = vRM.y;');
@@ -137,7 +163,7 @@ function inject(mat: THREE.MeshStandardMaterial, dirt: DirtUniforms | null, o: M
     if (useDirt) {
       fs = fs.replace(
         '#include <metalnessmap_fragment>',
-        `#include <metalnessmap_fragment>\n${DIRT_EVAL}\n  diffuseColor.rgb = mix(diffuseColor.rgb, dirtCol, dirtCov);\n  roughnessFactor = mix(roughnessFactor, dirtRough, dirtCov);\n  metalnessFactor = mix(metalnessFactor, 0.0, dirtCov);${o.mode === 'shell' ? BACKING : ''}`,
+        `#include <metalnessmap_fragment>\n  vec3 paintCol = diffuseColor.rgb;\n${DIRT_EVAL}\n  diffuseColor.rgb = mix(diffuseColor.rgb, dirtCol, dirtCov);\n  roughnessFactor = mix(roughnessFactor, dirtRough, dirtCov);\n  metalnessFactor = mix(metalnessFactor, 0.0, dirtCov);${o.mode === 'shell' ? BACKING : ''}`,
       );
       if (o.vertexRM) {
         // the replace above did not find the include (already replaced) -> append after our metalness line
@@ -151,6 +177,7 @@ function inject(mat: THREE.MeshStandardMaterial, dirt: DirtUniforms | null, o: M
           '#include <lights_physical_fragment>',
           '#include <lights_physical_fragment>\n  material.clearcoat *= 1.0 - dirtCov * (1.0 - 0.6 * uDirt.w);\n  material.clearcoatRoughness = mix(material.clearcoatRoughness, 0.6, dirtCov * (1.0 - uDirt.w));\n  if ( !gl_FrontFacing ) material.clearcoat = 0.0;',
         );
+        if (o.cabView) fs = fs.replace('#include <lights_fragment_end>', `#include <lights_fragment_end>\n${CAB_TRANSMISSION}`);
       }
     }
     shader.vertexShader = vs;
@@ -171,6 +198,10 @@ export interface CarMaterials {
   ledLevels: { value: THREE.Vector4 };
   /** more LED channels: x dash backlight */
   ledLevels2: { value: THREE.Vector4 };
+  /** 0 camera outside the cab .. 1 camera in the driver's seat (interior shading of the shell, see BACKING) */
+  cabView: { value: number };
+  /** interior look: x livery vs silver backing, y brightness, z sky transmission */
+  cabLook: { value: THREE.Vector4 };
   /** per-wheel tread blur 0..1 (knobs melt into the carcass at speed) + the 4 spinner bone indices */
   tyreBlur: { value: THREE.Vector4 };
   spinBones: { value: THREE.Vector4 };
@@ -227,7 +258,9 @@ export function makeCarMaterials(
     alphaTest: 0.5,
     side: THREE.DoubleSide,
   });
-  inject(shell, dirt, { mode: 'shell', key: 'shell' });
+  const cabView = { value: 0 };
+  const cabLook = { value: new THREE.Vector4(0, 0.45, 0.5, 0) };
+  inject(shell, dirt, { mode: 'shell', key: 'shell', cabView, cabLook });
 
   const glass = new THREE.MeshPhysicalMaterial({
     color: 0x2a3340,
@@ -242,10 +275,22 @@ export function makeCarMaterials(
     envMapIntensity: 1.4,
   });
   glass.onBeforeCompile = (shader) => {
+    shader.uniforms.uCabView = cabView;
     shader.fragmentShader = shader.fragmentShader
+      // Transparent + DoubleSide renders in two passes, and the back-face pass (FLIP_SIDED) flips the winding, so
+      // there gl_FrontFacing is TRUE for the faces seen from inside: test the define as well.
+      .replace(
+        '#include <common>',
+        '#include <common>\nuniform float uCabView;\n#ifdef FLIP_SIDED\n  #define GLASS_INSIDE ( uCabView > 0.5 )\n#else\n  #define GLASS_INSIDE ( !gl_FrontFacing && uCabView > 0.5 )\n#endif',
+      )
       .replace('#include <map_fragment>', `{ vec4 gm = texture2D( map, vMapUv ); if ( gm.r < 0.5 ) discard; }`)
-      // seen from inside (cockpit camera) the smoked film is much less dense: keep the driver's view clear
-      .replace('#include <alphamap_fragment>', '#include <alphamap_fragment>\n  if ( !gl_FrontFacing ) diffuseColor.a *= 0.42;');
+      // seen from the driver's seat (uCabView, see BACKING) the smoked film is much less dense: keep the view clear
+      // (~93 % of the brightness gets through) and the reflection of the cab on the inside of the glass faint
+      .replace('#include <alphamap_fragment>', '#include <alphamap_fragment>\n  if ( GLASS_INSIDE ) diffuseColor.a *= 0.3;')
+      .replace(
+        '#include <lights_physical_fragment>',
+        '#include <lights_physical_fragment>\n  if ( GLASS_INSIDE ) { material.specularColor *= 0.4; material.specularColorBlended *= 0.4; material.specularF90 *= 0.4; }',
+      );
   };
   glass.customProgramCacheKey = () => 'car-glass';
 
@@ -269,7 +314,7 @@ export function makeCarMaterials(
   };
   led.customProgramCacheKey = () => 'car-led';
 
-  return { uber, tyre, spring, shell, glass, led, ledLevels, ledLevels2, tyreBlur, spinBones };
+  return { uber, tyre, spring, shell, glass, led, ledLevels, ledLevels2, cabView, cabLook, tyreBlur, spinBones };
 }
 
 /** Translucent bluish holographic replay ghost: fresnel rim, scanlines, additive, no depth write. */

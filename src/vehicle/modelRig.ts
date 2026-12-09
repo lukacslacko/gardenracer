@@ -34,7 +34,7 @@ export const FAN = new THREE.Vector3(0.083, -0.0045, -0.012);
 export const SPUR = { x: 0, y: -0.008, z: 0.034, r: 0.025 };
 export const PINION = { x: 0.03, y: 0.006, z: 0.036, r: 0.0082 };
 /** cockpit steering wheel: hub position and column tilt (rad, about x) */
-export const STEERING_WHEEL = { pos: new THREE.Vector3(0, 0.0712, -0.052), tilt: -0.7, ratio: 1.8 };
+export const STEERING_WHEEL = { pos: new THREE.Vector3(0, 0.0705, -0.063), tilt: -0.7, ratio: 1.8 };
 
 export interface CornerRig {
   i: number;
@@ -97,6 +97,8 @@ export class CarRig {
   readonly bSteering: number;
   readonly bAntenna: number[] = [];
   readonly staticCompression: number;
+  /** steering wheel rotation (rad) about its column */
+  private wheelAngle = 0;
 
   constructor(readonly spec: VehicleSpec, parent: THREE.Object3D) {
     this.staticCompression = spec.suspension.travel * 0.45;
@@ -249,12 +251,8 @@ export class CarRig {
     const B = this.bones;
     const dx = -RACK.z * Math.sin(steerAvg);
     B[this.bRack].position.set(dx, 0, 0);
-    const sw = B[this.bSteering];
-    sw.position.copy(STEERING_WHEEL.pos);
-    _e.set(STEERING_WHEEL.tilt, 0, 0);
-    _q.setFromEuler(_e);
-    _qs.setFromAxisAngle(_zAxis, -steerAvg * STEERING_WHEEL.ratio);
-    sw.quaternion.multiplyQuaternions(_q, _qs);
+    this.wheelAngle = -steerAvg * STEERING_WHEEL.ratio;
+    this.poseSteeringWheel();
     for (const c of this.corners) {
       if (c.bTie < 0) continue;
       const carrier = B[c.bCarrier];
@@ -276,6 +274,17 @@ export class CarRig {
     }
   }
 
+  /** Steering wheel: lives in the cab, so it rides on the body (wobble) like the dash around it. */
+  private poseSteeringWheel(): void {
+    const body = this.bones[this.bBody];
+    const sw = this.bones[this.bSteering];
+    sw.position.copy(STEERING_WHEEL.pos).applyQuaternion(body.quaternion).add(body.position);
+    _e.set(STEERING_WHEEL.tilt, 0, 0);
+    _q.setFromEuler(_e);
+    _qs.setFromAxisAngle(_zAxis, this.wheelAngle);
+    sw.quaternion.multiplyQuaternions(body.quaternion, _q).multiply(_qs);
+  }
+
   /** Body shell wobble on its posts: roll (about z), pitch (about x), heave (m). */
   poseBody(roll: number, pitch: number, heave: number): void {
     const b = this.bones[this.bBody];
@@ -285,6 +294,7 @@ export class CarRig {
     _v.copy(BODY_PIVOT).applyQuaternion(b.quaternion);
     b.position.copy(BODY_PIVOT).sub(_v);
     b.position.y += heave;
+    this.poseSteeringWheel();
   }
 
   /** Antenna whip: total bend angles about x (fore/aft) and z (sideways), distributed along the segments. */
