@@ -51,8 +51,11 @@ export const HUD_CSS = /* css */ `
 .gr-lap-count { font-size: 11px; font-weight: 700; letter-spacing: .12em; color: var(--gr-dim); white-space: nowrap; }
 .gr-lap-count b { color: var(--gr-text); font-size: 15px; letter-spacing: 0; margin-left: 3px; }
 .gr-lap-main { display: flex; align-items: center; justify-content: space-between; margin-top: 2px; min-height: 42px; }
-.gr-clock { font-size: 34px; font-weight: 750; letter-spacing: -0.01em; line-height: 1.1; }
+.gr-clock { font-size: 34px; font-weight: 750; letter-spacing: -0.01em; line-height: 1.1; transition: color .25s, opacity .25s; }
 .gr-clock.gr-idle { color: var(--gr-faint); }
+.gr-clock.gr-void { color: var(--gr-dim); opacity: .7; }
+.gr-void-tag { display: inline-block; margin-right: 7px; padding: 1px 6px; border-radius: 5px; font-size: 10px; font-weight: 900; letter-spacing: .12em;
+  color: #2b0705; background: var(--gr-bad); text-shadow: none; vertical-align: 1px; }
 .gr-delta {
   font-family: var(--gr-num); font-variant-numeric: tabular-nums; font-size: 13px; font-weight: 800;
   padding: 3px 8px; border-radius: 999px; opacity: 0; transform: translateX(6px);
@@ -67,6 +70,11 @@ export const HUD_CSS = /* css */ `
 .gr-gatebar i { flex: 1; border-radius: 3px; background: rgba(255,255,255,.17); transition: background .25s, box-shadow .25s; }
 .gr-gatebar i.gr-on { background: var(--gr-accent); box-shadow: 0 0 8px rgba(185,241,92,.45); }
 .gr-gatebar i.gr-next { background: rgba(255,255,255,.5); animation: gr-pulse 1.1s ease-in-out infinite; }
+.gr-gatebar i.gr-miss { background: var(--gr-bad); box-shadow: 0 0 8px rgba(255,97,89,.45); }
+.gr-gatebar i.gr-fin:not(.gr-on):not(.gr-next) { background: repeating-linear-gradient(90deg, rgba(255,255,255,.55) 0 3px, rgba(0,0,0,.35) 3px 6px); }
+.gr-nextgate { display: flex; align-items: baseline; gap: 7px; margin-top: 6px; font-size: 12px; color: var(--gr-text); white-space: nowrap; overflow: hidden; }
+.gr-nextgate .gr-label { flex: none; color: #ffd21a; }
+.gr-nextgate b { font-weight: 650; overflow: hidden; text-overflow: ellipsis; }
 .gr-gatetext { font-size: 11.5px; font-weight: 700; color: var(--gr-dim); min-width: 44px; text-align: right; }
 .gr-hint { font-size: 12px; color: var(--gr-dim); margin-top: 7px; }
 .gr-hint kbd { font-size: 10.5px; }
@@ -91,7 +99,8 @@ export const HUD_CSS = /* css */ `
 .gr-iconbtn:focus-visible, .gr-btn:focus-visible, .gr-seg button:focus-visible, .gr-switch:focus-visible { outline: 2px solid var(--gr-accent); outline-offset: 2px; }
 
 /* ---- toasts ------------------------------------------------------------------------------------- */
-.gr-toasts { position: absolute; left: 50%; top: 16px; transform: translateX(-50%); display: flex; flex-direction: column; align-items: center; gap: 8px; width: min(560px, 70vw); }
+.gr-toasts { position: absolute; left: 50%; top: 16px; transform: translateX(-50%); display: flex; flex-direction: column; align-items: center; gap: 8px; width: min(560px, 70vw); transition: top .3s ease; }
+.gr-hud.gr-hasbanner .gr-toasts { top: 92px; }
 .gr-toast {
   display: flex; align-items: center; gap: 10px; padding: 9px 16px 9px 12px; border-radius: 999px;
   font-weight: 650; font-size: 14px; max-width: 100%;
@@ -104,17 +113,26 @@ export const HUD_CSS = /* css */ `
 .gr-toast.gr-info .gr-ico { background: rgba(255,255,255,.85); color: #18201a; }
 .gr-toast.gr-best .gr-ico { background: var(--gr-best); color: #2a1f00; }
 
-/* ---- centre banner (lap complete / best / wrong way) ------------------------------------------- */
-.gr-banner { position: absolute; left: 50%; top: 27%; transform: translate(-50%, 0); text-align: center; pointer-events: none; }
-.gr-banner-card { display: inline-flex; flex-direction: column; align-items: center; padding: 12px 30px 14px; border-radius: 18px; animation: gr-banner-in .45s cubic-bezier(.2, .9, .25, 1.15) both; }
+/* ---- top banner (lap complete / best / wrong way): at the top edge, clear of the road ahead ----- */
+.gr-banner { position: absolute; left: 50%; top: 12px; transform: translate(-50%, 0); text-align: center; pointer-events: none; }
+.gr-banner-card { display: inline-flex; flex-direction: column; align-items: center; padding: 6px 22px 8px; border-radius: 16px; animation: gr-banner-in .4s cubic-bezier(.2, .9, .25, 1.15) both; }
 .gr-banner-card.gr-out { animation: gr-banner-out .4s ease forwards; }
-.gr-banner-kicker { font-size: 12px; font-weight: 800; letter-spacing: .24em; color: var(--gr-dim); text-transform: uppercase; }
-.gr-banner-time { font-size: 46px; font-weight: 800; line-height: 1.05; margin-top: 2px; }
-.gr-banner-sub { margin-top: 6px; font-size: 14px; font-weight: 800; font-family: var(--gr-num); font-variant-numeric: tabular-nums; }
+.gr-banner-kicker { font-size: 10.5px; font-weight: 800; letter-spacing: .22em; color: var(--gr-dim); text-transform: uppercase; }
+.gr-banner-time { font-size: 32px; font-weight: 800; line-height: 1.05; margin-top: 1px; }
+.gr-banner-sub { margin-top: 2px; font-size: 12.5px; font-weight: 800; font-family: var(--gr-num); font-variant-numeric: tabular-nums; }
 .gr-banner-card.gr-isbest { border-color: rgba(255, 207, 61, .55); box-shadow: 0 0 0 1px rgba(255,207,61,.25), 0 0 40px -6px rgba(255, 207, 61, .55), var(--gr-shadow); }
 .gr-banner-card.gr-isbest .gr-banner-kicker { color: var(--gr-best); }
 .gr-banner-card.gr-wrong { background: linear-gradient(160deg, rgba(190, 30, 25, .72), rgba(120, 12, 10, .62)); border-color: rgba(255, 120, 110, .5); }
-.gr-banner-card.gr-wrong .gr-banner-time { font-size: 36px; letter-spacing: .14em; animation: gr-pulse .6s ease-in-out infinite; }
+.gr-banner-card.gr-wrong .gr-banner-time { font-size: 28px; letter-spacing: .14em; animation: gr-pulse .6s ease-in-out infinite; }
+
+/* ---- next-gate pointer (SVG overlay) ------------------------------------------------------------ */
+.gr-guide { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
+.gr-guide-shadow { fill: rgba(0, 0, 0, .3); }
+.gr-guide-ptr path { fill: #ffd21a; stroke: rgba(40, 30, 0, .55); stroke-width: 1; }
+.gr-guide-disc { fill: #ffd21a; stroke: rgba(40, 30, 0, .55); stroke-width: 1; }
+.gr-guide-num { font: 900 15px/1 var(--gr-num); fill: #241a00; }
+.gr-guide-num.gr-sf { font-size: 10px; letter-spacing: -.02em; transform: translateY(-1.5px); }
+.gr-guide-dist { font: 800 12px/1 var(--gr-num); fill: #fff; paint-order: stroke; stroke: rgba(0,0,0,.55); stroke-width: 3px; stroke-linejoin: round; }
 .gr-good-t { color: var(--gr-good); }
 .gr-bad-t { color: var(--gr-bad); }
 
@@ -131,6 +149,10 @@ export const HUD_CSS = /* css */ `
 .gr-chip.gr-lit { color: var(--gr-sun); }
 .gr-chip.gr-muted svg { color: var(--gr-bad); }
 .gr-chip.gr-iconly { width: 30px; padding: 0; justify-content: center; }
+.gr-chipbtn { pointer-events: auto; cursor: pointer; color: var(--gr-text); font: inherit; transition: transform .15s, background .15s; }
+.gr-chipbtn:hover { transform: translateY(-1px); background: rgba(40, 48, 42, .7); }
+.gr-chipbtn:active { transform: scale(.95); }
+.gr-chipbtn:focus-visible { outline: 2px solid var(--gr-accent); outline-offset: 2px; }
 .gr-chip kbd { margin-right: 2px; }
 
 /* ---- speedometer -------------------------------------------------------------------------------- */
@@ -238,6 +260,12 @@ export const HUD_CSS = /* css */ `
 @keyframes gr-banner-in { from { opacity: 0; transform: translateY(-10px) scale(.9); } }
 @keyframes gr-banner-out { to { opacity: 0; transform: translateY(-6px) scale(.97); } }
 
+@media (min-width: 940px) and (min-height: 520px) {
+  /* settings: two columns on wide screens (no scrolling at 720p) */
+  .gr-card.gr-settings { width: min(900px, 94vw); }
+  .gr-settings .gr-set { display: grid; grid-template-columns: 1fr 1fr; column-gap: 34px; }
+  .gr-settings .gr-set-row:last-child { border-bottom: 1px solid rgba(255,255,255,.07); }
+}
 @media (max-width: 760px) {
   .gr-cols, .gr-tips { grid-template-columns: 1fr; }
   .gr-tl { width: 220px; }

@@ -9,11 +9,30 @@ export interface UserSettings {
   /** show the frame-rate readout */
   showFps: boolean;
   units: 'kmh' | 'mph';
+  /**
+   * throttle end-point (like a transmitter's EPA): forward throttle is scaled to this (0.6 / 0.8 / 1), keyboard and
+   * gamepad alike
+   */
+  throttleLimit: number;
+  /**
+   * keyboard traction assist: on/off keys can't feather the throttle, so it is trimmed while steering hard at low
+   * speed, on wheelspin in a turn and when the tail slides
+   */
+  tractionAssist: boolean;
+  /** show the best-lap ghost car */
+  showGhost: boolean;
+  /** driver / bumper cam: filter the car's pitch and roll chatter (the view stays level-ish, steering stays direct) */
+  stableCockpit: boolean;
 }
 
 const KEY = 'gardenracer.settings.v1';
 
-const DEFAULTS: UserSettings = { steerSpeed: 1, cameraShake: true, showFps: false, units: 'kmh' };
+export const THROTTLE_LIMITS = [0.6, 0.8, 1] as const;
+
+const DEFAULTS: UserSettings = {
+  steerSpeed: 1, cameraShake: true, showFps: false, units: 'kmh', throttleLimit: 1, tractionAssist: true, showGhost: true,
+  stableCockpit: true,
+};
 
 function load(): UserSettings {
   const s: UserSettings = { ...DEFAULTS };
@@ -25,6 +44,10 @@ function load(): UserSettings {
       if (typeof v.cameraShake === 'boolean') s.cameraShake = v.cameraShake;
       if (typeof v.showFps === 'boolean') s.showFps = v.showFps;
       if (v.units === 'kmh' || v.units === 'mph') s.units = v.units;
+      if (typeof v.throttleLimit === 'number' && Number.isFinite(v.throttleLimit)) s.throttleLimit = Math.min(1, Math.max(0.6, v.throttleLimit));
+      if (typeof v.tractionAssist === 'boolean') s.tractionAssist = v.tractionAssist;
+      if (typeof v.showGhost === 'boolean') s.showGhost = v.showGhost;
+      if (typeof v.stableCockpit === 'boolean') s.stableCockpit = v.stableCockpit;
     }
   } catch {
     /* ignore */

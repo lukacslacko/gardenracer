@@ -5,7 +5,7 @@ import { GAMEPAD_HELP, KEYBOARD_HELP, type GameAction } from '../game/inputBindi
 import type { ConfirmRequest } from './bridge';
 import { button, esc, h, kbds } from './dom';
 import { ICONS } from './icons';
-import { saveSettings, settings, setFlag } from './settings';
+import { saveSettings, settings, setFlag, THROTTLE_LIMITS } from './settings';
 
 export type ModalKind = 'help' | 'settings' | 'confirm';
 
@@ -46,6 +46,10 @@ export class Overlays {
   private readonly soundSw: Switch;
   private readonly shakeSw: Switch;
   private readonly fpsSw: Switch;
+  private readonly assistSw: Switch;
+  private readonly ghostSw: Switch;
+  private readonly stableSw: Switch;
+  private readonly limitBtns = new Map<number, HTMLButtonElement>();
   private night = -1;
   private qualityShown: QualityLevel | null | undefined = undefined;
   /** fired when a modal opens / closes */
@@ -88,7 +92,12 @@ export class Overlays {
     const pad = h('div', 'gr-pad', `<div class="gr-sec-title">Gamepad</div>`, this.helpCard);
     const padGrid = h('div', 'gr-pad-grid', undefined, pad);
     for (const r of GAMEPAD_HELP) h('span', '', `${r.keys.map((k) => `<span class="gr-kbd">${esc(k)}</span>`).join('')}${esc(r.label)}`, padGrid);
-    const foot = h('div', 'gr-card-foot', '<span class="gr-foot-hint">Hit <kbd>W</kbd> to start driving · <kbd>H</kbd> brings this back</span>', this.helpCard);
+    const foot = h(
+      'div',
+      'gr-card-foot',
+      '<span class="gr-foot-hint">Hit <kbd>W</kbd> to start driving · hold <kbd>Shift</kbd> for gentle throttle on loose ground · <kbd>H</kbd> brings this back</span>',
+      this.helpCard,
+    );
     button('gr-btn gr-primary', `Let's drive ${ICONS.play}`, () => this.closeModal(), foot);
 
     // ---- pause -----------------------------------------------------------------------------------
@@ -113,7 +122,7 @@ export class Overlays {
     button('gr-btn', `${ICONS.keyboard}Controls<kbd>H</kbd>`, () => this.openHelp(false), menu);
 
     // ---- settings --------------------------------------------------------------------------------
-    this.settingsCard = h('div', 'gr-card gr-medium', undefined, this.layer);
+    this.settingsCard = h('div', 'gr-card gr-medium gr-settings', undefined, this.layer);
     this.settingsCard.setAttribute('role', 'dialog');
     button('gr-card-close', ICONS.close, () => this.closeModal(), this.settingsCard, 'Close');
     h('div', 'gr-card-head', `<div class="gr-card-title"><small>Garden Racer</small>Settings</div>`, this.settingsCard);
@@ -140,6 +149,19 @@ export class Overlays {
       saveSettings();
       this.setSwitch(this.shakeSw, settings.cameraShake);
     });
+    const limSeg = h('div', 'gr-seg', undefined, row('Throttle limit', 'Caps power and top speed (transmitter end-point)'));
+    for (const l of THROTTLE_LIMITS) {
+      this.limitBtns.set(l, button('', `${Math.round(l * 100)}%`, () => {
+        settings.throttleLimit = l;
+        saveSettings();
+        this.syncLimit();
+      }, limSeg));
+    }
+    this.assistSw = this.makeSwitch(row('Traction assist', 'Keyboard: eases the throttle in slow turns and slides'), () => {
+      settings.tractionAssist = !settings.tractionAssist;
+      saveSettings();
+      this.setSwitch(this.assistSw, settings.tractionAssist);
+    });
     const steerRow = row('Steering speed', 'How fast keyboard steering builds up');
     const range = h('input', 'gr-range', undefined, steerRow);
     range.type = 'range';
@@ -156,6 +178,16 @@ export class Overlays {
     const uSeg = h('div', 'gr-seg', undefined, row('Speed units'));
     this.kmhBtn = button('', 'km/h', () => this.setUnits('kmh'), uSeg);
     this.mphBtn = button('', 'mph', () => this.setUnits('mph'), uSeg);
+    this.stableSw = this.makeSwitch(row('Steady driver cam', 'Filters bumps and body roll in the driver / bumper view'), () => {
+      settings.stableCockpit = !settings.stableCockpit;
+      saveSettings();
+      this.setSwitch(this.stableSw, settings.stableCockpit);
+    });
+    this.ghostSw = this.makeSwitch(row('Best-lap ghost'), () => {
+      settings.showGhost = !settings.showGhost;
+      saveSettings();
+      this.setSwitch(this.ghostSw, settings.showGhost);
+    });
     this.fpsSw = this.makeSwitch(row('Show frame rate'), () => {
       settings.showFps = !settings.showFps;
       saveSettings();
@@ -167,7 +199,11 @@ export class Overlays {
     button('gr-btn gr-primary', 'Done', () => this.closeModal(), sFoot);
     this.setSwitch(this.shakeSw, settings.cameraShake);
     this.setSwitch(this.fpsSw, settings.showFps);
+    this.setSwitch(this.assistSw, settings.tractionAssist);
+    this.setSwitch(this.ghostSw, settings.showGhost);
+    this.setSwitch(this.stableSw, settings.stableCockpit);
     this.syncUnits();
+    this.syncLimit();
 
     // ---- confirm ---------------------------------------------------------------------------------
     this.confirmCard = h('div', 'gr-card gr-small', undefined, this.layer);
@@ -352,6 +388,10 @@ export class Overlays {
   private syncUnits(): void {
     this.kmhBtn.classList.toggle('gr-on', settings.units === 'kmh');
     this.mphBtn.classList.toggle('gr-on', settings.units === 'mph');
+  }
+
+  private syncLimit(): void {
+    for (const [l, b] of this.limitBtns) b.classList.toggle('gr-on', Math.abs(l - settings.throttleLimit) < 0.01);
   }
 
   private syncQuality(): void {
