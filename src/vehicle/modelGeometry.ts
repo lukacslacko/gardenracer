@@ -94,6 +94,8 @@ export class SkinBatch {
         _v.applyMatrix4(matrix);
         _n.applyMatrix3(_m3).normalize();
       }
+      // extrusions with collinear outline points carry zero normals (their slivers would shade NaN -> bloom dots)
+      if (!(_n.lengthSq() > 0.25)) _n.set(0, 1, 0);
       _bb.expandByPoint(_v);
       this.pos.push(_v.x, _v.y, _v.z);
       this.nor.push(_n.x, _n.y, _n.z);
@@ -119,17 +121,21 @@ export class SkinBatch {
     const small = this.minor || (this.autoMinor > 0 && Math.max(_n.x, _n.y, _n.z) < this.autoMinor);
     const out = small ? this.idxMinor : this.idx;
     const index = g.getIndex();
+    const P = this.pos;
+    /** push a triangle unless it is degenerate (zero-area slivers from collinear outline points) */
+    const tri = (a: number, b: number, c: number) => {
+      const ax = P[a * 3], ay = P[a * 3 + 1], az = P[a * 3 + 2];
+      const ux = P[b * 3] - ax, uy = P[b * 3 + 1] - ay, uz = P[b * 3 + 2] - az;
+      const vx = P[c * 3] - ax, vy = P[c * 3 + 1] - ay, vz = P[c * 3 + 2] - az;
+      const cx = uy * vz - uz * vy, cy = uz * vx - ux * vz, cz = ux * vy - uy * vx;
+      if (cx * cx + cy * cy + cz * cz < 1e-24) return;
+      if (flip) out.push(a, c, b);
+      else out.push(a, b, c);
+    };
     if (index) {
-      for (let i = 0; i < index.count; i += 3) {
-        const a = index.getX(i), b = index.getX(i + 1), c = index.getX(i + 2);
-        if (flip) out.push(base + a, base + c, base + b);
-        else out.push(base + a, base + b, base + c);
-      }
+      for (let i = 0; i < index.count; i += 3) tri(base + index.getX(i), base + index.getX(i + 1), base + index.getX(i + 2));
     } else {
-      for (let i = 0; i < p.count; i += 3) {
-        if (flip) out.push(base + i, base + i + 2, base + i + 1);
-        else out.push(base + i, base + i + 1, base + i + 2);
-      }
+      for (let i = 0; i < p.count; i += 3) tri(base + i, base + i + 1, base + i + 2);
     }
     if (name) this.ranges.set(name, [base, p.count]);
     this.count += p.count;

@@ -14,11 +14,12 @@ import { buildGlass, buildShell, buildWing, stationAt, WING, type ShellData } fr
 import { ATLAS, SHELL_HOLES } from './modelTextures';
 
 export const LOOK = {
-  alu: { color: '#c3c8cf', rough: 0.28, metal: 1 },
-  aluDark: { color: '#5a606b', rough: 0.34, metal: 1 },
-  tower: { color: '#4a4f5c', rough: 0.3, metal: 1 },
-  purple: { color: '#6b3df2', rough: 0.28, metal: 0.88 },
-  blue: { color: '#2b63ff', rough: 0.26, metal: 0.88 },
+  alu: { color: '#c3c8cf', rough: 0.34, metal: 1 },
+  aluDark: { color: '#5a606b', rough: 0.4, metal: 1 },
+  // machined / anodised plates have a satin finish: flat mirrors would throw hard sun glints off the env map
+  tower: { color: '#4a4f5c', rough: 0.42, metal: 1 },
+  purple: { color: '#6b3df2', rough: 0.32, metal: 0.88 },
+  blue: { color: '#2b63ff', rough: 0.3, metal: 0.88 },
   blueDark: { color: '#1b3aa8', rough: 0.3, metal: 0.88 },
   orangeAno: { color: '#ff6619', rough: 0.3, metal: 0.85 },
   steel: { color: '#d3d7dd', rough: 0.3, metal: 1 },
