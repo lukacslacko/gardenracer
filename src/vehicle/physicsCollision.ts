@@ -116,8 +116,9 @@ export class CollisionSystem {
   private readonly sphW: Float64Array;
   /** wheel spheres (world centre + radius), set by the physics each substep */
   readonly wheelW = new Float64Array(16);
-  /** car up-vector y component (to enable tyre-sidewall vs ground when on the side / roof) */
+  /** car up-vector y component and |right-vector y| (roll): enable tyre-sidewall vs ground on the side / roof */
   upY = 1;
+  sideY = 0;
   // hull box (world)
   private hcx = 0;
   private hcy = 0;
@@ -128,7 +129,7 @@ export class CollisionSystem {
   /** bounding radius of the car around the COM (broadphase) */
   private readonly carRadius: number;
 
-  constructor(private readonly spec: VehicleSpec) {
+  constructor(spec: VehicleSpec) {
     const col = spec.collision;
     const tgt = (kind: TargetKind, id: string | undefined, e: number, mu: number): number => {
       this.targets.push({ kind, id, restitution: e, friction: mu });
@@ -297,8 +298,10 @@ export class CollisionSystem {
     }
     const SW = this.sphW;
     for (let i = 0; i < this.sphN; i++) this.sphereGround(H, SW[i * 4], SW[i * 4 + 1], SW[i * 4 + 2], SW[i * 4 + 3], t);
-    if (this.upY < 0.5) {
-      // tyre sidewalls touch the ground when the car lies on its side / roof
+    if (this.sideY > 0.5 || this.upY < 0.2) {
+      // Tyre sidewalls vs ground once the car is rolled beyond ~30 deg or lies on its roof: the footprint samples the
+      // tread around chassis-down only, so a strongly rolled tyre would otherwise sink its edge into the ground.
+      // (Pitch is covered by the footprint rows reaching +-72 deg around the rim; upright the 0.92 r sphere is clear.)
       const WW = this.wheelW;
       for (let i = 0; i < 4; i++) this.sphereGround(H, WW[i * 4], WW[i * 4 + 1], WW[i * 4 + 2], WW[i * 4 + 3] * 0.92, t);
     }

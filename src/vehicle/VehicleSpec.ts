@@ -133,12 +133,20 @@ export interface VehicleSpec {
     radialStiffness: number;
     /** deflection (m) at which a footprint sample's stiffness has doubled (progressive foam insert) */
     radialProgressive: number;
+    /** tread crown (m): the shoulder sits this much higher than the centre line (rounded tyre profile) */
+    crown: number;
     /** radial damping (N s/m) */
     radialDamping: number;
     /** contact damping at (near) standstill (N s/m per wheel) — stiction without oscillation */
     lowSpeedDamping: number;
     /** effective contact patch radius for the bore (spin-slip) torque (m) */
     boreRadius: number;
+    /**
+     * Slip-sinkage lateral grip (fraction of load): a spinning tyre digs itself in on deformable ground and its
+     * knobs / the trench walls keep resisting sideways sliding even when wheelspin uses up the friction ellipse.
+     * Scaled by how diggable the surface is (lawn, loose soil, mud high; packed dirt low; gravel rolls away).
+     */
+    trenchGrip: number;
   };
   /** aero drag coefficient (F = drag * v^2) */
   drag: number;
@@ -213,12 +221,12 @@ export const DEFAULT_SPEC: VehicleSpec = {
     stallTorque: 0.32,
     gearRatio: 14,
     frontBias: 0.47,
-    brakeTorque: 0.62,
+    brakeTorque: 0.7,
     reverseScale: 0.5,
     efficiency: 0.9,
     motorInertia: 4e-6,
     throttleResponse: 0.035,
-    dragBrake: 0.04,
+    dragBrake: 0.1,
     holdTorque: 0.5,
     coastTorque: 0.03,
     handbrakeTorque: 2.5,
@@ -239,9 +247,11 @@ export const DEFAULT_SPEC: VehicleSpec = {
     loadSensitivity: 0.15,
     radialStiffness: 5500,
     radialProgressive: 0.01,
+    crown: 0.004,
     radialDamping: 18,
     lowSpeedDamping: 45,
     boreRadius: 0.03,
+    trenchGrip: 0.5,
   },
   drag: 0.012,
   angularDrag: 0.002,

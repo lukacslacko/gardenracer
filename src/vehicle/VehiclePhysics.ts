@@ -1,16 +1,24 @@
 // Vehicle dynamics of the 1:8 electric 4WD truggy on the live, deformable garden ground.
 //
-//  * 6-DOF rigid chassis (spec inertia tensor), 10 substeps per 120 Hz tick, semi-implicit integration.
-//  * Per wheel: suspension with its own unsprung mass (spring + preload, progressive bump stop, digressive
-//    bump/rebound damping, anti-roll bars, droop / bump limits), a disc tyre whose footprint is sampled against
-//    the heightfield (rut walls and berms push the tyre: worn tracks steer the car), radial tyre compliance.
-//  * Transient combined-slip tyre model (physicsTire.ts), surface mu / rolling resistance / softness / water
-//    from GroundSim.sample().
+//  * 6-DOF rigid chassis (spec inertia tensor), 10 substeps per 120 Hz tick (1200 Hz), semi-implicit integration.
+//  * Per wheel: suspension with its own unsprung mass (spring + preload, progressive bump stop, linear+quadratic
+//    bump/rebound oil damping, anti-roll bars, droop / bump limits), a disc tyre with a crowned (rounded) tread
+//    whose footprint (4 x 9 samples) is pressed into the live heightfield along the local ground normals (rut walls
+//    and berms push the tyre: worn tracks steer the car; leading samples hitting a step slow it), progressive
+//    radial tyre compliance.
+//  * Transient combined-slip tyre model (physicsTire.ts) with stiction at standstill; surface mu / rolling
+//    resistance / softness / water from GroundSim.sample(); bore torque; wading & mud ploughing drag; slip-sinkage
+//    lateral bite of a spinning tyre on diggable ground (power slides instead of pirouettes on turf).
 //  * Drivetrain (physicsDrivetrain.ts): ESC logic, brushless motor curve, centre/front/rear viscous diffs,
 //    brakes, drag brake, standstill hold, handbrake. Wheel spin dynamics with drive reaction on the chassis
 //    (throttle / brake pitch the car in the air) and gyroscopic wheel torque.
 //  * Rigid collisions (physicsCollision.ts) vs obstacles, shed, fence, ground; soft bushes (drag + weak spring).
-//  * Ground coupling: GroundSim.applyWheel once per tick per wheel with the swept contact patch.
+//  * Ground coupling: GroundSim.applyWheel once per tick per wheel with the swept contact patch (tick-averaged
+//    load & slips); a parked, non-slipping wheel is not re-applied (it would dig itself in forever).
+//
+// Public API (contract): state, prevPosition, prevQuaternion, spec, reset(x, z, yaw), step(dt, input).
+// Extensions: debug (telemetry, see PhysicsDebug), upsideDown, steerLimit(speed), setForwardSpeed(v) (tests),
+// groundCoupling (tests), gyroScale. Numeric test scenarios: physicsTests.ts (dev-server dynamic import, not bundled).
 import * as THREE from 'three';
 import { GRAVITY, WORLD } from '../core/config';
 import { bus } from '../core/events';
@@ -27,12 +35,12 @@ import type { GroundSim } from '../ground/GroundSim';
 import { RigidBody } from './physicsBody';
 import { CollisionSystem } from './physicsCollision';
 import { Drivetrain } from './physicsDrivetrain';
-import { heightAt, makeFootprintContact, sampleFootprint, type FootprintContact } from './physicsTerrain';
+import { footprintStaticDeflection, heightAt, makeFootprintContact, sampleFootprint, type FootprintContact } from './physicsTerrain';
 import { TireState, type TireParams } from './physicsTire';
 import { DEFAULT_SPEC, type VehicleSpec } from './VehicleSpec';
 
-/** Internal substeps per step() call (step is called at 120 Hz -> 1200 Hz integration). */
-export const PHYSICS_SUBSTEPS = 10;
+/** Internal integration rate: step(TICK_DT = 1/120) runs 10 substeps (1200 Hz). */
+export const PHYSICS_HZ = 1200;
 const SOLVER_ITERATIONS = 6;
 
 /** Per-wheel simulation state (internal). */
@@ -88,6 +96,8 @@ interface WheelSim {
   water: number;
   /** effective depth of soft wet soil the tyre ploughs through (m) */
   mud: number;
+  /** 0..1 how deep a spinning tyre digs in here (slip-sinkage lateral grip) */
+  dig: number;
 }
 
 export interface WheelDebug {
@@ -146,6 +156,7 @@ export class VehiclePhysics {
   private readonly ws: WheelSim[] = [];
   private readonly tireParams: TireParams;
   private readonly omegas = new Float64Array(4);
+  private readonly comp0 = new Float64Array(4);
   /** effective wheel spin inertia incl. the reflected motor rotor */
   private readonly wheelI: number;
   /** wheel's own share of wheelI (its angular momentum / reaction acts on the chassis) */
@@ -154,6 +165,8 @@ export class VehiclePhysics {
   private readonly staticLoad: number;
   private readonly pv = new Float64Array(6);
   private steerAngle = 0;
+  /** substeps used by the last step() */
+  private substeps = 10;
   private readonly contactMsg: WheelGroundContact = {
     wheel: 0, x0: 0, z0: 0, x1: 0, z1: 0, fwdX: 0, fwdZ: -1, width: 0, radius: 0, load: 0,
     slipLong: 0, slipLat: 0, speed: 0, omega: 0, dt: 0,
@@ -169,6 +182,7 @@ export class VehiclePhysics {
   private readonly bushI: Float64Array;
   private readonly bushCool: Float64Array;
   private readonly prevVel = new THREE.Vector3();
+  private bottomCool = 0;
   private warnedNaN = false;
 
   constructor(private readonly ground: GroundSim, spec: VehicleSpec = DEFAULT_SPEC) {
@@ -206,7 +220,7 @@ export class VehiclePhysics {
         driveT: 0, brakeT: 0, px: 0, py: 0, pz: 0, nx: 0, ny: 1, nz: 0, fwdX: 0, fwdZ: -1,
         aggN: 0, aggLoad: 0, aggSlipLong: 0, aggSlipLat: 0, aggSpeed: 0, firstX: 0, firstZ: 0, lastX: 0, lastZ: 0,
         chainX: 0, chainZ: 0, chainValid: false, touchdown: 0, bottomOut: 0,
-        mu: 0.8, rr: 0.03, slide: t.slideRatio, soft: 0, water: 0, mud: 0,
+        mu: 0.8, rr: 0.03, slide: t.slideRatio, soft: 0, water: 0, mud: 0, dig: 0,
       });
     }
     this.state = {
@@ -234,6 +248,15 @@ export class VehiclePhysics {
     };
   }
 
+  /**
+   * Wheel angle (rad) that ControlInput.steer = 1 commands at the given speed (speed-sensitive servo range), e.g. for
+   * a path follower: steer = atan(curvature * wheelbase) / steerLimit(speed).
+   */
+  steerLimit(speed: number): number {
+    const st = this.spec.steering;
+    return st.maxAngle / (1 + st.speedSensitivity * Math.abs(speed));
+  }
+
   /** True when the car lies on its side or roof. */
   get upsideDown(): boolean {
     return this.body.R[4] < 0.2;
@@ -253,7 +276,7 @@ export class VehiclePhysics {
     z = clamp(z, WORLD.minZ + 0.45, WORLD.maxZ - 0.45);
     const H = this.ground.height;
     const cs = clamp((this.staticLoad - sus.preload) / sus.spring, 0, sus.travel * 0.8);
-    const defl = this.staticLoad / this.kRow;
+    const defl = footprintStaticDeflection(this.staticLoad, sp.wheelRadius, this.kRow, sp.tire.radialProgressive, sp.tire.crown);
     const wcy = sp.wheels[0].mount[1] - (sus.restLength - cs);
     // ground plane under the wheels (heading only)
     const fx = -Math.sin(yaw), fz = -Math.cos(yaw);
@@ -343,7 +366,7 @@ export class VehiclePhysics {
 
     // steering servo, speed-sensitive range, Ackermann
     const st8 = sp.steering;
-    const maxA = st8.maxAngle / (1 + st8.speedSensitivity * Math.abs(st.forwardSpeed));
+    const maxA = this.steerLimit(st.forwardSpeed);
     const target = steerIn * maxA;
     const maxD = st8.servoRate * dt;
     this.steerAngle += clamp(target - this.steerAngle, -maxD, maxD);
@@ -367,8 +390,10 @@ export class VehiclePhysics {
     this.debug.bushDepth = 0;
 
     const H = this.ground.height;
-    const h = dt / PHYSICS_SUBSTEPS;
-    for (let s = 0; s < PHYSICS_SUBSTEPS; s++) this.substep(h, H);
+    const n = Math.max(1, Math.round(dt * PHYSICS_HZ));
+    this.substeps = n;
+    const h = dt / n;
+    for (let s = 0; s < n; s++) this.substep(h, H);
 
     if (!this.checkFinite()) this.recover();
     this.publish(dt);
@@ -429,6 +454,8 @@ export class VehiclePhysics {
     w.water = Math.max(0, Math.min(surf.water, sp.wheelRadius * 1.2));
     // the tyre sinks into soft, wet, loose soil and ploughs it (bulldozing drag ~ v^2 like wading)
     w.mud = Math.min(0.02, Math.max(0, surf.loose) * surf.wetness * surf.wetness * (0.5 + w.soft));
+    // spinning knobs dig into turf, loose soil and mud; packed dirt resists, gravel just rolls away
+    w.dig = saturate(0.15 + 0.7 * w.soft + 25 * Math.max(0, surf.loose) + 0.25 * surf.grass) * (1 - 0.6 * gravelW);
   }
 
   private substep(h: number, H: Float32Array): void {
@@ -452,7 +479,10 @@ export class VehiclePhysics {
     }
     b.addTorque(-sp.angularDrag * w.x, -sp.angularDrag * w.y, -sp.angularDrag * w.z);
 
-    for (let i = 0; i < 4; i++) this.omegas[i] = this.ws[i].omega;
+    for (let i = 0; i < 4; i++) {
+      this.omegas[i] = this.ws[i].omega;
+      this.comp0[i] = this.ws[i].c;
+    }
     this.drivetrain.computeTorques(this.omegas);
 
     let Lx = 0, Ly = 0, Lz = 0; // wheel spin angular momentum (world)
@@ -489,7 +519,7 @@ export class VehiclePhysics {
       const fp = ws.fp;
       if (uy > 0.15) {
         const kRow = kRowBase * (1 - 0.45 * ws.soft);
-        sampleFootprint(H, Cx, Cy, Cz, ux, uy, uz, fwx, fwy, fwz, awx, awy, awz, r, sp.wheelWidth, kRow, sp.tire.radialProgressive, fp);
+        sampleFootprint(H, Cx, Cy, Cz, ux, uy, uz, fwx, fwy, fwz, awx, awy, awz, r, sp.wheelWidth, kRow, sp.tire.radialProgressive, sp.tire.crown, fp);
         contact = fp.count > 0;
       } else fp.count = 0;
       const tire = ws.tire;
@@ -524,7 +554,24 @@ export class VehiclePhysics {
         const lf = clamp(1 - sp.tire.loadSensitivity * (Fz / this.staticLoad - 1), 0.62, 1.15);
         tire.update(this.tireParams, vLong, vLat, ws.omega, Fz, ws.mu * lf, ws.slide, h);
         Fx = tire.fx;
-        const Fy = tire.fy;
+        let Fy = tire.fy;
+        // slip-sinkage: a spinning tyre digs a trench; its walls and the knobs keep biting sideways although the
+        // wheelspin has used up the friction ellipse (keeps power slides from turning into pirouettes on turf)
+        const tg = sp.tire.trenchGrip * ws.dig;
+        if (tg > 0) {
+          const vAbs = vLong > 1 ? vLong : vLong < -1 ? -vLong : 1;
+          const wr = ws.omega * r;
+          // tread surface speed in excess of the ground speed (wheelspin either way; a locked wheel skids instead)
+          const excess = wr * vLong >= 0 ? Math.abs(wr) - Math.abs(vLong) : Math.abs(wr);
+          let k = (excess / vAbs - 0.3) * 0.667;
+          if (k > 0) {
+            if (k > 1) k = 1;
+            let lat = vLat * 4;
+            if (lat > 1) lat = 1;
+            else if (lat < -1) lat = -1;
+            Fy -= tg * k * lat * Fz;
+          }
+        }
         Gx = nx * Fz + tfx * Fx + trx * Fy;
         Gy = ny * Fz + tfy * Fx + try_ * Fy;
         Gz = nz * Fz + tfz * Fx + trz * Fy;
@@ -626,8 +673,8 @@ export class VehiclePhysics {
         Fs += sus.bumpStopRate * x * (1 + (2 * x) / sus.bumpStopLength);
       }
       Fs += this.damper(cv);
-      const other = this.ws[i ^ 1];
-      Fs += (wsp.front ? sus.antiRollFront : sus.antiRollRear) * (c - other.c);
+      // anti-roll bar: compression difference to the other wheel of the axle (start-of-substep values)
+      Fs += (wsp.front ? sus.antiRollFront : sus.antiRollRear) * (c - this.comp0[i ^ 1]);
       const mu_ = sus.unsprungMass;
       let cvN = cv + ((gU - Fs) / mu_) * h;
       let cN = c + cvN * h;
@@ -673,6 +720,7 @@ export class VehiclePhysics {
 
     // rigid contacts
     this.collisions.upY = uy;
+    this.collisions.sideY = Math.abs(R[3]);
     const n = this.collisions.detect(b, H);
     if (n > 0) {
       this.collisions.solve(b, h, SOLVER_ITERATIONS, this.pv);
@@ -791,7 +839,9 @@ export class VehiclePhysics {
       this.impCooldown[g] = 0.15;
       count++;
     }
-    if (bo > 0.6) {
+    this.bottomCool = Math.max(0, this.bottomCool - dt);
+    if (bo > 0.6 && this.bottomCool <= 0) {
+      this.bottomCool = 0.15;
       const p = this.body.pos;
       bus.emit('impact', {
         x: p.x, y: p.y, z: p.z, nx: this.body.R[1], ny: this.body.R[4], nz: this.body.R[7],
@@ -824,7 +874,7 @@ export class VehiclePhysics {
         continue;
       }
       const inv = 1 / w.aggN;
-      const load = w.aggLoad / PHYSICS_SUBSTEPS;
+      const load = w.aggLoad / this.substeps;
       const x0 = w.chainValid ? w.chainX : w.firstX;
       const z0 = w.chainValid ? w.chainZ : w.firstZ;
       w.chainX = w.lastX;
@@ -902,7 +952,7 @@ export class VehiclePhysics {
         o.contactPoint.set(gx, this.ground.heightAt(gx, gz), gz);
         this.ground.normalAt(gx, gz, o.contactNormal);
       }
-      o.load = dt > 0 ? w.aggLoad / PHYSICS_SUBSTEPS : w.load;
+      o.load = dt > 0 ? w.aggLoad / this.substeps : w.load;
       o.slipRatio = w.tire.slipRatio;
       o.slipAngle = w.tire.slipAngle;
       o.slipSpeed = w.slipSpeed;

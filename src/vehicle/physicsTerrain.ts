@@ -8,7 +8,6 @@
 // tyre back into the rut: worn tracks steer the car. Leading samples hitting a step tilt the force backwards ->
 // bumps and the bow wave in front of a sunk tyre slow the car.
 import { GRID, WORLD } from '../core/config';
-import type { GroundSim } from '../ground/GroundSim';
 
 const NX = GRID.nx;
 const NZ = GRID.nz;
@@ -85,8 +84,13 @@ export function makeFootprintContact(): FootprintContact {
 
 /** Footprint layout: offsets across the width (fraction of width) and along the rolling direction (fraction of r). */
 const LAT = [-0.44, -0.15, 0.15, 0.44];
-const LONG = [-0.58, -0.3, 0, 0.3, 0.58];
-const NORMAL_SPAN = GRID.cell;
+// rows reach +-72 deg around the rim: steps, rut ends and steep nose / tail landings meet the compliant rolling tyre
+const LONG = [-0.95, -0.8, -0.58, -0.3, 0, 0.3, 0.58, 0.8, 0.95];
+/**
+ * Footprint tuning (mutable for tests). normalSpan: half-baseline (m) of the central-difference ground normal at each
+ * sample: half a grid cell, so 6-8 cm wide rut walls keep their slope instead of being smeared over 4 cm.
+ */
+export const FOOTPRINT = { normalSpan: GRID.cell * 0.5 };
 const MAX_PEN = 0.035;
 const _g: HeightGrad = { h: 0, nx: 0, ny: 1, nz: 0 };
 
@@ -94,6 +98,8 @@ const _g: HeightGrad = { h: 0, nx: 0, ny: 1, nz: 0 };
  * Sample the tyre footprint against the heightfield.
  * (cx,cy,cz): wheel centre; (ux,uy,uz): wheel "up" (chassis up); (fx,fy,fz): wheel rolling direction;
  * (ax,ay,az): axle direction (right). kRow: radial stiffness of one footprint row (N/m); prog: progressive depth.
+ * crown: how much higher (m) the tread shoulder (tyre edge) sits than the centre line (parabolic profile): a rounded
+ * tyre settles into a rut like a ball in a groove and climbs its wall with a growing restoring force.
  */
 export function sampleFootprint(
   H: Float32Array,
@@ -101,7 +107,7 @@ export function sampleFootprint(
   ux: number, uy: number, uz: number,
   fx: number, fy: number, fz: number,
   ax: number, ay: number, az: number,
-  radius: number, width: number, kRow: number, prog: number,
+  radius: number, width: number, kRow: number, prog: number, crown: number,
   out: FootprintContact,
 ): FootprintContact {
   out.fx = out.fy = out.fz = 0;
@@ -111,6 +117,7 @@ export function sampleFootprint(
   out.count = 0;
   const kS = kRow / LAT.length;
   const invProg = 1 / prog;
+  const span = FOOTPRINT.normalSpan;
   for (let j = 0; j < LONG.length; j++) {
     const s = LONG[j] * radius;
     const drop = Math.sqrt(radius * radius - s * s);
@@ -120,13 +127,14 @@ export function sampleFootprint(
     const rz = cz + fz * s - uz * drop;
     for (let k = 0; k < LAT.length; k++) {
       const a = LAT[k] * width;
-      const px = rx + ax * a;
-      const py = ry + ay * a;
-      const pz = rz + az * a;
+      const lift = crown * 4 * LAT[k] * LAT[k];
+      const px = rx + ax * a + ux * lift;
+      const py = ry + ay * a + uy * lift;
+      const pz = rz + az * a + uz * lift;
       const h = heightAt(H, px, pz);
       const dy = h - py;
       if (dy <= 0) continue;
-      heightNormal(H, px, pz, NORMAL_SPAN, _g);
+      heightNormal(H, px, pz, span, _g);
       let pen = dy * _g.ny;
       if (pen > MAX_PEN) pen = MAX_PEN;
       const f = kS * pen * (1 + pen * invProg);
@@ -160,7 +168,28 @@ export function sampleFootprint(
   return out;
 }
 
-/** Convenience: the live height array of the ground (re-read every step in case it is swapped). */
-export function groundHeights(g: GroundSim): Float32Array {
-  return g.height;
+/** Static radial deflection (m) of the tyre on flat ground under `load` (N), consistent with sampleFootprint(). */
+export function footprintStaticDeflection(load: number, radius: number, kRow: number, prog: number, crown: number): number {
+  const kS = kRow / LAT.length;
+  const force = (d: number): number => {
+    let f = 0;
+    for (let j = 0; j < LONG.length; j++) {
+      const s = LONG[j] * radius;
+      const rowLift = radius - Math.sqrt(radius * radius - s * s);
+      for (let k = 0; k < LAT.length; k++) {
+        let pen = d - rowLift - crown * 4 * LAT[k] * LAT[k];
+        if (pen <= 0) continue;
+        if (pen > MAX_PEN) pen = MAX_PEN;
+        f += kS * pen * (1 + pen / prog);
+      }
+    }
+    return f;
+  };
+  let lo = 0, hi = MAX_PEN;
+  for (let i = 0; i < 40; i++) {
+    const mid = 0.5 * (lo + hi);
+    if (force(mid) < load) lo = mid;
+    else hi = mid;
+  }
+  return 0.5 * (lo + hi);
 }

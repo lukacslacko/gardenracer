@@ -1,8 +1,12 @@
 // Numeric test scenarios for VehiclePhysics. Not imported by the game; load it in the dev server, e.g.
 //   node scripts/shot.mjs --params "test=1&hud=0" --eval \
-//     "import('/src/vehicle/physicsTests.ts').then(m => m.runTests(window.__game, ['accel','brake']))"
-// Every scenario pauses the game loop, prepares its own ground patch (flattened, with a defined surface),
-// drives the car through VehiclePhysics.step() with scripted inputs and returns measured numbers.
+//     "import('/src/vehicle/physicsTests.ts').then(m => JSON.stringify(m.runTests(window.__game, ['accel','brake'])))"
+// Every scenario starts from ground.reset(), pauses the game loop, prepares its own ground patch (flattened, with a
+// defined surface; `base` stays pristine), drives the car through VehiclePhysics.step() with scripted inputs and
+// returns measured numbers. With the GroundSim stub, call useRealisticSurface(game.ground) first so mu /
+// rollingResistance / softness follow the ground-sim module's surface model. Scenario names: see TESTS below
+// (accel, brake, corner, powerOver, keyboard*, donut, slope, springs, jump, impacts, impactsTop, rollover, crashes,
+// rut, rutShallow, wornLine (ruts dug by the ground model itself), bush, surfaces, stress, perf, ...).
 import * as THREE from 'three';
 import { TICK_DT } from '../core/config';
 import { bus } from '../core/events';
@@ -32,10 +36,61 @@ export const GRAVEL: Surface = { grass: 0, gravel: 0.035, loose: 0.002, compacti
 export const WET_GRASS: Surface = { grass: 0.95, gravel: 0, loose: 0, compaction: 0.2, wetness: 0.85 };
 export const MUD: Surface = { grass: 0, gravel: 0, loose: 0.02, compaction: 0.05, wetness: 0.95 };
 
+/**
+ * Test-only: make GroundSim.sample() derive mu / rollingResistance / softness like the ground-sim module's
+ * surface model (port of its documented formulas: soil / gravel / lawn blend, wetness, water film), so the
+ * handling numbers are measured against the values the real ground will report, not the stub's.
+ */
+export function useRealisticSurface(g: GroundSim): void {
+  const tagged = g as unknown as { __realSurface?: boolean };
+  if (tagged.__realSurface) return;
+  tagged.__realSurface = true;
+  const orig = g.sample.bind(g);
+  const ss = (e0: number, e1: number, x: number) => {
+    let t = (x - e0) / (e1 - e0);
+    t = t < 0 ? 0 : t > 1 ? 1 : t;
+    return t * t * (3 - 2 * t);
+  };
+  g.sample = (x, z, s) => {
+    orig(x, z, s);
+    const c = Math.min(1, Math.max(0, s.compaction));
+    const grass = Math.min(1, Math.max(0, s.grass));
+    const flat = Math.min(1, Math.max(0, s.grassFlat));
+    const wG = ss(0.003, 0.02, s.gravel);
+    const wL = grass * (1 - wG);
+    const wS = 1 - wG - wL;
+    const wetF = ss(0.3, 0.95, s.wetness);
+    const looseF = ss(0, 0.012, s.loose);
+    const muSoil = (0.8 + 0.18 * c) * (1 - 0.25 * looseF) * (1 - wetF * (0.28 + 0.12 * looseF));
+    const rrSoil = 0.018 + 0.03 * (1 - c) + looseF * (0.09 + 0.09 * wetF) + 0.05 * wetF;
+    const softSoil = 0.12 + 0.5 * looseF + 0.4 * wetF - 0.2 * c;
+    const deepG = ss(0.02, 0.05, s.gravel);
+    const muGravel = 0.64 - 0.06 * deepG - 0.05 * wetF;
+    const rrGravel = 0.04 + 1.5 * Math.min(s.gravel, 0.06);
+    const softGravel = 0.3 + 0.3 * deepG;
+    const muGrass = 0.74 - 0.12 * flat - 0.22 * wetF * (0.5 + 0.5 * flat);
+    const rrGrass = 0.035 + 0.02 * (1 - flat) + 0.02 * wetF;
+    const softGrass = 0.28 + 0.2 * wetF;
+    let mu = wS * muSoil + wG * muGravel + wL * muGrass;
+    let rr = wS * rrSoil + wG * rrGravel + wL * rrGrass;
+    let soft = wS * softSoil + wG * softGravel + wL * softGrass;
+    const w = s.water > 0 ? s.water : 0;
+    if (w > 0) {
+      mu *= 1 - 0.25 * ss(0, 0.02, w);
+      rr += 2.5 * Math.min(w, 0.05);
+      soft += 0.2 * ss(0, 0.03, w);
+    }
+    s.mu = Math.min(1.1, Math.max(0.25, mu));
+    s.rollingResistance = Math.min(0.4, Math.max(0.01, rr));
+    s.softness = Math.min(1, Math.max(0, soft));
+    return s;
+  };
+}
+
 const r3 = (v: number) => Math.round(v * 1000) / 1000;
 const r2 = (v: number) => Math.round(v * 100) / 100;
 
-/** Set height (function of x,z) and surface fields over a rectangle. */
+/** Set height (function of x,z) and surface fields over a rectangle (base stays pristine: ground.reset() undoes it). */
 export function paintGround(
   g: GroundSim, x0: number, x1: number, z0: number, z1: number,
   hf: (x: number, z: number) => number, s: Surface | null,
@@ -51,7 +106,6 @@ export function paintGround(
       const k = j * g.nx + i;
       const h = hf(x, z);
       g.height[k] = h;
-      g.base[k] = h;
       if (s) {
         g.grass[k] = s.grass;
         g.gravel[k] = s.gravel;
@@ -262,14 +316,16 @@ function powerOver(game: GameLike, surface: Surface = PACKED_DIRT, label = 'pack
   const hp = padHeight();
   paintGround(game.ground, PAD.x0, PAD.x1, PAD.z0, PAD.z1, () => hp, surface);
   const res: Record<string, unknown> = { surface: label };
-  for (const [name, thr, vC, stC] of [['fullThrottle', 1, 4.2, 0.5], ['fullThrottleFast', 1, 5.6, 0.75], ['liftOff', 0, 4.2, 0.5], ['liftOffFast', 0, 5.6, 0.75], ['brake', -0.6, 4.2, 0.5]] as Array<[string, number, number, number]>) {
+  for (const [name, thr, vC, stC] of [['fullThrottle', 1, 5, 0.4], ['fullThrottleLimit', 1, 6, 0.6], ['halfThrottleLimit', 0.6, 6, 0.6], ['liftOff', 0, 5, 0.4], ['liftOffLimit', 0, 6, 0.6], ['brake', -0.6, 5, 0.4]] as Array<[string, number, number, number]>) {
     p.reset(PAD.cx, PAD.cz, 0);
     drive(p, 0.3, (_t, c) => { c.throttle = 0; c.steer = 0; });
+    p.setForwardSpeed(vC);
     let base = 0, bn = 0, peak = 0, beta = 0;
     drive(p, 6, (t, c) => {
-      c.steer = stC;
+      // settle into the corner: steer ramps in over 1 s at constant speed, steady from 2.5 s, event at 4.5 s
+      c.steer = stC * Math.min(1, t);
       const v = p.state.forwardSpeed;
-      c.throttle = t < 4.5 ? Math.max(-1, Math.min(1, 0.8 * (vC - v) + 0.15)) : thr;
+      c.throttle = t < 4.5 ? Math.max(-1, Math.min(1, 0.8 * (vC - v) + 0.1 + 0.02 * vC)) : thr;
     }, (t) => {
       const s = p.state;
       const x = s.position.x, z = s.position.z;
@@ -287,21 +343,44 @@ function powerOver(game: GameLike, surface: Surface = PACKED_DIRT, label = 'pack
   return res;
 }
 
-/** Keyboard driver: full throttle held, full steer for a moment at speed, then straight. Spin or drift? */
-function keyboard(game: GameLike, surface: Surface = PACKED_DIRT, label = 'packed dirt'): Record<string, unknown> {
+/**
+ * Keyboard steering as the game's Input turns a held key into a ramp (speed-dependent build-up ~5 /s at walking
+ * pace .. 2.3 /s at 14 m/s, slower near centre, return 7.5 .. 5 /s).
+ */
+function kbRamp(cur: number, held: number, speed: number, dt: number): number {
+  const sm = Math.min(1, Math.max(0, (speed - 1.5) / 12.5));
+  const hi = sm * sm * (3 - 2 * sm);
+  const inRate = 5.0 + (2.3 - 5.0) * hi;
+  const outRate = 7.5 + (5.0 - 7.5) * hi;
+  const step = (to: number, rate: number) => (cur < to ? Math.min(to, cur + rate * dt) : Math.max(to, cur - rate * dt));
+  if (held === 0) return step(0, outRate);
+  if (cur * held < 0) return step(held, outRate + inRate);
+  return step(held, inRate * (Math.abs(cur) < 0.25 ? 0.75 : 1));
+}
+
+/**
+ * Keyboard driver: full throttle held, the steer key held for tSteer at speed v0, then released (no counter-steer).
+ * raw = step steering input (servo-limited only) instead of the keyboard ramp. Spin or drift?
+ */
+function keyboard(game: GameLike, surface: Surface = PACKED_DIRT, label = 'packed dirt', raw = false): Record<string, unknown> {
   const p = prep(game);
   const hp = padHeight();
   paintGround(game.ground, PAD.x0, PAD.x1, PAD.z0, PAD.z1, () => hp, surface);
-  const out: Record<string, unknown> = { surface: label };
+  const out: Record<string, unknown> = { surface: label, input: raw ? 'step' : 'keyboard ramp' };
   for (const v0 of [6, 9, 12]) {
     for (const tSteer of [0.4, 0.8]) {
       p.reset(PAD.cx, PAD.cz, 0);
       drive(p, 0.3, (_t, c) => { c.throttle = 0; c.steer = 0; });
       p.setForwardSpeed(v0);
-      let maxBeta = 0, heading = 0, maxYaw = 0;
+      let maxBeta = 0, heading = 0, maxYaw = 0, st = 0;
       _f.set(0, 0, -1).applyQuaternion(p.state.quaternion);
       const h0 = Math.atan2(-_f.x, -_f.z);
-      drive(p, 2.0, (t, c) => { c.throttle = 1; c.steer = t < tSteer ? 1 : 0; }, () => {
+      drive(p, 2.0, (t, c) => {
+        c.throttle = 1;
+        const held = t < tSteer ? 1 : 0;
+        st = raw ? held : kbRamp(st, held, Math.abs(p.state.forwardSpeed), TICK_DT);
+        c.steer = st;
+      }, () => {
         const s = p.state;
         const x = s.position.x, z = s.position.z;
         if (x < PAD.x0 + 0.6 || x > PAD.x1 - 0.6 || z < PAD.z0 + 0.6 || z > PAD.z1 - 0.6) shift(p, PAD.cx - x, PAD.cz - z);
@@ -532,15 +611,14 @@ function rollover(game: GameLike): Record<string, unknown> {
 }
 
 /** Rut following: lateral force on a wheel straddling the rut wall vs centred; trajectory with a steer bias. */
-function rut(game: GameLike): Record<string, unknown> {
+function rut(game: GameLike, depth = 0.025, halfW = 0.045, berm = 0.012, bermW = 0.05): Record<string, unknown> {
   const p = prep(game);
   stripGround(game.ground, PACKED_DIRT);
   const zr = STRIP.z - 0.18; // left wheel line when the car centre is at STRIP.z heading east
-  const depth = 0.025, halfW = 0.045, berm = 0.012;
   const prof = (z: number) => {
     const d = Math.abs(z - zr);
     if (d < halfW) return -depth * 0.5 * (1 + Math.cos((Math.PI * d) / halfW));
-    if (d < halfW + 0.05) return berm * Math.sin((Math.PI * (d - halfW)) / 0.05);
+    if (d < halfW + bermW) return berm * Math.sin((Math.PI * (d - halfW)) / bermW);
     return 0;
   };
   // rut along x from -11 to 11
@@ -571,7 +649,7 @@ function rut(game: GameLike): Record<string, unknown> {
       paintGround(game.ground, -11, 11, zl - 0.12, zl + 0.12, (_x, z) => {
         const d = Math.abs(z - zl);
         if (d < halfW) return STRIP.h - depth * 0.5 * (1 + Math.cos((Math.PI * d) / halfW));
-        if (d < halfW + 0.05) return STRIP.h + berm * Math.sin((Math.PI * (d - halfW)) / 0.05);
+        if (d < halfW + bermW) return STRIP.h + berm * Math.sin((Math.PI * (d - halfW)) / bermW);
         return STRIP.h;
       }, null);
     }
@@ -594,6 +672,51 @@ function rut(game: GameLike): Record<string, unknown> {
   };
   const res = { staticLateral: latRows, inRuts: traj('inRuts'), oneRut: traj('oneRut'), straddle: traj('straddle'), flat: traj('flat') };
   return res;
+}
+
+/**
+ * Ruts made by the ground model itself (ground coupling on): repeated straight passes across the dirt patch, then a
+ * pass with a small steering bias on the worn vs the fresh ground. Reports the rut depth under the wheel lines and
+ * how far the car drifts off the line. Meaningful with the real GroundSim (the stub carves crude ruts).
+ */
+function wornLine(game: GameLike, passes = 30, v = 5): Record<string, unknown> {
+  const p = prep(game, true);
+  const g = game.ground;
+  const x0 = -8.0, x1 = -1.2, z = -4.7, yaw = -Math.PI / 2; // heading east, south of the jump
+  const pass = (bias: number, coupling: boolean) => {
+    p.groundCoupling = coupling;
+    p.reset(x0, z, yaw);
+    drive(p, 0.25, (_t, c) => { c.throttle = 0; c.steer = 0; c.handbrake = false; });
+    p.setForwardSpeed(v);
+    let zAt = NaN, lat = 0, n = 0;
+    drive(p, (x1 - x0) / v + 0.3, (_t, c) => {
+      c.steer = bias;
+      c.throttle = 0.6 * (v - p.state.forwardSpeed) + 0.15;
+    }, () => {
+      const s = p.state;
+      for (const w of p.debug.wheels) lat += Math.abs(w.rutLat);
+      n++;
+      if (Number.isNaN(zAt) && s.position.x > x0 + 5) zAt = s.position.z - z;
+      return s.position.x > x1;
+    });
+    return { driftAt5m_mm: r2(zAt * 1000), meanAbsRutLatN: r2(lat / Math.max(1, n)) };
+  };
+  const bias = 0.05;
+  const fresh = pass(bias, false);
+  for (let i = 0; i < passes; i++) pass(0, true);
+  // rut profile across the wheel lines at the middle of the run (height - base, mm)
+  const prof: number[] = [];
+  const xm = (x0 + x1) / 2 + 0.5;
+  let deepest = 0;
+  for (let d = -0.3; d <= 0.3001; d += 0.02) {
+    const dh = g.heightAt(xm, z + d) - g.sampleField(g.base, xm, z + d);
+    prof.push(Math.round(dh * 1000));
+    deepest = Math.min(deepest, dh);
+  }
+  const straightWorn = pass(0, false);
+  const worn = pass(bias, false);
+  p.groundCoupling = true;
+  return { passes, speed: v, steerBias: bias, rutProfileMm: prof.join(' '), deepestMm: r2(deepest * 1000), fresh, worn, straightWorn };
 }
 
 /** Driving into a soft bush: strong velocity-dependent drag, throttled bushContact events. */
@@ -793,8 +916,10 @@ function perf(game: GameLike): Record<string, unknown> {
 }
 
 const TESTS: Record<string, (g: GameLike) => Record<string, unknown>> = {
-  accel: (g) => accel(g), brake: (g) => brake(g), corner: (g) => corner(g), slope, jump: (g) => jump(g), impacts: (g) => impacts(g),
-  rollover, rut, surfaces, perf, donut, bush, crashes, springs, keyboard: (g) => keyboard(g), keyboardLawn: (g) => keyboard(g, LAWN, 'lawn'), stress: (g) => stress(g), stressNoCoupling: (g) => stress(g, 180, false), powerOver: (g) => powerOver(g), powerOverGravel: (g) => powerOver(g, GRAVEL, 'gravel'),
+  accel: (g) => accel(g), brake: (g) => brake(g), corner: (g) => corner(g), slope, jump: (g) => jump(g), impacts: (g) => impacts(g), impactsTop: (g) => impacts(g, 18),
+  rollover, rut: (g) => rut(g), rutShallow: (g) => rut(g, 0.008, 0.032, 0.003, 0.03), surfaces, perf, donut, bush, crashes, springs, keyboard: (g) => keyboard(g), keyboardLawn: (g) => keyboard(g, LAWN, 'lawn'), keyboardGravel: (g) => keyboard(g, GRAVEL, 'gravel'),
+  keyboardWetGrass: (g) => keyboard(g, WET_GRASS, 'wet grass'), keyboardRaw: (g) => keyboard(g, PACKED_DIRT, 'packed dirt', true),
+  keyboardLawnRaw: (g) => keyboard(g, LAWN, 'lawn', true), wornLine: (g) => wornLine(g), wornLineFast: (g) => wornLine(g, 30, 9), stress: (g) => stress(g), stressNoCoupling: (g) => stress(g, 180, false), powerOver: (g) => powerOver(g), powerOverGravel: (g) => powerOver(g, GRAVEL, 'gravel'),
   cornerGravel: (g) => corner(g, GRAVEL, 'gravel'), brakeLawn: (g) => brake(g, LAWN, 'lawn'),
 };
 
@@ -808,6 +933,8 @@ export function runTests(game: GameLike, names: string[] = Object.keys(TESTS)): 
     }
     const t0 = performance.now();
     try {
+      // every scenario starts from the pristine garden (scenarios paint their own test patches into `height`)
+      game.ground.reset();
       out[n] = f(game);
     } catch (e) {
       out[n] = { error: String(e), stack: (e as Error).stack };
