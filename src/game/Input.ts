@@ -4,8 +4,9 @@
 // steering builds at a speed-dependent rate (quick at walking pace, calmer at speed) and returns to centre on
 // release; counter-steering snaps through centre. Shift = gentle 50 % throttle for slippery dirt. A traction assist
 // (setting, on by default) feathers the keyboard throttle like an RC driver's trigger finger: less while steering
-// hard at low speed, on wheelspin in a turn and when the tail steps out. The throttle limit setting (transmitter
-// EPA) scales forward throttle for keyboard and gamepad.
+// hard at low speed, and early on rear wheelspin in a turn and as the tail starts to step out (see tractionCap; the
+// lawn full-lock check is in inputTests.ts). The throttle limit setting (transmitter EPA) scales forward throttle for
+// keyboard and gamepad.
 // Gamepad (standard mapping): RT throttle, LT brake/reverse, left stick steer (deadzone + response curve),
 // buttons -> actions on the rising edge, right stick -> camera look (inputShared.lookInput), rumble on impacts.
 // Keys typed into text fields are ignored; arrows/space/backspace/F1 never reach the browser while playing.
@@ -221,9 +222,16 @@ export class Input {
   }
 
   /**
-   * Keyboard traction assist: throttle cap (0.35..1) from the steering, speed and the tyres' state. Mirrors what an RC
-   * driver's trigger finger does: feather out of slow corners, ease off when the wheels spin up in a turn, lift when
-   * the tail slides out. 1 when the assist is off or nothing calls for it.
+   * Keyboard traction assist: throttle cap (0.4..1) from the steering, speed and the rear tyres' state. Mirrors what
+   * an RC driver's trigger finger does: feather out of slow corners, and ease off as soon as the rear wheels start to
+   * spin up or the tail starts to step out in a turn — *before* the slide, not once the car is already sideways.
+   * Full lock asks for several times the grip a lawn has; on this rear-biased car full power then spins the rear
+   * wheels (slip ratio 0.3-0.5), the friction circle leaves the rear no side grip and the car slews round. Cutting the
+   * power only once the rear slip angle passed ~0.3 rad was too late, and cutting it hard then added lift-off
+   * oversteer. So the cap tracks the rear wheelspin (from a slip ratio of 0.12, only while steering) and the rear
+   * slip angle (from 0.05 rad) and keeps at least half throttle for those: part throttle that neither spins nor drags
+   * the rear wheels gives them the most side grip. Dirt and gravel hardly trip it (their rear slip stays ~0.03 rad).
+   * 1 when the assist is off or nothing calls for it.
    */
   private tractionCap(speed: number): number {
     if (!settings.tractionAssist) return 1;
@@ -232,24 +240,19 @@ export class Input {
     let cap = 1 - 0.45 * steer * (1 - smoothstep(2, 7, speed));
     const w = this.vehicle?.wheels;
     if (w && w.length >= 4) {
-      let sr = 0;
-      let n = 0;
-      for (let i = 0; i < 4; i++) {
-        if (!w[i].contact) continue;
-        sr += w[i].slipRatio;
-        n++;
-      }
+      const rl = w[2];
+      const rr = w[3];
+      const n = (rl.contact ? 1 : 0) + (rr.contact ? 1 : 0);
       if (n > 0) {
-        // wheelspin while turning (straight-line launches keep their roost)
-        const spin = smoothstep(0.6, 2.2, sr / n);
-        cap = Math.min(cap, 1 - 0.5 * spin * steer);
+        // rear wheelspin while turning (straight-line launches keep their roost)
+        const sr = ((rl.contact ? rl.slipRatio : 0) + (rr.contact ? rr.slipRatio : 0)) / n;
+        cap = Math.min(cap, 1 - 0.5 * smoothstep(0.12, 0.45, sr) * steer);
+        // the tail starting to step out at speed: ease off early, like a driver feeling the rear go light
+        const sa = ((rl.contact ? Math.abs(rl.slipAngle) : 0) + (rr.contact ? Math.abs(rr.slipAngle) : 0)) / n;
+        cap = Math.min(cap, 1 - 0.5 * smoothstep(0.05, 0.22, sa) * smoothstep(1.5, 3.5, speed));
       }
-      // the tail stepping out (rear slip angle) at speed: lift, like a driver catching a slide
-      const sa = 0.5 * (Math.abs(w[2].slipAngle) + Math.abs(w[3].slipAngle));
-      const slide = smoothstep(0.3, 0.75, sa) * smoothstep(1.5, 3.5, speed);
-      cap = Math.min(cap, 1 - 0.6 * slide);
     }
-    return clamp(cap, 0.35, 1);
+    return clamp(cap, 0.4, 1);
   }
 
   private pollGamepad(): void {

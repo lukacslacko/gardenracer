@@ -29,8 +29,13 @@ const KEY = 'gardenracer.settings.v1';
 
 export const THROTTLE_LIMITS = [0.6, 0.8, 1] as const;
 
+/**
+ * New players start at an 80 % throttle end-point: full power from the start line reached ~35 km/h and the west fence
+ * within 1.7 s of the first key press. The garden never lets the car reach top speed anyway; what 80 % mainly does
+ * is soften the launch. Saved profiles keep their own value (Settings → Throttle limit; the help card mentions it).
+ */
 const DEFAULTS: UserSettings = {
-  steerSpeed: 1, cameraShake: true, showFps: false, units: 'kmh', throttleLimit: 1, tractionAssist: true, showGhost: true,
+  steerSpeed: 1, cameraShake: true, showFps: false, units: 'kmh', throttleLimit: 0.8, tractionAssist: true, showGhost: true,
   stableCockpit: true,
 };
 
