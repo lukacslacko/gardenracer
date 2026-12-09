@@ -54,6 +54,9 @@ export interface GrassSettings {
   translucency: number;
   stripes: number;
   ao: number;
+  /** 0..1: how much distant pristine lawn drops its per-blade highlights (bleached tips, grazing sheen, single dry
+   *  blades) so it reads as a smooth lawn rather than pale whiskers (1 = default, 0 = every blade as up close) */
+  farCalm: number;
 }
 
 export class Grass {
@@ -120,6 +123,7 @@ export class Grass {
       translucency: 1,
       stripes: 1,
       ao: 1,
+      farCalm: 1,
     };
     this.bladesPerTile = Math.round(4200 * Math.min(1.6, q) * GRASS_TILE * GRASS_TILE);
 
@@ -213,7 +217,7 @@ export class Grass {
     this.terrainUniforms.uGrassLod.value.set(s.fullDensityRadius, s.falloff, s.range, this.object.visible ? 1 : 0);
     const spacing = 1 / Math.sqrt(this.bladesPerTile / (GRASS_TILE * GRASS_TILE));
     u.uBlade.value.set(s.minHeight, s.maxHeight, s.width, spacing * 0.55);
-    u.uLook.value.set(s.translucency, s.stripes, s.ao, 0);
+    u.uLook.value.set(s.translucency, s.stripes, s.ao, Math.min(1, Math.max(0, s.farCalm)));
     const w = this.wind;
     if (w.auto) {
       const a = 0.65 + 0.35 * Math.sin(time * 0.031) + 0.15 * Math.sin(time * 0.083 + 1.7);
