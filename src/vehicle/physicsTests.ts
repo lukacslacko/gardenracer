@@ -6,7 +6,7 @@
 // returns measured numbers. With the GroundSim stub, call useRealisticSurface(game.ground) first so mu /
 // rollingResistance / softness follow the ground-sim module's surface model. Scenario names: see TESTS below
 // (accel, brake, corner, powerOver, keyboard*, donut, slope, springs, jump, impacts, impactsTop, rollover, crashes,
-// rut, rutShallow, wornLine (ruts dug by the ground model itself), bush, surfaces, stress, perf, ...).
+// rut, rutShallow, rutSteer, wornLine (ruts dug by the ground model itself), bush, surfaces, stress, perf, ...).
 import * as THREE from 'three';
 import { TICK_DT } from '../core/config';
 import { bus } from '../core/events';
@@ -675,6 +675,45 @@ function rut(game: GameLike, depth = 0.025, halfW = 0.045, berm = 0.012, bermW =
 }
 
 /**
+ * Steering out of a worn track: both wheel lines in painted ruts (cosine profile + berms of 40 % depth) of 8 / 15 /
+ * 30 mm, 4 m/s, constant steer input. Reports the lateral offset (mm) after 2 m: ~0 = the ruts hold the car, large =
+ * it climbed out. Shallow ruts should hold small corrections only; even 30 mm mud ruts must be escapable at full lock.
+ */
+function rutSteer(game: GameLike): Record<string, unknown> {
+  const p = prep(game);
+  const out: Record<string, unknown> = {};
+  const halfW = 0.045, bermW = 0.05, zc = STRIP.z;
+  for (const depth of [0.008, 0.015, 0.03]) {
+    stripGround(game.ground, PACKED_DIRT);
+    for (const zl of [zc - 0.18, zc + 0.18]) {
+      paintGround(game.ground, -11, 11, zl - 0.12, zl + 0.12, (_x, z) => {
+        const d = Math.abs(z - zl);
+        if (d < halfW) return STRIP.h - depth * 0.5 * (1 + Math.cos((Math.PI * d) / halfW));
+        if (d < halfW + bermW) return STRIP.h + 0.4 * depth * Math.sin((Math.PI * (d - halfW)) / bermW);
+        return STRIP.h;
+      }, null);
+    }
+    const row: Record<string, number> = {};
+    for (const steer of [0.1, 0.2, 0.4, 1]) {
+      p.reset(-10, zc, -Math.PI / 2);
+      drive(p, 0.3, (_t, c) => { c.throttle = 0; c.steer = 0; c.handbrake = false; });
+      p.setForwardSpeed(4);
+      const x0 = p.state.position.x;
+      let off = NaN;
+      drive(p, 2.5, (_t, c) => { c.steer = steer; c.throttle = 0.6 * (4 - p.state.forwardSpeed) + 0.2; }, () => {
+        if (p.state.position.x - x0 > 2) {
+          off = p.state.position.z - zc;
+          return true;
+        }
+      });
+      row[`steer${steer}`] = Math.round(off * 1000);
+    }
+    out[`depth${depth * 1000}mm`] = row;
+  }
+  return out;
+}
+
+/**
  * Ruts made by the ground model itself (ground coupling on): repeated straight passes across the dirt patch, then a
  * pass with a small steering bias on the worn vs the fresh ground. Reports the rut depth under the wheel lines and
  * how far the car drifts off the line. Meaningful with the real GroundSim (the stub carves crude ruts).
@@ -919,7 +958,7 @@ const TESTS: Record<string, (g: GameLike) => Record<string, unknown>> = {
   accel: (g) => accel(g), brake: (g) => brake(g), corner: (g) => corner(g), slope, jump: (g) => jump(g), impacts: (g) => impacts(g), impactsTop: (g) => impacts(g, 18),
   rollover, rut: (g) => rut(g), rutShallow: (g) => rut(g, 0.008, 0.032, 0.003, 0.03), surfaces, perf, donut, bush, crashes, springs, keyboard: (g) => keyboard(g), keyboardLawn: (g) => keyboard(g, LAWN, 'lawn'), keyboardGravel: (g) => keyboard(g, GRAVEL, 'gravel'),
   keyboardWetGrass: (g) => keyboard(g, WET_GRASS, 'wet grass'), keyboardRaw: (g) => keyboard(g, PACKED_DIRT, 'packed dirt', true),
-  keyboardLawnRaw: (g) => keyboard(g, LAWN, 'lawn', true), wornLine: (g) => wornLine(g), wornLineFast: (g) => wornLine(g, 30, 9), stress: (g) => stress(g), stressNoCoupling: (g) => stress(g, 180, false), powerOver: (g) => powerOver(g), powerOverGravel: (g) => powerOver(g, GRAVEL, 'gravel'),
+  keyboardLawnRaw: (g) => keyboard(g, LAWN, 'lawn', true), rutSteer, wornLine: (g) => wornLine(g), wornLineFast: (g) => wornLine(g, 30, 9), stress: (g) => stress(g), stressNoCoupling: (g) => stress(g, 180, false), powerOver: (g) => powerOver(g), powerOverGravel: (g) => powerOver(g, GRAVEL, 'gravel'),
   cornerGravel: (g) => corner(g, GRAVEL, 'gravel'), brakeLawn: (g) => brake(g, LAWN, 'lawn'),
 };
 

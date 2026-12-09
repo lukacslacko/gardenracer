@@ -4,7 +4,8 @@
 //  * Per wheel: suspension with its own unsprung mass (spring + preload, progressive bump stop, linear+quadratic
 //    bump/rebound oil damping, anti-roll bars, droop / bump limits), a disc tyre with a crowned (rounded) tread
 //    whose footprint (4 x 9 samples) is pressed into the live heightfield along the local ground normals (rut walls
-//    and berms push the tyre: worn tracks steer the car; leading samples hitting a step slow it), progressive
+//    and berms push the tyre: worn tracks steer the car; leading samples hitting a step slow it; rut walls narrower
+//    than the 2 cm grid can resolve are steepened laterally, see FOOTPRINT in physicsTerrain.ts), progressive
 //    radial tyre compliance.
 //  * Transient combined-slip tyre model (physicsTire.ts) with stiction at standstill; surface mu / rolling
 //    resistance / softness / water from GroundSim.sample(); bore torque; wading & mud ploughing drag; slip-sinkage

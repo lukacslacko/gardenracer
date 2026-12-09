@@ -5,7 +5,8 @@
 // surface it produces a radial spring force along the LOCAL ground normal at that point. Summing those gives the
 // contact force vector, the effective contact normal and the contact point. On a rut wall or a berm the samples
 // on the higher side penetrate more and their normals lean towards the rut centre -> the net force pushes the
-// tyre back into the rut: worn tracks steer the car. Leading samples hitting a step tilt the force backwards ->
+// tyre back into the rut: worn tracks steer the car (with the sub-grid wall correction described at FOOTPRINT, a
+// 7 mm rut from ~30 passes holds the car against ~2 deg of steer). Leading samples hitting a step tilt the force backwards ->
 // bumps and the bow wave in front of a sunk tyre slow the car.
 import { GRID, WORLD } from '../core/config';
 
@@ -89,8 +90,18 @@ const LONG = [-0.95, -0.8, -0.58, -0.3, 0, 0.3, 0.58, 0.8, 0.95];
 /**
  * Footprint tuning (mutable for tests). normalSpan: half-baseline (m) of the central-difference ground normal at each
  * sample: half a grid cell, so 6-8 cm wide rut walls keep their slope instead of being smeared over 4 cm.
+ *
+ * wallGain / wallSlope / refSpan — sub-grid rut walls. A rut is pressed by the tyre itself, so its true cross-section
+ * is the tyre's own crowned profile with steep shoulders. The 2 cm ground grid (bilinear) can only hold a smooth
+ * 3-4 cell bowl whose walls are ~2-3x too shallow, which lets a tyre climb out of a 7-9 mm rut with ~1 deg of steer.
+ * The lateral (axle-direction) slope each sample sees is therefore taken relative to the slope of the ground across
+ * the whole footprint (central difference over +-refSpan) and that local part is scaled by up to wallGain; the gain
+ * fades for local slopes beyond ~wallSlope, which the grid already resolves (deep ruts keep their real wall angle,
+ * so a car can still steer out of a 3 cm mud rut). Uniform slopes, camber, undulation and the jump (all wider than
+ * the tyre) are unaffected; only features narrower than the tyre (ruts, berms, wheelspin holes) push harder.
+ * Longitudinal slopes (steps, bumps) are untouched.
  */
-export const FOOTPRINT = { normalSpan: GRID.cell * 0.5 };
+export const FOOTPRINT = { normalSpan: GRID.cell * 0.5, wallGain: 2.8, wallSlope: 0.5, refSpan: 0.06 };
 const MAX_PEN = 0.035;
 const _g: HeightGrad = { h: 0, nx: 0, ny: 1, nz: 0 };
 
@@ -118,6 +129,13 @@ export function sampleFootprint(
   const kS = kRow / LAT.length;
   const invProg = 1 / prog;
   const span = FOOTPRINT.normalSpan;
+  // horizontal axle direction for the sub-grid rut wall slope (skipped when the wheel lies nearly flat)
+  const ahl = Math.sqrt(ax * ax + az * az);
+  const gain = ahl > 0.5 ? FOOTPRINT.wallGain - 1 : 0;
+  const invWall = 1 / FOOTPRINT.wallSlope;
+  const ahx = gain !== 0 ? ax / ahl : 0;
+  const ahz = gain !== 0 ? az / ahl : 0;
+  let refSlope = NaN;
   for (let j = 0; j < LONG.length; j++) {
     const s = LONG[j] * radius;
     const drop = Math.sqrt(radius * radius - s * s);
@@ -138,9 +156,30 @@ export function sampleFootprint(
       let pen = dy * _g.ny;
       if (pen > MAX_PEN) pen = MAX_PEN;
       const f = kS * pen * (1 + pen * invProg);
-      out.fx += f * _g.nx;
-      out.fy += f * _g.ny;
-      out.fz += f * _g.nz;
+      let nx = _g.nx, ny = _g.ny, nz = _g.nz;
+      if (gain !== 0) {
+        if (refSlope !== refSlope) {
+          // lateral ground slope across the whole footprint (below the wheel centre)
+          const qx = cx - ux * radius, qz = cz - uz * radius;
+          const d = FOOTPRINT.refSpan;
+          refSlope = (heightAt(H, qx + ahx * d, qz + ahz * d) - heightAt(H, qx - ahx * d, qz - ahz * d)) / (2 * d);
+        }
+        // height gradient at the sample from its normal; its local lateral part is scaled by up to wallGain
+        const inv = 1 / ny;
+        let gx = -nx * inv, gz = -nz * inv;
+        const sl = gx * ahx + gz * ahz - refSlope;
+        const q = sl * invWall;
+        const dl = (gain * sl) / (1 + q * q);
+        gx += dl * ahx;
+        gz += dl * ahz;
+        const l = 1 / Math.sqrt(gx * gx + 1 + gz * gz);
+        nx = -gx * l;
+        ny = l;
+        nz = -gz * l;
+      }
+      out.fx += f * nx;
+      out.fy += f * ny;
+      out.fz += f * nz;
       out.sum += f;
       out.px += f * px;
       out.py += f * h;
