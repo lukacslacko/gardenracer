@@ -42,8 +42,11 @@ export class RenderPipeline {
     lookSat: 1.25,
     lookOffset: 0,
     saturation: 1.04,
+    saturationNight: 0.88,
     vignette: 0.22,
     scotopic: 0.55,
+    // azure (hue ~205 deg, the complement of warm soil) so brown fades to blue-grey, not mauve; luminance ~0.85
+    scotopicTint: new THREE.Color(0.7, 0.88, 1.06),
     dither: 1.0,
     grain: 0.018,
     shadowTint: new THREE.Color(0.985, 1.0, 1.03),
@@ -412,9 +415,12 @@ export class RenderPipeline {
     u.uLookPower.value = g.lookPower + (1 - g.lookPower) * night;
     u.uLookSat.value = g.lookSat;
     u.uLookOffset.value = g.lookOffset;
-    u.uSaturation.value = g.saturation;
+    // mesopic vision: less colour at night (the amber lamp pools turned dirt neon orange and the lawn acid yellow)
+    // (from when the lamps switch on, night 0.05..0.13)
+    u.uSaturation.value = g.saturation + (g.saturationNight - g.saturation) * smoothstep(0.03, 0.25, night);
     u.uVignette.value = g.vignette * (1 + 0.6 * night);
     u.uScotopic.value = g.scotopic * smoothstep(0.3, 1, night);
+    u.uScotopicTint.value.copy(g.scotopicTint);
     u.uDither.value = g.dither;
     u.uGrain.value = g.grain * smoothstep(0.4, 1, night);
     u.uShadowTint.value.copy(g.shadowTint);
