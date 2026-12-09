@@ -1,17 +1,149 @@
-// CPU-authoritative deformable ground model.
-// STUB (owner: ground-sim agent will replace the internals; the public API below is the contract).
+// CPU-authoritative deformable ground model — the heart of the game. Owner: ground-sim.
+//
+// ------------------------------------------------------------------------------------------------------------
+// MODEL
+// ------------------------------------------------------------------------------------------------------------
+// The garden is a 2 cm grid (1400 x 1000). Every cell holds a small soil column:
+//
+//      height  ─┬─  absolute surface (what physics collides with and the terrain renders)
+//               │   gravel   (m)  loose stones on top (path, sitting area, or scattered)
+//               │   loose    (m)  uncompacted soil: dug, thrown, bulldozed material; berms; flower beds
+//      firm top ┴─  firm soil with `compaction` 0..1 (packed driving line = high) and `wetness` 0..1
+//                   + lawn: `grass` cover 0..1 (root mat), `grassFlat` 0..1 lying in `flatDirX/Z`
+//
+// `height - base` is the net deformation. Volume (m^3 = height change * cell area) is conserved by every process
+// except compaction (loose -> firm, firm compaction), which is counted in `stats.compactedVolume`. Material that
+// leaves the ground is handed out through `onEjecta` (volume > 0) and comes back through `deposit()`.
+//
+// applyWheel(c) — one tyre for one physics (sub)step:
+//   Contact patch: tyre width W x length Lp, Lp = 2 sqrt(2 R (load/k_tyre + softness * softSink)), crowned lateral
+//   pressure profile (1 - (2v/W)^4) so ruts get round bottoms. The patch rectangle is swept exactly from
+//   (x0,z0) to (x1,z1): for every cell we solve for the time interval [t0,t1] the cell spends under the moving
+//   patch, which yields (a) the fraction of a rolling pass the cell received (compaction, flattening, bulldozing
+//   — sums to exactly 1 per pass, independent of the step size, no gaps, no double counting) and (b) the time
+//   under the patch (slip work). Long steps are split; teleports are ignored.
+//   Per cell, in this order:
+//    1. Grass: flattened in the travel direction (kFlatten per pass), trampled slightly (kTrample).
+//    2. Loose layer: part compacts into firm soil (losing `looseVoid` of its volume), part is bulldozed into
+//       berms beside the patch (more when sliding sideways, and when wet).
+//    3. Firm compaction towards c_eq(p) = cEqRef (p/pRef)^cEqExp; surface sinks sinkFull * dc. Roots, gravel
+//       and a loose cushion reduce the rate; moisture near the optimum (w ~ 0.6) speeds it up.
+//    4. Bearing failure: capacity q_b = qBear (0.2 + 0.8 c_eff^1.5)(1 - 0.8 wet)(1 + depth/hardDepth)^2. Where the
+//       local pressure exceeds it, the tyre sinks plastically and pushes the soil aside (berms) and ahead (bow
+//       wave). Below failure every load cycle still leaves a little permanent shear deformation (cyclic creep,
+//       zCyclic (p/q_b)^2, suppressed by turf): ruts keep deepening and berms keep growing lap after lap.
+//       Depth hardening makes both saturate (~1-1.5 cm on the dry dirt patch, 3-4 cm in the mud).
+//    5. Gravel is pushed aside (kGravelPush per pass, more with slip) and scattered: the wheel line thins until
+//       soil shows.
+//    6. Slip digging: slip work E = mu p tanh(v_slip / slipSat) v_slip * t_under (J/m^2) tears the turf (kTear)
+//       and excavates gravel, then loose, then firm soil (kDig*; firm soil resists more when compacted, deep, or
+//       protected by roots; wet soil churns easily; below digFloor (~5 cm dry, 8 cm wet) the subsoil can't be dug,
+//       so holes saturate). A share (up to ejectSpin / ejectSlide) is thrown as ejecta with the tread velocity
+//       (wheelspin: backwards — towards the front when spinning in reverse —, 17-46 deg up; sliding: outwards;
+//       braking: pushed ahead in the direction of travel), the rest piles just behind the patch (roost mound) or
+//       beside it on the slide side (corner berms).
+//   Steps 1 (flattening), 2 (loose compaction), 3 and 4 (bearing failure) also act under sustained static load
+//   (creepTime); trampling, bulldozing, cyclic creep, gravel push and mud pickup need rolling passes, so a parked
+//   car leaves a shallow, bounded imprint (~5 mm on the dirt patch) without berms, and the ground then settles
+//   (no further changes, no version bumps).
+//   Patch length grows with the local sinkage (a tyre spinning in its own hole touches a longer arc), so holes
+//   dug by wheelspin lengthen as they deepen. Segments much longer than the reported speed allows (respawn,
+//   landing after a jump) are not rolled over — only the end point is loaded.
+//   Water & mud: tyres that went through the puddle are wet and print darker wet tracks that dry within ~1-2 min;
+//   sticky mud clings to the tyres (`tyreMud`, counted in the volume balance) and is shed over the next metre or
+//   two. Water stands at the puddle level within 1.35x the puddle ellipse wherever the ground is lower AND connected
+//   to the basin (flood fill, refreshed when the ground there changes), so ruts dug from the puddle fill with water
+//   while low ground beyond its rim stays dry.
+//   Visual-only ejecta: 'dust' on dry fast dirt, 'water' spray in the puddle, 'grass' clippings when turf tears.
+//
+// tick(dt) — slow processes on ACTIVE 16x16-cell tiles only (budgeted, round robin):
+//   * angle of repose: loose soil (~34 deg), gravel (~38 deg) and mud (~20 deg) slide downhill; firm soil only
+//     crumbles beyond ~55 deg (dry) — ruts keep crisp walls in packed soil, berms slump into rounded heaps.
+//   * flattened grass stands back up (flatTau ~2.5 min, slower when damaged); wet tracks dry out.
+//
+// Surface → tyre parameters: see simSurface.ts.
+// ------------------------------------------------------------------------------------------------------------
 import * as THREE from 'three';
 import { GRID, WORLD } from '../core/config';
-import { clamp, saturate } from '../core/math';
-import type { DirtyRect, Ejecta, MaterialKind, SurfaceSample, WheelGroundContact } from '../core/types';
+import { rng } from '../core/math';
+import { makeSurfaceSample, type DirtyRect, type Ejecta, type MaterialKind, type SurfaceSample, type WheelGroundContact } from '../core/types';
 import { baseHeightAt, PUDDLES, surfaceAt, type SurfaceInit } from '../world/layout';
+import { makeSimParams, type SimParams } from './simParams';
+import { SlowProcesses } from './simSlow';
+import { deriveSurface } from './simSurface';
+import { TILE, TileTracker } from './simTiles';
+import { WheelDeformer } from './simWheel';
+
+/** Debug / test counters. Volumes in m^3, times in ms. */
+export interface GroundStats {
+  /** volume handed out through onEjecta (or re-deposited locally when nobody listens) */
+  ejectedVolume: number;
+  /** volume received through deposit() */
+  depositedVolume: number;
+  /** volume destroyed by compaction */
+  compactedVolume: number;
+  /** volume that could not be placed (non-finite deposit coordinates) */
+  lostVolume: number;
+  ejectaEvents: number;
+  applyWheelCalls: number;
+  /** smoothed cost of one applyWheel call / one tick() */
+  applyWheelMs: number;
+  tickMs: number;
+  /** peak cost of a tick() since the last resetStats() */
+  tickMsMax: number;
+  /** cumulative cost */
+  applyWheelMsTotal: number;
+  tickMsTotal: number;
+  relaxTiles: number;
+  slowTiles: number;
+}
+
+const SEED = 0x6a7d3c1;
+
+/**
+ * Where a puddle's water can stand: cells below the water level that are connected (4-neighbourhood, through
+ * cells below the level) to the puddle basin, within PUDDLE_REACH x the puddle ellipse. Recomputed (flood fill,
+ * ~0.1 ms) at most every 0.1 s after the ground inside the box changed. Renderers may use `mask` to clip a water
+ * surface at `level` (cell (i0 + a, j0 + b) ↔ mask[b * w + a]; `version` increments on every recompute).
+ */
+export interface PuddleWater {
+  x: number;
+  z: number;
+  /** rotated ellipse axes scaled by 1/radius (u = (dx*c + dz*s) * iu, v = (-dx*s + dz*c) * iv) */
+  c: number;
+  s: number;
+  iu: number;
+  iv: number;
+  level: number;
+  /** cell box of the reach ellipse */
+  i0: number;
+  j0: number;
+  w: number;
+  h: number;
+  /** 1 = water stands here (below the level and connected to the basin) */
+  mask: Uint8Array;
+  /** 1 = inside the reach ellipse (static) */
+  reach: Uint8Array;
+  version: number;
+}
+
+/** Water stands at the puddle level inside the puddle ellipse scaled by this (ruts dug at its rim fill up)... */
+const PUDDLE_REACH = 1.35;
+/** ...fading out over the outer part so a rut leaving the puddle does not end in a water cliff. */
+const PUDDLE_FADE0 = 1.15;
+/** cells inside this fraction of the puddle ellipse seed the flood fill (the basin) */
+const PUDDLE_SEED = 0.6;
+/** minimum time between two flood fills (s) */
+const PUDDLE_REFRESH = 0.1;
 
 export class GroundSim {
-  readonly nx = GRID.nx;
-  readonly nz = GRID.nz;
-  readonly cell = GRID.cell;
-  readonly minX = WORLD.minX;
-  readonly minZ = WORLD.minZ;
+  readonly nx: number = GRID.nx;
+  readonly nz: number = GRID.nz;
+  readonly cell: number = GRID.cell;
+  readonly minX: number = WORLD.minX;
+  readonly minZ: number = WORLD.minZ;
+  readonly maxX: number = WORLD.minX + GRID.nx * GRID.cell;
+  readonly maxZ: number = WORLD.minZ + GRID.nz * GRID.cell;
 
   /** absolute surface height (m) — what physics collides with and the terrain renders */
   readonly height: Float32Array;
@@ -19,7 +151,7 @@ export class GroundSim {
   readonly base: Float32Array;
   /** grass cover 0..1 */
   readonly grass: Float32Array;
-  /** grass flattening 0..1 and the direction it was pushed (unit-ish x,z) */
+  /** grass flattening 0..1 and the direction it was pushed (unit x,z) */
   readonly grassFlat: Float32Array;
   readonly flatDirX: Float32Array;
   readonly flatDirZ: Float32Array;
@@ -32,13 +164,44 @@ export class GroundSim {
   /** moisture 0..1 */
   readonly wetness: Float32Array;
 
-  /** Set by Game: receives thrown material (Particles.spawn). */
+  /** pristine copies (reset, persistence deltas, drying target) */
+  readonly grass0: Float32Array;
+  readonly gravel0: Float32Array;
+  readonly loose0: Float32Array;
+  readonly compaction0: Float32Array;
+  readonly wetness0: Float32Array;
+
+  /** Set by Game: receives thrown material (Particles.spawn). The Ejecta object is reused — copy it. */
   onEjecta: ((e: Ejecta) => void) | null = null;
   /** Increments whenever any cell changes. */
   version = 0;
+  /** accumulated tick() time (s) */
+  time = 0;
 
-  private dirty: DirtyRect | null = null;
-  private tmpEj: Ejecta = { kind: 'dirt', x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, volume: 0, size: 0.01, count: 1 };
+  /** live tuning coefficients (see simParams.ts) */
+  readonly params: SimParams = makeSimParams();
+  readonly stats: GroundStats = {
+    ejectedVolume: 0, depositedVolume: 0, compactedVolume: 0, lostVolume: 0, ejectaEvents: 0, applyWheelCalls: 0,
+    applyWheelMs: 0, tickMs: 0, tickMsMax: 0, applyWheelMsTotal: 0, tickMsTotal: 0, relaxTiles: 0, slowTiles: 0,
+  };
+  /** per-wheel tyre wetness 0..1 (wet tyres) — handy for CarModel visuals; index = wheel */
+  readonly tyreWet = new Float32Array(8);
+  /** per-wheel mud carried on the tyre (m^3; ~0..6e-6) — CarModel can render muddy tyres from it */
+  readonly tyreMud = new Float32Array(8);
+
+  /** tile bookkeeping (dirty / touched / active work queues) */
+  readonly tiles: TileTracker;
+  /** seeded RNG used for every random decision (deterministic simulation) */
+  rand: () => number = rng(SEED);
+
+  /** puddle water regions (see PuddleWater) */
+  readonly puddles: PuddleWater[];
+
+  private readonly deformer: WheelDeformer;
+  private readonly slow: SlowProcesses;
+  private readonly tmpSample: SurfaceSample = makeSurfaceSample();
+  private floodStack: Int32Array = new Int32Array(0);
+  private lastFlood = -1e9;
 
   constructor() {
     const n = this.nx * this.nz;
@@ -52,55 +215,186 @@ export class GroundSim {
     this.loose = new Float32Array(n);
     this.compaction = new Float32Array(n);
     this.wetness = new Float32Array(n);
-    this.initFromLayout();
+    this.grass0 = new Float32Array(n);
+    this.gravel0 = new Float32Array(n);
+    this.loose0 = new Float32Array(n);
+    this.compaction0 = new Float32Array(n);
+    this.wetness0 = new Float32Array(n);
+    this.tiles = new TileTracker(this.nx, this.nz);
+    this.puddles = PUDDLES.map((p) => this.makePuddle(p.x, p.z, p.rx, p.rz, p.rot, p.level));
+    this.buildPristine();
+    this.deformer = new WheelDeformer(this);
+    this.slow = new SlowProcesses(this);
+    this.reset();
   }
 
-  /** Rebuild everything from the authored layout (pristine garden). */
-  reset(): void {
-    this.initFromLayout();
-  }
-
-  private initFromLayout(): void {
+  /** Evaluate the authored layout once into the pristine arrays. */
+  private buildPristine(): void {
     const s: SurfaceInit = { grass: 0, gravel: 0, loose: 0, compaction: 0, wetness: 0 };
     for (let j = 0; j < this.nz; j++) {
       const z = this.minZ + (j + 0.5) * this.cell;
       for (let i = 0; i < this.nx; i++) {
         const x = this.minX + (i + 0.5) * this.cell;
         const k = j * this.nx + i;
-        const h = baseHeightAt(x, z);
         surfaceAt(x, z, s);
-        this.base[k] = h;
-        this.height[k] = h;
-        this.grass[k] = s.grass;
-        this.gravel[k] = s.gravel;
-        this.loose[k] = s.loose;
-        this.compaction[k] = s.compaction;
-        this.wetness[k] = s.wetness;
-        this.grassFlat[k] = 0;
-        this.flatDirX[k] = 0;
-        this.flatDirZ[k] = 0;
+        this.base[k] = baseHeightAt(x, z);
+        this.grass0[k] = s.grass;
+        this.gravel0[k] = s.gravel;
+        this.loose0[k] = s.loose;
+        this.compaction0[k] = s.compaction;
+        this.wetness0[k] = s.wetness;
       }
     }
-    this.markDirty(0, 0, this.nx, this.nz);
+  }
+
+  private makePuddle(x: number, z: number, rx: number, rz: number, rot: number, level: number): PuddleWater {
+    const c = Math.cos(rot);
+    const s = Math.sin(rot);
+    // axis-aligned half extents of the rotated reach ellipse
+    const ex = Math.sqrt(rx * c * rx * c + rz * s * rz * s) * PUDDLE_REACH;
+    const ez = Math.sqrt(rx * s * rx * s + rz * c * rz * c) * PUDDLE_REACH;
+    const i0 = Math.max(0, Math.floor((x - ex - this.minX) / this.cell) - 1);
+    const j0 = Math.max(0, Math.floor((z - ez - this.minZ) / this.cell) - 1);
+    const i1 = Math.min(this.nx, Math.ceil((x + ex - this.minX) / this.cell) + 2);
+    const j1 = Math.min(this.nz, Math.ceil((z + ez - this.minZ) / this.cell) + 2);
+    const w = Math.max(0, i1 - i0);
+    const h = Math.max(0, j1 - j0);
+    const p: PuddleWater = {
+      x, z, c, s, iu: 1 / rx, iv: 1 / rz, level, i0, j0, w, h,
+      mask: new Uint8Array(w * h), reach: new Uint8Array(w * h), version: 0,
+    };
+    for (let b = 0; b < h; b++) {
+      const dz = this.minZ + (j0 + b + 0.5) * this.cell - z;
+      for (let a = 0; a < w; a++) {
+        const dx = this.minX + (i0 + a + 0.5) * this.cell - x;
+        const u = (dx * c + dz * s) * p.iu;
+        const v = (-dx * s + dz * c) * p.iv;
+        const r2 = u * u + v * v;
+        // 2 = basin seed, 1 = reachable
+        p.reach[b * w + a] = r2 < PUDDLE_SEED * PUDDLE_SEED ? 2 : r2 < PUDDLE_REACH * PUDDLE_REACH ? 1 : 0;
+      }
+    }
+    if (this.floodStack.length < w * h) this.floodStack = new Int32Array(w * h);
+    this.tiles.addWatch(i0, j0, i1, j1);
+    return p;
+  }
+
+  /** Recompute where the puddles' water stands (flood fill from the basin through cells below the level). */
+  private floodPuddles(): void {
+    this.lastFlood = this.time;
+    this.tiles.watchHit = false;
+    const H = this.height;
+    const nx = this.nx;
+    const st = this.floodStack;
+    for (let q = 0; q < this.puddles.length; q++) {
+      const p = this.puddles[q];
+      const { w, h, mask, reach, level } = p;
+      mask.fill(0);
+      let n = 0;
+      for (let b = 0; b < h; b++) {
+        const row = (p.j0 + b) * nx + p.i0;
+        for (let a = 0; a < w; a++) {
+          const m = b * w + a;
+          if (reach[m] === 2 && H[row + a] < level) {
+            mask[m] = 1;
+            st[n++] = m;
+          }
+        }
+      }
+      while (n > 0) {
+        const m = st[--n];
+        const b = (m / w) | 0;
+        const a = m - b * w;
+        const k = (p.j0 + b) * nx + p.i0 + a;
+        if (a > 0 && !mask[m - 1] && reach[m - 1] && H[k - 1] < level) {
+          mask[m - 1] = 1;
+          st[n++] = m - 1;
+        }
+        if (a + 1 < w && !mask[m + 1] && reach[m + 1] && H[k + 1] < level) {
+          mask[m + 1] = 1;
+          st[n++] = m + 1;
+        }
+        if (b > 0 && !mask[m - w] && reach[m - w] && H[k - nx] < level) {
+          mask[m - w] = 1;
+          st[n++] = m - w;
+        }
+        if (b + 1 < h && !mask[m + w] && reach[m + w] && H[k + nx] < level) {
+          mask[m + w] = 1;
+          st[n++] = m + w;
+        }
+      }
+      p.version++;
+    }
+  }
+
+  /** Restore the pristine garden. */
+  reset(): void {
+    this.height.set(this.base);
+    this.grass.set(this.grass0);
+    this.gravel.set(this.gravel0);
+    this.loose.set(this.loose0);
+    this.compaction.set(this.compaction0);
+    this.wetness.set(this.wetness0);
+    this.grassFlat.fill(0);
+    this.flatDirX.fill(0);
+    this.flatDirZ.fill(0);
+    this.tyreWet.fill(0);
+    this.tyreMud.fill(0);
+    this.tiles.reset();
+    this.deformer.reset();
+    this.rand = rng(SEED);
+    const st = this.stats;
+    st.ejectedVolume = 0;
+    st.depositedVolume = 0;
+    st.compactedVolume = 0;
+    st.lostVolume = 0;
+    this.tiles.mark(0, 0, this.nx, this.nz, false);
+    this.floodPuddles();
+    this.version++;
+  }
+
+  /**
+   * Call after the persistent fields were overwritten externally (Persistence.load). `touchedTiles` lists the
+   * tiles that differ from pristine (null = unknown → all tiles are treated as touched).
+   */
+  afterExternalLoad(touchedTiles: ArrayLike<number> | null): void {
+    const T = this.tiles;
+    T.reset();
+    if (touchedTiles) for (let q = 0; q < touchedTiles.length; q++) T.touched[touchedTiles[q]] = 1;
+    else T.touched.fill(1);
+    for (let t = 0; t < T.count; t++) {
+      if (!T.touched[t]) continue;
+      T.slowLast[t] = this.time;
+      T.slow.push(t);
+    }
+    T.mark(0, 0, this.nx, this.nz, false);
+    this.floodPuddles();
+    this.version++;
   }
 
   // ---- queries -------------------------------------------------------------------------------
 
-  /** Cell index containing (x, z), clamped to the grid. */
+  /** Cell index containing (x, z), clamped to the grid (NaN-safe). */
   cellIndex(x: number, z: number): number {
-    const i = clamp(Math.floor((x - this.minX) / this.cell), 0, this.nx - 1);
-    const j = clamp(Math.floor((z - this.minZ) / this.cell), 0, this.nz - 1);
+    let i = Math.floor((x - this.minX) / this.cell);
+    let j = Math.floor((z - this.minZ) / this.cell);
+    if (!(i >= 0)) i = 0;
+    else if (i > this.nx - 1) i = this.nx - 1;
+    if (!(j >= 0)) j = 0;
+    else if (j > this.nz - 1) j = this.nz - 1;
     return j * this.nx + i;
   }
 
-  /** Bilinear sample of any per-cell field at (x, z). */
+  /** Bilinear sample of any per-cell field at (x, z) (clamped to the grid, NaN-safe). */
   sampleField(f: Float32Array, x: number, z: number): number {
     let fx = (x - this.minX) / this.cell - 0.5;
     let fz = (z - this.minZ) / this.cell - 0.5;
-    fx = clamp(fx, 0, this.nx - 1.001);
-    fz = clamp(fz, 0, this.nz - 1.001);
-    const i = Math.floor(fx);
-    const j = Math.floor(fz);
+    if (!(fx > 0)) fx = 0;
+    else if (fx > this.nx - 1.001) fx = this.nx - 1.001;
+    if (!(fz > 0)) fz = 0;
+    else if (fz > this.nz - 1.001) fz = this.nz - 1.001;
+    const i = fx | 0;
+    const j = fz | 0;
     const tx = fx - i;
     const tz = fz - j;
     const k = j * this.nx + i;
@@ -117,155 +411,244 @@ export class GroundSim {
   }
 
   /** Surface normal via central differences over `span` metres (default 2 cells). */
-  normalAt(x: number, z: number, out: THREE.Vector3, span = this.cell * 2): THREE.Vector3 {
+  normalAt(x: number, z: number, out: THREE.Vector3, span: number = this.cell * 2): THREE.Vector3 {
+    if (!(span > 1e-4)) span = this.cell * 2;
     const hx = this.heightAt(x + span, z) - this.heightAt(x - span, z);
     const hz = this.heightAt(x, z + span) - this.heightAt(x, z - span);
     return out.set(-hx, 2 * span, -hz).normalize();
   }
 
-  /** Water depth above the ground at (x, z) (m). */
+  /**
+   * Water depth above the ground at (x, z) (m). Water stands at the puddle level wherever the ground is lower and
+   * connected to the puddle basin, within 1.35x the puddle ellipse (so ruts dug into its rim fill with water;
+   * fades out over the outer rim). Low ground near the puddle that is not connected to it stays dry.
+   */
   waterDepthAt(x: number, z: number): number {
-    let d = 0;
-    for (const p of PUDDLES) {
-      const dx = x - p.x;
-      const dz = z - p.z;
-      if (dx * dx + dz * dz > (p.rx + 1) * (p.rx + 1)) continue;
-      d = Math.max(d, p.level - this.heightAt(x, z));
-    }
-    return Math.max(0, d);
+    return this.waterAbove(x, z, this.heightAt(x, z));
   }
 
-  /** Full surface sample incl. derived tyre parameters. */
+  private waterAbove(x: number, z: number, h: number): number {
+    let d = 0;
+    for (let q = 0; q < this.puddles.length; q++) {
+      const p = this.puddles[q];
+      if (p.w < 2 || p.h < 2) continue;
+      const dx = x - p.x;
+      const dz = z - p.z;
+      const u = (dx * p.c + dz * p.s) * p.iu;
+      const v = (-dx * p.s + dz * p.c) * p.iv;
+      const r2 = u * u + v * v;
+      if (!(r2 < PUDDLE_REACH * PUDDLE_REACH)) continue;
+      let w = p.level - h;
+      if (w <= 0) continue;
+      // connectivity: bilinear weight of the water mask (smooth shore line)
+      let fx = (x - this.minX) / this.cell - 0.5 - p.i0;
+      let fz = (z - this.minZ) / this.cell - 0.5 - p.j0;
+      if (!(fx > 0)) fx = 0;
+      else if (fx > p.w - 1.001) fx = p.w - 1.001;
+      if (!(fz > 0)) fz = 0;
+      else if (fz > p.h - 1.001) fz = p.h - 1.001;
+      const a = fx | 0;
+      const b = fz | 0;
+      const tx = fx - a;
+      const tz = fz - b;
+      const m = b * p.w + a;
+      const M = p.mask;
+      const wm = (M[m] + (M[m + 1] - M[m]) * tx) * (1 - tz) + (M[m + p.w] + (M[m + p.w + 1] - M[m + p.w]) * tx) * tz;
+      if (wm <= 0) continue;
+      w *= wm;
+      const r = Math.sqrt(r2);
+      if (r > PUDDLE_FADE0) {
+        const t = (r - PUDDLE_FADE0) / (PUDDLE_REACH - PUDDLE_FADE0);
+        w *= 1 - t * t * (3 - 2 * t);
+      }
+      if (w > d) d = w;
+    }
+    return d;
+  }
+
+  /** Rut depth (m) relative to the pristine surface (positive = dug / sunk, negative = piled up). */
+  deformationAt(x: number, z: number): number {
+    return this.sampleField(this.base, x, z) - this.heightAt(x, z);
+  }
+
+  /** Full surface sample incl. derived tyre parameters (see simSurface.ts). */
   sample(x: number, z: number, out: SurfaceSample): SurfaceSample {
-    out.height = this.heightAt(x, z);
+    this.sampleComposition(x, z, out);
     const n = this.normalAt(x, z, _n);
     out.nx = n.x;
     out.ny = n.y;
     out.nz = n.z;
-    out.grass = this.sampleField(this.grass, x, z);
-    out.grassFlat = this.sampleField(this.grassFlat, x, z);
-    out.gravel = this.sampleField(this.gravel, x, z);
-    out.loose = this.sampleField(this.loose, x, z);
-    out.compaction = this.sampleField(this.compaction, x, z);
-    out.wetness = this.sampleField(this.wetness, x, z);
-    out.water = this.waterDepthAt(x, z);
-    const dirtMu = 0.75 + 0.25 * out.compaction - 6 * out.loose;
-    const gravelW = saturate(out.gravel / 0.02);
-    let mu = dirtMu * (1 - gravelW) + 0.62 * gravelW;
-    mu = mu * (1 - out.grass) + (0.72 - 0.08 * out.grassFlat) * out.grass;
-    mu *= 1 - 0.35 * out.wetness;
-    out.mu = clamp(mu, 0.3, 1.1);
-    out.rollingResistance = 0.025 + 1.5 * out.loose + 0.02 * gravelW + 0.015 * out.grass + (out.water > 0 ? 0.1 : 0);
-    out.softness = saturate(0.3 + out.loose * 20 - out.compaction * 0.3);
     return out;
+  }
+
+  /** Like sample() without the normal (cheaper). */
+  sampleComposition(x: number, z: number, out: SurfaceSample): SurfaceSample {
+    let fx = (x - this.minX) / this.cell - 0.5;
+    let fz = (z - this.minZ) / this.cell - 0.5;
+    if (!(fx > 0)) fx = 0;
+    else if (fx > this.nx - 1.001) fx = this.nx - 1.001;
+    if (!(fz > 0)) fz = 0;
+    else if (fz > this.nz - 1.001) fz = this.nz - 1.001;
+    const i = fx | 0;
+    const j = fz | 0;
+    const tx = fx - i;
+    const tz = fz - j;
+    const k = j * this.nx + i;
+    out.height = lerp4(this.height, k, this.nx, tx, tz);
+    out.grass = lerp4(this.grass, k, this.nx, tx, tz);
+    out.grassFlat = lerp4(this.grassFlat, k, this.nx, tx, tz);
+    out.gravel = lerp4(this.gravel, k, this.nx, tx, tz);
+    out.loose = lerp4(this.loose, k, this.nx, tx, tz);
+    out.compaction = lerp4(this.compaction, k, this.nx, tx, tz);
+    out.wetness = lerp4(this.wetness, k, this.nx, tx, tz);
+    out.water = this.waterAbove(x, z, out.height);
+    return deriveSurface(out);
   }
 
   // ---- interaction -----------------------------------------------------------------------------
 
-  /** STUB: crude rut carving + berms + grass wear along the swept contact. */
+  /** Deform the ground under one tyre for one physics (sub)step. See the model description above. */
   applyWheel(c: WheelGroundContact): void {
-    if (c.load <= 0) return;
-    const segLen = Math.hypot(c.x1 - c.x0, c.z1 - c.z0);
-    const steps = Math.max(1, Math.ceil(segLen / this.cell));
-    const half = c.width * 0.5;
-    const rx = -c.fwdZ;
-    const rz = c.fwdX;
-    const slip = Math.abs(c.slipLong) + Math.abs(c.slipLat);
-    const press = 0.00002 * c.load * (c.dt * 60) / steps;
-    let i0 = 1e9, j0 = 1e9, i1 = -1, j1 = -1;
-    for (let s = 0; s <= steps; s++) {
-      const t = s / steps;
-      const cx = c.x0 + (c.x1 - c.x0) * t;
-      const cz = c.z0 + (c.z1 - c.z0) * t;
-      for (let o = -half * 1.8; o <= half * 1.8; o += this.cell) {
-        const px = cx + rx * o;
-        const pz = cz + rz * o;
-        const k = this.cellIndex(px, pz);
-        const inside = Math.abs(o) <= half;
-        const soft = 1 - this.compaction[k] * 0.7;
-        if (inside) {
-          const depth = this.base[k] - this.height[k];
-          if (depth < 0.03) this.height[k] -= press * soft * (1 + slip);
-          this.compaction[k] = Math.min(1, this.compaction[k] + 0.002);
-          this.grass[k] = Math.max(0, this.grass[k] - 0.0015 * (0.2 + slip));
-          this.grassFlat[k] = Math.min(1, this.grassFlat[k] + 0.05);
-          this.flatDirX[k] = c.fwdX;
-          this.flatDirZ[k] = c.fwdZ;
-        } else {
-          this.height[k] += press * soft * 0.45 * (1 + slip);
-          this.loose[k] = Math.min(0.03, this.loose[k] + press * 0.5);
-        }
-        const i = k % this.nx;
-        const j = (k - i) / this.nx;
-        if (i < i0) i0 = i;
-        if (j < j0) j0 = j;
-        if (i > i1) i1 = i;
-        if (j > j1) j1 = j;
+    const t0 = performance.now();
+    this.deformer.apply(c);
+    const ms = performance.now() - t0;
+    const st = this.stats;
+    st.applyWheelCalls++;
+    st.applyWheelMsTotal += ms;
+    st.applyWheelMs += (ms - st.applyWheelMs) * 0.02;
+  }
+
+  /**
+   * Material landing (from particles). Adds `volume` m^3 spread with a gaussian kernel of ~`radius`.
+   * 'dirt' → loose soil, 'gravel' → gravel layer; 'grass', 'dust' and 'water' add nothing.
+   */
+  deposit(x: number, z: number, volume: number, kind: MaterialKind, radius: number = this.cell): void {
+    if (!(volume > 0) || volume === Infinity) return;
+    if (kind !== 'dirt' && kind !== 'gravel') return;
+    const st = this.stats;
+    st.depositedVolume += volume;
+    if (!Number.isFinite(x) || !Number.isFinite(z)) {
+      st.lostVolume += volume;
+      return;
+    }
+    const cell = this.cell;
+    // clamp into the garden: whatever hits the fence piles up along it
+    if (x < this.minX + cell * 0.5) x = this.minX + cell * 0.5;
+    else if (x > this.maxX - cell * 0.5) x = this.maxX - cell * 0.5;
+    if (z < this.minZ + cell * 0.5) z = this.minZ + cell * 0.5;
+    else if (z > this.maxZ - cell * 0.5) z = this.maxZ - cell * 0.5;
+    let r = radius;
+    if (!(r > cell * 0.5)) r = cell * 0.5;
+    else if (r > 0.3) r = 0.3;
+    const sigma = Math.max(cell * 0.6, r * 0.5);
+    const ext = Math.min(12, Math.ceil((2 * sigma) / cell));
+    const fx = (x - this.minX) / cell - 0.5;
+    const fz = (z - this.minZ) / cell - 0.5;
+    const ci = Math.round(fx);
+    const cj = Math.round(fz);
+    const i0 = Math.max(0, ci - ext);
+    const i1 = Math.min(this.nx - 1, ci + ext);
+    const j0 = Math.max(0, cj - ext);
+    const j1 = Math.min(this.nz - 1, cj + ext);
+    const inv2s2 = 1 / (2 * (sigma / cell) * (sigma / cell));
+    let sum = 0;
+    for (let j = j0; j <= j1; j++) {
+      const dz = j - fz;
+      for (let i = i0; i <= i1; i++) {
+        const dx = i - fx;
+        sum += Math.exp(-(dx * dx + dz * dz) * inv2s2);
       }
     }
-    if (i1 >= 0) this.markDirty(i0, j0, i1 + 1, j1 + 1);
-    this.version++;
-
-    // crude ejecta when spinning / sliding
-    if (this.onEjecta && slip > 1.5 && Math.random() < 0.5) {
-      const k = this.cellIndex(c.x1, c.z1);
-      const e = this.tmpEj;
-      e.kind = this.gravel[k] > 0.01 ? 'gravel' : this.grass[k] > 0.5 ? 'grass' : 'dirt';
-      e.x = c.x1;
-      e.z = c.z1;
-      e.y = this.height[k] + 0.01;
-      e.vx = -c.fwdX * Math.sign(c.slipLong) * (1 + Math.random() * 2) + (Math.random() - 0.5);
-      e.vz = -c.fwdZ * Math.sign(c.slipLong) * (1 + Math.random() * 2) + (Math.random() - 0.5);
-      e.vy = 1 + Math.random() * 2;
-      e.volume = 0;
-      e.size = 0.006;
-      e.count = 2;
-      this.onEjecta(e);
+    if (!(sum > 0)) sum = 1;
+    const h0 = volume / (cell * cell * sum);
+    const layer = kind === 'gravel' ? this.gravel : this.loose;
+    const H = this.height;
+    for (let j = j0; j <= j1; j++) {
+      const dz = j - fz;
+      const row = j * this.nx;
+      for (let i = i0; i <= i1; i++) {
+        const dx = i - fx;
+        const a = h0 * Math.exp(-(dx * dx + dz * dz) * inv2s2);
+        layer[row + i] += a;
+        H[row + i] += a;
+      }
     }
-  }
-
-  /** Material landing (from particles). Adds `volume` m^3 spread over `radius`. */
-  deposit(x: number, z: number, volume: number, kind: MaterialKind, radius = this.cell): void {
-    if (volume <= 0) return;
-    const k = this.cellIndex(x, z);
-    const area = Math.max(this.cell * this.cell, Math.PI * radius * radius);
-    const dh = volume / area;
-    this.height[k] += dh;
-    if (kind === 'gravel') this.gravel[k] += dh;
-    else this.loose[k] += dh;
-    const i = k % this.nx;
-    const j = (k - i) / this.nx;
-    this.markDirty(i, j, i + 1, j + 1);
+    this.tiles.mark(i0, j0, i1 + 1, j1 + 1, true);
+    this.tiles.activateRelax(i0, j0, i1 + 1, j1 + 1, this.time + 1);
     this.version++;
   }
 
-  /** Per-tick slow processes (relaxation, grass recovery). STUB: nothing. */
-  tick(_dt: number): void {}
+  /** Per-tick slow processes (slope relaxation, grass recovery, drying) on active tiles, budgeted. */
+  tick(dt: number): void {
+    if (!(dt > 0)) return;
+    if (dt > 0.1) dt = 0.1;
+    const t0 = performance.now();
+    this.time += dt;
+    const P = this.params;
+    this.slow.relaxStep(P.relaxTilesPerTick);
+    this.slow.slowStep(P.slowTilesPerTick);
+    this.deformer.idle(dt);
+    if (this.tiles.watchHit && this.time - this.lastFlood >= PUDDLE_REFRESH) this.floodPuddles();
+    const ms = performance.now() - t0;
+    const st = this.stats;
+    st.tickMsTotal += ms;
+    st.tickMs += (ms - st.tickMs) * 0.02;
+    if (ms > st.tickMsMax) st.tickMsMax = ms;
+    st.relaxTiles = this.tiles.relax.length;
+    st.slowTiles = this.tiles.slow.length;
+  }
+
+  resetStats(): void {
+    const st = this.stats;
+    st.ejectaEvents = 0;
+    st.applyWheelCalls = 0;
+    st.applyWheelMs = 0;
+    st.tickMs = 0;
+    st.tickMsMax = 0;
+    st.applyWheelMsTotal = 0;
+    st.tickMsTotal = 0;
+  }
+
+  /**
+   * Debug: volume bookkeeping over the whole grid (~5 ms). `residual` should be ~0: net height change equals
+   * deposited - ejected - compacted - carried on tyres (- lost).
+   */
+  volumeBalance(): {
+    net: number; deposited: number; ejected: number; compacted: number; carried: number; inFlight: number; residual: number;
+  } {
+    let s = 0;
+    const H = this.height;
+    const B = this.base;
+    for (let k = 0; k < H.length; k++) s += H[k] - B[k];
+    const a = this.cell * this.cell;
+    const st = this.stats;
+    const net = s * a;
+    let carried = 0;
+    for (let i = 0; i < this.tyreMud.length; i++) carried += this.tyreMud[i];
+    return {
+      net,
+      deposited: st.depositedVolume,
+      ejected: st.ejectedVolume,
+      compacted: st.compactedVolume,
+      carried,
+      inFlight: st.ejectedVolume - st.depositedVolume,
+      residual: net - (st.depositedVolume - st.lostVolume - st.ejectedVolume - st.compactedVolume - carried),
+    };
+  }
 
   // ---- dirty tracking ---------------------------------------------------------------------------
 
+  /** Mark a cell rect [i0,i1) x [j0,j1) as changed (GPU re-upload) and as differing from pristine. */
   markDirty(i0: number, j0: number, i1: number, j1: number): void {
-    i0 = clamp(i0, 0, this.nx);
-    j0 = clamp(j0, 0, this.nz);
-    i1 = clamp(i1, 0, this.nx);
-    j1 = clamp(j1, 0, this.nz);
-    if (i1 <= i0 || j1 <= j0) return;
-    if (!this.dirty) this.dirty = { i0, j0, i1, j1 };
-    else {
-      const d = this.dirty;
-      d.i0 = Math.min(d.i0, i0);
-      d.j0 = Math.min(d.j0, j0);
-      d.i1 = Math.max(d.i1, i1);
-      d.j1 = Math.max(d.j1, j1);
-    }
+    this.tiles.mark(i0 | 0, j0 | 0, Math.ceil(i1), Math.ceil(j1), true);
   }
 
-  /** Returns and clears the changed regions since the last call (consumer: GroundTextures). */
+  /**
+   * Returns and clears the changed regions since the last call (consumer: GroundTextures). Several rectangles
+   * (16-cell tile granularity, merged into runs) instead of one huge union; fresh objects, safe to keep.
+   */
   takeDirtyRects(): DirtyRect[] {
-    if (!this.dirty) return [];
-    const d = this.dirty;
-    this.dirty = null;
-    return [d];
+    return this.tiles.takeRects();
   }
 
   // ---- persistence -----------------------------------------------------------------------------
@@ -277,6 +660,32 @@ export class GroundSim {
       flatDirZ: this.flatDirZ, gravel: this.gravel, loose: this.loose, compaction: this.compaction,
     };
   }
+
+  /** Pristine reference for each persistent field (null = all zeros). Same keys as persistentFields(). */
+  pristineFields(): Record<string, Float32Array | null> {
+    return {
+      height: this.base, grass: this.grass0, grassFlat: null, flatDirX: null, flatDirZ: null,
+      gravel: this.gravel0, loose: this.loose0, compaction: this.compaction0,
+    };
+  }
+
+  /** Tile size (cells) of `tiles.touched` (persistence stores touched tiles only). */
+  get tileSize(): number {
+    return TILE;
+  }
+
+  /** @internal used by the wheel deformer to probe the surface at the patch. */
+  probe(x: number, z: number): SurfaceSample {
+    return this.sampleComposition(x, z, this.tmpSample);
+  }
+}
+
+function lerp4(f: Float32Array, k: number, nx: number, tx: number, tz: number): number {
+  const a = f[k];
+  const b = f[k + 1];
+  const c = f[k + nx];
+  const d = f[k + nx + 1];
+  return (a + (b - a) * tx) * (1 - tz) + (c + (d - c) * tx) * tz;
 }
 
 const _n = new THREE.Vector3();
