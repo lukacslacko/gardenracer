@@ -31,7 +31,15 @@ export interface UserSettings {
   carTurning: number;
   /** car setup: steering lock 0.5..1 (maximum wheel angle; less = wider, calmer turns) */
   carLock: number;
+  /** AI opponents racing round the active track (0 = none) */
+  opponents: number;
+  /** their driving skill 0 (beginner) .. 1 (ace) */
+  aiSkill: number;
+  /** their car compared to the player's (same setup scaled in top speed, torque and grip): 0.7 .. 1.3 */
+  aiCar: number;
 }
+
+export const OPPONENT_LIMITS = { opponents: [0, 5], aiSkill: [0, 1], aiCar: [0.7, 1.3] } as const;
 
 export interface CarSetup {
   carTopSpeed: number;
@@ -59,7 +67,7 @@ export const THROTTLE_LIMITS = [0.6, 0.8, 1] as const;
 /** Defaults: the 'Sport' car setup (Settings → Car setup has Easy / Relaxed presets for a calmer car). */
 const DEFAULTS: UserSettings = {
   steerSpeed: 1, cameraShake: true, showFps: false, units: 'kmh', throttleLimit: 1, tractionAssist: true, showGhost: true,
-  stableCockpit: true, ...CAR_PRESETS[2].setup,
+  stableCockpit: true, ...CAR_PRESETS[2].setup, opponents: 0, aiSkill: 0.6, aiCar: 1,
 };
 
 function load(): UserSettings {
@@ -83,6 +91,11 @@ function load(): UserSettings {
       if (typeof v.tractionAssist === 'boolean') s.tractionAssist = v.tractionAssist;
       if (typeof v.showGhost === 'boolean') s.showGhost = v.showGhost;
       if (typeof v.stableCockpit === 'boolean') s.stableCockpit = v.stableCockpit;
+      for (const k of Object.keys(OPPONENT_LIMITS) as Array<keyof typeof OPPONENT_LIMITS>) {
+        const val = v[k];
+        if (typeof val === 'number' && Number.isFinite(val)) s[k] = Math.min(OPPONENT_LIMITS[k][1], Math.max(OPPONENT_LIMITS[k][0], val));
+      }
+      s.opponents = Math.round(s.opponents);
     }
   } catch {
     /* ignore */

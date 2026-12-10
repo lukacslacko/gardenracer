@@ -200,7 +200,8 @@ export class CameraRig {
     this.camera.rotation.order = 'YXZ';
     this.installPointer();
     bus.on('impact', (e) => {
-      if (e.speed < 0.7) return;
+      // only what the player's car feels shakes the view (an opponent hitting a tree across the garden does not)
+      if (e.speed < 0.7 || (e.car ?? 0) !== 0) return;
       const k = clamp((e.speed - 0.7) / 4.5, 0, 1) * (e.target === 'ground' ? 0.65 : 1);
       this.shake = Math.min(1, this.shake + k);
     });

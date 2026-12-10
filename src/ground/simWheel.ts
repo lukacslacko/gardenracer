@@ -15,7 +15,8 @@ import type { GroundSim } from './GroundSim';
 
 const SCR = 64;
 const MARGIN = 8;
-const MAXW = 8;
+/** wheel slots (WheelGroundContact.wheel = car * 4 + wheel: the player's car and up to 7 opponents); a power of 2 */
+const MAXW = 32;
 /** lateral samples of the tread's pressure profile (across the tyre width, edge to edge) */
 const NLAT = 9;
 /** sample positions across the tread as a fraction of the width (-0.5 .. 0.5) */

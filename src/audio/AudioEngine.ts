@@ -77,6 +77,8 @@ export class AudioEngine {
   private readonly targetCool = new Map<string, number>();
   /** re-read suspension state without triggering clunks (first frame, respawn) */
   private resync = true;
+  /** AI opponents' cars: a synth each (equal-power panner: cheaper than the player's HRTF) */
+  private readonly opp: Array<{ snd: CarSound; air: BiquadFilterNode; pan: PannerNode; out: GainNode; p: CarParams; prevComp: Float32Array; rough: number; dop: number; resync: boolean }> = [];
 
   constructor() {
     bus.on('impact', (e) => this.onImpact(e));
@@ -453,6 +455,112 @@ export class AudioEngine {
 
     car.setLevel(paused ? 0 : 1, t, paused ? 0.05 : 0.15);
     car.apply(p, t);
+  }
+
+  /**
+   * The opponents' cars (Game, every frame, after update()): motor, drivetrain and tyre synth per car, placed at the
+   * car with distance fade, air absorption and Doppler. Cars beyond `states.length` fall silent.
+   */
+  updateOpponents(states: readonly VehicleState[], dt: number, paused: boolean): void {
+    const ctx = this.ctx;
+    if (!ctx || ctx.state !== 'running' || !this.bank || !this.master || !(dt > 0)) return;
+    const t = ctx.currentTime;
+    while (this.opp.length < states.length) {
+      const air = ctx.createBiquadFilter();
+      air.type = 'lowpass';
+      air.frequency.value = 12000;
+      air.Q.value = 0.5;
+      const pan = this.makePanner(ctx, 'equalpower');
+      const out = ctx.createGain();
+      out.gain.value = this.levels.car * 0.55;
+      air.connect(pan).connect(out).connect(this.master);
+      const snd = new CarSound(ctx, this.bank, air);
+      snd.setLevel(0, t, 0.01);
+      snd.start(t + 0.02);
+      this.opp.push({ snd, air, pan, out, p: makeCarParams(), prevComp: new Float32Array(4), rough: 0, dop: 1, resync: true });
+    }
+    for (let k = 0; k < this.opp.length; k++) {
+      const o = this.opp[k];
+      const s = states[k];
+      if (!s || paused) {
+        o.snd.setLevel(0, t, 0.08);
+        o.resync = true;
+        continue;
+      }
+      const p = s.position, v = s.velocity;
+      if (!Number.isFinite(p.x + p.y + p.z + v.x + v.y + v.z + s.motorRpm + s.motorLoad)) {
+        o.snd.setLevel(0, t, 0.05);
+        continue;
+      }
+      o.out.gain.setTargetAtTime(this.levels.car * 0.55, t, 0.1);
+      const pn = o.pan;
+      if (pn.positionX) {
+        pn.positionX.setTargetAtTime(p.x, t, 0.015);
+        pn.positionY.setTargetAtTime(p.y, t, 0.015);
+        pn.positionZ.setTargetAtTime(p.z, t, 0.015);
+      } else {
+        (pn as unknown as { setPosition(x: number, y: number, z: number): void }).setPosition(p.x, p.y, p.z);
+      }
+      const dx = p.x - this.camPX, dy = p.y - this.camPY, dz = p.z - this.camPZ;
+      const d = Math.max(0.3, Math.sqrt(dx * dx + dy * dy + dz * dz));
+      o.air.frequency.setTargetAtTime(Math.max(2500, Math.min(16000, 19000 / (1 + d / 6))), t, 0.05);
+      const vr = ((v.x - this.camVX) * dx + (v.y - this.camVY) * dy + (v.z - this.camVZ) * dz) / d;
+      o.dop += (Math.max(0.88, Math.min(1.12, SPEED_OF_SOUND / (SPEED_OF_SOUND + vr))) - o.dop) * (1 - Math.exp(-dt * 10));
+      this.paramsFrom(s, dt, o, o.p);
+      o.snd.setLevel(1, t, 0.15);
+      o.snd.apply(o.p, t);
+    }
+  }
+
+  /** Synth parameters of a car from its state (the continuous part of updateCar, for the opponents). */
+  private paramsFrom(s: VehicleState, dt: number, o: { prevComp: Float32Array; rough: number; dop: number; resync: boolean }, p: CarParams): void {
+    const R = DEFAULT_SPEC.wheelRadius;
+    let contact = 0, dirt = 0, gravel = 0, grass = 0, mud = 0, water = 0, hard = 0, slip = 0, slide = 0, act = 0;
+    if (o.resync) {
+      for (let w = 0; w < 4; w++) o.prevComp[w] = s.wheels[w].compression;
+      o.resync = false;
+    }
+    for (let w = 0; w < 4; w++) {
+      const ws = s.wheels[w];
+      act += Math.abs((ws.compression - o.prevComp[w]) / dt);
+      o.prevComp[w] = ws.compression;
+      if (!ws.contact) continue;
+      contact++;
+      const sf = ws.surface;
+      const gW = sat(sf.gravel / 0.012);
+      const grW = sat(sf.grass) * (1 - gW);
+      const soil = (1 - sat(sf.grass)) * (1 - gW);
+      const m = soil * sstep(0.45, 0.85, sf.wetness);
+      const wa = sat(sf.water / 0.015);
+      gravel += gW * (1 - wa);
+      grass += grW * (1 - wa);
+      mud += m * (1 - wa);
+      dirt += (soil - m) * (1 - wa);
+      water += wa;
+      hard += sat(sf.compaction);
+      const longSlip = Math.abs(ws.omega * R - s.forwardSpeed);
+      slip += Math.min(longSlip, 12);
+      slide += Math.sqrt(Math.max(0, ws.slipSpeed * ws.slipSpeed - longSlip * longSlip));
+    }
+    const nc = Math.max(1, contact);
+    p.contact = contact / 4;
+    p.dirt = dirt / nc;
+    p.gravel = gravel / nc;
+    p.grass = grass / nc;
+    p.mud = mud / nc;
+    p.water = water / nc;
+    p.hard = hard / nc;
+    p.slip = slip / nc;
+    p.slide = slide / nc;
+    o.rough += (sat(act / 4 / 0.6) - o.rough) * (1 - Math.exp(-dt * 6));
+    p.rough = o.rough;
+    p.speed = Math.hypot(s.velocity.x, s.velocity.z);
+    p.rpm = Math.abs(s.motorRpm);
+    p.load = sat(s.motorLoad);
+    p.throttle = Math.abs(s.throttle);
+    p.brake = s.braking ? 0.85 : 0;
+    p.doppler = o.dop;
+    p.bush = 0;
   }
 
   private playCar(b: AudioBuffer, gain: number, rate: number): void {

@@ -198,7 +198,11 @@ export class VehiclePhysics {
   private bottomCool = 0;
   private warnedNaN = false;
 
-  constructor(private readonly ground: GroundSim, spec: VehicleSpec = DEFAULT_SPEC) {
+  /**
+   * `carId`: 0 = the player's car; opponents 1.. (their wheels get their own slots in the ground model, their
+   * events carry the id, and they never emit 'carReset', which is the player's lap / camera / cone reset).
+   */
+  constructor(private readonly ground: GroundSim, spec: VehicleSpec = DEFAULT_SPEC, readonly carId = 0) {
     this.spec = spec;
     this.gyroScale = spec.wheelGyroScale;
     this.body = new RigidBody(spec.mass, spec.inertia);
@@ -375,7 +379,7 @@ export class VehiclePhysics {
     this.prevPosition.copy(b.pos);
     this.prevQuaternion.copy(b.quat);
     // (cast: the payload type gained `inPlace` in core/events; keep compiling against either declaration)
-    bus.emit('carReset', { inPlace } as unknown as GameEvents['carReset']);
+    if (this.carId === 0) bus.emit('carReset', { inPlace } as unknown as GameEvents['carReset']);
   }
 
   /**
@@ -1001,6 +1005,7 @@ export class VehiclePhysics {
       msg.speed = sp;
       msg.target = tg.kind;
       msg.targetId = tg.id;
+      msg.car = this.carId;
       bus.emit('impact', { ...msg });
       this.impCooldown[t] = 0.15;
       this.impLast[t] = J;
@@ -1021,7 +1026,7 @@ export class VehiclePhysics {
       const w = this.ws[tdi];
       bus.emit('impact', {
         x: w.px, y: w.py, z: w.pz, nx: w.nx, ny: w.ny, nz: w.nz,
-        impulse: (this.spec.mass / 4) * td, speed: td, target: 'ground',
+        impulse: (this.spec.mass / 4) * td, speed: td, target: 'ground', car: this.carId,
       });
       this.impCooldown[g] = 0.15;
       count++;
@@ -1032,7 +1037,7 @@ export class VehiclePhysics {
       const p = this.body.pos;
       bus.emit('impact', {
         x: p.x, y: p.y, z: p.z, nx: this.body.R[1], ny: this.body.R[4], nz: this.body.R[7],
-        impulse: this.spec.suspension.unsprungMass * bo * 4, speed: bo, target: 'chassis',
+        impulse: this.spec.suspension.unsprungMass * bo * 4, speed: bo, target: 'chassis', car: this.carId,
       });
       count++;
     }
@@ -1044,7 +1049,7 @@ export class VehiclePhysics {
       this.bushCool[i] = Math.max(0, this.bushCool[i] - dt);
       const inten = this.bushI[i];
       if (inten < 0.04 || this.bushCool[i] > 0) continue;
-      bus.emit('bushContact', { id: bushes[i].id, intensity: inten, x: p.x, z: p.z, vx: v.x, vz: v.z });
+      bus.emit('bushContact', { id: bushes[i].id, intensity: inten, x: p.x, z: p.z, vx: v.x, vz: v.z, car: this.carId });
       this.bushCool[i] = 0.1;
     }
     this.debug.impacts = count;
@@ -1072,7 +1077,7 @@ export class VehiclePhysics {
       const moved = Math.hypot(w.lastX - x0, w.lastZ - z0);
       // a parked wheel does not keep digging itself in
       if (!this.groundCoupling || load < 0.3 || (moved < 5e-4 && Math.abs(slipLong) + Math.abs(slipLat) < 0.03)) continue;
-      c.wheel = i;
+      c.wheel = this.carId * 4 + i;
       c.x0 = x0;
       c.z0 = z0;
       c.x1 = w.lastX;

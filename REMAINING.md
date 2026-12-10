@@ -81,6 +81,19 @@ Below: what is still open, roughly by priority. Area names refer to the module m
 - The car setup's acceleration slider is an ESC current limit (gentle launch, same top speed); top speed is
   calibrated on flat ground (TOP_SPEED_CAL in VehiclePhysics.ts) and reads a little lower uphill / on gravel.
 
+## Opponents (added after the designer round)
+
+- **Play-test the feel**: skills and the car factor are calibrated by lap times on the Garden Loop with the player
+  parked away; how racing against them feels (bumping, overtaking, how far they get away) needs a human.
+- The racing line ignores surface grip: with few gates it happily cuts across the lawn (legal, like for the player).
+  A grip term in RacingLine's relaxation would keep it on the dirt where that is faster.
+- Opponents never use the handbrake; they slow for a stopped car and go round it, but do not plan around a car that is
+  merely slow far ahead. Five cars on a 16 m oval are crowded (lots of contacts).
+- Opponents do not push grass blades aside (only the player's car feeds the grass shader); their tyres still flatten
+  and wear the turf through the ground model.
+- No positions / gaps on the HUD (deliberately: no scoring). Names over the cars could help to tell them apart at a
+  distance.
+
 ## Ideas not started
 
 - Session lap history beyond the HUD list, per-track leaderboards, sharing tracks by link.

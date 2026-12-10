@@ -6,7 +6,7 @@ import type { ConfirmRequest } from './bridge';
 import { button, esc, h, kbds } from './dom';
 import { ICONS } from './icons';
 import { GARDEN_NAME } from '../world/layout';
-import { CAR_LIMITS, CAR_PRESETS, saveSettings, settings, setFlag, type CarSetup } from './settings';
+import { CAR_LIMITS, CAR_PRESETS, OPPONENT_LIMITS, saveSettings, settings, setFlag, type CarSetup } from './settings';
 
 export type ModalKind = 'help' | 'settings' | 'confirm';
 
@@ -63,6 +63,8 @@ export class Overlays {
   private readonly stableSw: Switch;
   private readonly presetBtns = new Map<string, HTMLButtonElement>();
   private readonly carSliders: Array<{ key: keyof CarSetup; input: HTMLInputElement; val: HTMLSpanElement; fmt: (v: number) => string }> = [];
+  private readonly oppBtns: HTMLButtonElement[] = [];
+  private readonly oppSliders: Array<{ key: 'aiSkill' | 'aiCar'; input: HTMLInputElement; val: HTMLSpanElement; fmt: (v: number) => string }> = [];
   private night = -1;
   private qualityShown: QualityLevel | null | undefined = undefined;
   /** fired when a modal opens / closes */
@@ -213,6 +215,40 @@ export class Overlays {
     slider('Acceleration', 'Motor punch and throttle softness', 'carAccel', 0.01, pct);
     slider('Turning speed', 'How fast the steering reacts', 'carTurning', 0.01, pct);
     slider('Steering lock', 'Less = wider, calmer turns', 'carLock', 0.01, pct);
+    // ---- opponents: AI cars racing round the active track (applied live by Game) ----------------------------------
+    const oppBox = h('div', 'gr-set gr-carset', undefined, this.settingsCard);
+    const oppRow = (label: string, sub = ''): HTMLDivElement =>
+      h('div', 'gr-set-row', `<div class="gr-set-l">${esc(label)}${sub ? `<small>${esc(sub)}</small>` : ''}</div>`, oppBox);
+    const oSeg = h('div', 'gr-seg', undefined, oppRow('Opponents', 'AI cars racing round the active track — T lines everyone up'));
+    for (let n = OPPONENT_LIMITS.opponents[0]; n <= OPPONENT_LIMITS.opponents[1]; n++) {
+      this.oppBtns.push(button('', n === 0 ? 'None' : String(n), () => {
+        settings.opponents = n;
+        saveSettings();
+        this.syncOpponents();
+      }, oSeg));
+    }
+    const skillWord = (v: number) => (v < 0.2 ? 'Beginner' : v < 0.45 ? 'Club racer' : v < 0.7 ? 'Good' : v < 0.9 ? 'Expert' : 'Ace');
+    const carWord = (v: number) => (Math.abs(v - 1) < 0.025 ? 'Same as yours' : `${Math.round(v * 100)} % of yours`);
+    const oSlider = (label: string, sub: string, key: 'aiSkill' | 'aiCar', step: number, fmt: (v: number) => string) => {
+      const r = oppRow(label, sub);
+      const wrap = h('div', 'gr-slide', undefined, r);
+      const val = h('span', 'gr-slide-v gr-wide', '', wrap);
+      const input = h('input', 'gr-range', undefined, wrap);
+      input.type = 'range';
+      input.min = String(OPPONENT_LIMITS[key][0]);
+      input.max = String(OPPONENT_LIMITS[key][1]);
+      input.step = String(step);
+      input.setAttribute('aria-label', label);
+      input.addEventListener('input', () => {
+        settings[key] = parseFloat(input.value);
+        saveSettings();
+        this.syncOpponents();
+      });
+      input.addEventListener('change', () => input.blur());
+      this.oppSliders.push({ key, input, val, fmt });
+    };
+    oSlider('Their driving', 'How fast and clean they drive, how well they race in traffic', 'aiSkill', 0.05, skillWord);
+    oSlider('Their car', 'Your car setup, scaled: top speed, power and grip', 'aiCar', 0.05, carWord);
     const uSeg = h('div', 'gr-seg', undefined, row('Speed units'));
     this.kmhBtn = button('', 'km/h', () => this.setUnits('kmh'), uSeg);
     this.mphBtn = button('', 'mph', () => this.setUnits('mph'), uSeg);
@@ -247,6 +283,7 @@ export class Overlays {
     this.setSwitch(this.stableSw, settings.stableCockpit);
     this.syncUnits();
     this.syncCar();
+    this.syncOpponents();
 
     // ---- confirm ---------------------------------------------------------------------------------
     this.confirmCard = h('div', 'gr-card gr-small', undefined, this.layer);
@@ -455,6 +492,16 @@ export class Overlays {
     for (const p of CAR_PRESETS) {
       const on = (Object.keys(p.setup) as Array<keyof CarSetup>).every((k) => Math.abs(settings[k] - p.setup[k]) < 0.005 * Math.max(1, p.setup[k]));
       this.presetBtns.get(p.name)?.classList.toggle('gr-on', on);
+    }
+  }
+
+  private syncOpponents(): void {
+    this.oppBtns.forEach((b, i) => b.classList.toggle('gr-on', settings.opponents === i));
+    for (const sl of this.oppSliders) {
+      const v = settings[sl.key];
+      if (document.activeElement !== sl.input) sl.input.value = String(v);
+      sl.val.textContent = sl.fmt(v);
+      sl.input.disabled = settings.opponents === 0;
     }
   }
 

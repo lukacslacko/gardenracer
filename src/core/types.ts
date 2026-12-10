@@ -176,8 +176,10 @@ export interface ImpactEvent {
   impulse: number;
   /** approach speed along the normal (m/s) */
   speed: number;
-  target: ObstacleKind | 'fence' | 'ground' | 'chassis';
+  target: ObstacleKind | 'fence' | 'ground' | 'chassis' | 'car';
   targetId?: string;
+  /** which car hit (0 or absent = the player's car, 1.. = opponents; see game/Opponents.ts) */
+  car?: number;
 }
 
 // ---- Tracks / timing -------------------------------------------------------------------------

@@ -30,6 +30,7 @@ import { Cones } from '../world/Cones';
 import { Garden } from '../world/Garden';
 import { PUDDLES, SPAWN } from '../world/layout';
 import { Autopilot } from './Autopilot';
+import { Opponents } from './Opponents';
 import { CameraRig } from './CameraRig';
 import { ProgramWatch, requestAllShadows, SceneExposure } from './gpuWarmup';
 import { Input, type GameAction } from './Input';
@@ -76,8 +77,10 @@ export class Game {
   car!: CarModel;
   ghost!: CarModel;
   particles!: Particles;
-  /** traffic cones of a custom garden (knocked about by the car; none in the back garden) */
+  /** traffic cones of a custom garden (knocked about by the cars; none in the back garden) */
   cones!: Cones;
+  /** AI cars racing round the active track (Settings → Opponents) */
+  opponents!: Opponents;
   cameraRig!: CameraRig;
   input!: Input;
   hud!: Hud;
@@ -187,7 +190,9 @@ export class Game {
     this.ghost.root.visible = false;
     scene.add(this.ghost.root);
 
-    this.cones = new Cones(scene, this.ground, this.physics);
+    this.opponents = new Opponents(scene, this.ground, q, this.physics);
+    this.opponents.configure(settings.opponents, settings.aiSkill, settings.aiCar, settings);
+    this.cones = new Cones(scene, this.ground, () => this.opponents.cars);
     this.particles = new Particles(scene, this.ground, q);
     this.ground.onEjecta = (e) => this.particles.spawn(e);
     this.particles.vehicle = this.physics.state;
@@ -218,6 +223,7 @@ export class Game {
         const sp = this.startPoseFor(t);
         this.placeCar(sp.x, sp.z, sp.yaw);
         this.lapTimer.restart();
+        this.opponents.regroup();
       }
     };
     // TrackEditor reports activations and edits through the same callback; mark the explicit ones
@@ -249,6 +255,7 @@ export class Game {
     const sp = this.params.spawn;
     const start = sp ? { x: sp[0], z: sp[1], yaw: sp[2] } : this.startPoseFor(this.lapTimer.track);
     this.physics.reset(start.x, start.z, start.yaw);
+    this.opponents.regroup();
     this.syncRenderState(1);
 
     // initial look
@@ -322,6 +329,8 @@ export class Game {
       const ctl = this.autopilot.mode !== 'off' ? this.autopilot.drive(this.physics.state, this.apControl, TICK_DT) : this.input.control;
       this.physics.step(TICK_DT, ctl);
     }
+    this.opponents.step(TICK_DT);
+    this.opponents.contacts(TICK_DT);
     this.cones.step(TICK_DT);
     this.ground.tick(TICK_DT);
     this.lapTimer.tick(TICK_DT, this.physics.prevPosition, this.physics.state.position, this.physics.state.quaternion);
@@ -385,6 +394,7 @@ export class Game {
       this.input.poll(dt);
       if (this.editor.isOpen) this.updatePlanner(dt);
       this.audio.update(dt, this.physics.state, cam, true);
+      this.audio.updateOpponents(this.opponents.soundStates, dt, true);
       this.updateHud(dt, night);
       return;
     }
@@ -409,6 +419,7 @@ export class Game {
     this.particles.update(pdt, cam, night);
     this.groundTex.sync();
     this.car.update(pdt, rs, night);
+    this.opponents.update(frozen ? 1 : this.acc / TICK_DT, pdt, night);
     this.cones.update(frozen ? 1 : this.acc / TICK_DT);
     const gp = this.lapTimer.ghostPose(frozen ? 1 : this.acc / TICK_DT);
     this.ghost.root.visible = !!gp;
@@ -424,6 +435,7 @@ export class Game {
     this.gateMarkers.update(dt, this.lapTimer.state, night, this.time, rs);
     if (planning) this.updatePlanner(dt);
     this.audio.update(dt, this.physics.state, cam, frozen);
+    this.audio.updateOpponents(this.opponents.soundStates, dt, frozen);
     this.updateHud(dt, night);
     this.applyLightVisibility(night);
     this.pipeline.render(cam, dt, night);
@@ -545,6 +557,8 @@ export class Game {
     if (this.carSetupVersion === settingsMeta.version) return;
     this.carSetupVersion = settingsMeta.version;
     this.physics.setTuning(settings.carTopSpeed, settings.carAccel, settings.carTurning, settings.carLock);
+    // (the first call comes before the opponents exist: init configures them itself)
+    this.opponents?.configure(settings.opponents, settings.aiSkill, settings.aiCar, settings);
   }
 
   // ---- light visibility ----------------------------------------------------------------------
@@ -784,6 +798,8 @@ export class Game {
       const sp = this.startPoseFor(t);
       this.placeCar(sp.x, sp.z, sp.yaw);
     }
+    // everybody lines up again behind the start (a fresh go for the opponents too)
+    this.opponents.regroup();
     this.lapTimer.restart();
     bus.emit('lap', { type: 'reset', gate: 0, time: 0 });
   }
@@ -818,6 +834,7 @@ export class Game {
     this.gateMarkers.setTrack(t);
     this.trackStore.activeId = t?.id ?? null;
     if (this.autopilot.mode === 'track') this.autopilot.setMode('track', t);
+    this.opponents.setTrack(t);
     bus.emit('trackChanged', { id: t?.id ?? null });
   }
 
@@ -935,6 +952,7 @@ export class Game {
       programs: info.programs?.length ?? 0,
       particles: this.particles.count,
       cones: { count: this.cones.n, awake: this.cones.awakeCount },
+      opponents: this.opponents.info(),
       time: Math.round(this.time * 100) / 100,
       pos: [s.position.x, s.position.y, s.position.z].map((v) => Math.round(v * 1000) / 1000),
       speed: Math.round(s.forwardSpeed * 100) / 100,

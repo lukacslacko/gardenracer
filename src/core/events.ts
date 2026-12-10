@@ -5,12 +5,12 @@ export interface GameEvents {
   /** car hit something (obstacle, fence, hard landing) */
   impact: ImpactEvent;
   /** car is pushing through a soft bush */
-  bushContact: { id: string; intensity: number; x: number; z: number; vx: number; vz: number };
+  bushContact: { id: string; intensity: number; x: number; z: number; vx: number; vz: number; car?: number };
   /** on-screen toast */
   notify: { text: string; duration?: number; kind?: 'info' | 'good' | 'warn' };
   lap: LapEvent;
   /**
-   * car was reset / respawned. `inPlace`: put back on its wheels where it was (R), not moved to a start line; a
+   * the player's car was reset / respawned (opponents never emit it). `inPlace`: put back on its wheels where it was (R), not moved to a start line; a
    * listener such as the lap timer may keep the running lap then (no shortcut is possible). Absent = treat as a move.
    */
   carReset: { inPlace?: boolean };

@@ -124,8 +124,25 @@ const CAB_TRANSMISSION = `
     reflectedLight.indirectDiffuse += cabTr * BRDF_Lambert( diffuseColor.rgb ) * uCabLook.z * uCabView;
   }`;
 
+const HUE_ROTATE = /* glsl */ `  {
+    vec3 c = diffuseColor.rgb;
+    float yy = dot( c, vec3( 0.299, 0.587, 0.114 ) );
+    float ii = dot( c, vec3( 0.596, -0.274, -0.322 ) );
+    float qq = dot( c, vec3( 0.211, -0.523, 0.312 ) );
+    float i2 = ii * uHue.x - qq * uHue.y;
+    float q2 = ii * uHue.y + qq * uHue.x;
+    c = max( vec3( 0.0 ), vec3( yy + 0.956 * i2 + 0.621 * q2, yy - 0.272 * i2 - 0.647 * q2, yy - 1.106 * i2 + 1.703 * q2 ) );
+    // the pearl-white bodywork takes the team colour (light, unsaturated paint only: graphite, black stay)
+    float chroma = max( c.r, max( c.g, c.b ) ) - min( c.r, min( c.g, c.b ) );
+    float wht = smoothstep( 0.3, 0.6, yy ) * ( 1.0 - smoothstep( 0.06, 0.2, chroma ) );
+    diffuseColor.rgb = mix( c, c * uTint, wht );
+  }`;
+
 interface MatOpts {
   mode: DirtMode;
+  /** shell only: livery hue rotation (cos, sin) and tint of the white paint; (1, 0) and (1, 1, 1) = the originals */
+  hue?: { value: THREE.Vector2 };
+  tint?: { value: THREE.Vector3 };
   /** shell only: 0 camera outside the cab .. 1 camera in the driver's seat; interior look (see BACKING) */
   cabView?: { value: number };
   cabLook?: { value: THREE.Vector4 };
@@ -145,6 +162,8 @@ function inject(mat: THREE.MeshStandardMaterial, dirt: DirtUniforms | null, o: M
       shader.uniforms.uDirtNoise = dirt.uDirtNoise;
     }
     if (o.cabView) shader.uniforms.uCabView = o.cabView;
+    if (o.hue) shader.uniforms.uHue = o.hue;
+    if (o.tint) shader.uniforms.uTint = o.tint;
     if (o.cabLook) shader.uniforms.uCabLook = o.cabLook;
     let vs = shader.vertexShader;
     let fs = shader.fragmentShader;
@@ -155,7 +174,10 @@ function inject(mat: THREE.MeshStandardMaterial, dirt: DirtUniforms | null, o: M
       '#include <skinning_vertex>',
       `#include <skinning_vertex>\n  vCarPos = transformed;\n  vCarNrm = objectNormal;\n  vLocalPos = position;\n${o.vertexRM ? '  vRM = aRM;' : ''}`,
     );
-    fs = fs.replace('#include <common>', `#include <common>\n${useDirt ? DIRT_PARS_FRAG : ''}\n${o.vertexRM ? 'varying vec2 vRM;' : ''}\n${o.cabView ? 'uniform float uCabView;\nuniform vec4 uCabLook;' : ''}`);
+    fs = fs.replace('#include <common>', `#include <common>\n${useDirt ? DIRT_PARS_FRAG : ''}\n${o.vertexRM ? 'varying vec2 vRM;' : ''}\n${o.cabView ? 'uniform float uCabView;\nuniform vec4 uCabLook;' : ''}\n${o.hue ? 'uniform vec2 uHue;\nuniform vec3 uTint;' : ''}`);
+    // livery colours of this car: rotate the hue (YIQ) of the painted scheme; white, graphite and black stay. Every
+    // car runs this code (the player's car with angle 0), so opponents share the player's shader programs.
+    if (o.hue) fs = fs.replace('#include <map_fragment>', `#include <map_fragment>\n${HUE_ROTATE}`);
     if (o.vertexRM) {
       fs = fs.replace('#include <roughnessmap_fragment>', 'float roughnessFactor = vRM.x;');
       fs = fs.replace('#include <metalnessmap_fragment>', 'float metalnessFactor = vRM.y;');
@@ -200,6 +222,9 @@ export interface CarMaterials {
   ledLevels2: { value: THREE.Vector4 };
   /** 0 camera outside the cab .. 1 camera in the driver's seat (interior shading of the shell, see BACKING) */
   cabView: { value: number };
+  /** livery hue rotation (cos, sin) and white-paint tint of this car's shell */
+  hue: { value: THREE.Vector2 };
+  tint: { value: THREE.Vector3 };
   /** interior look: x livery vs silver backing, y brightness, z sky transmission */
   cabLook: { value: THREE.Vector4 };
   /** per-wheel tread blur 0..1 (knobs melt into the carcass at speed) + the 4 spinner bone indices */
@@ -260,7 +285,9 @@ export function makeCarMaterials(
   });
   const cabView = { value: 0 };
   const cabLook = { value: new THREE.Vector4(0, 0.45, 0.5, 0) };
-  inject(shell, dirt, { mode: 'shell', key: 'shell', cabView, cabLook });
+  const hue = { value: new THREE.Vector2(1, 0) };
+  const tint = { value: new THREE.Vector3(1, 1, 1) };
+  inject(shell, dirt, { mode: 'shell', key: 'shell', cabView, cabLook, hue, tint });
 
   const glass = new THREE.MeshPhysicalMaterial({
     color: 0x2a3340,
@@ -314,7 +341,7 @@ export function makeCarMaterials(
   };
   led.customProgramCacheKey = () => 'car-led';
 
-  return { uber, tyre, spring, shell, glass, led, ledLevels, ledLevels2, cabView, cabLook, tyreBlur, spinBones };
+  return { uber, tyre, spring, shell, glass, led, ledLevels, ledLevels2, cabView, cabLook, hue, tint, tyreBlur, spinBones };
 }
 
 /** Translucent bluish holographic replay ghost: fresnel rim, scanlines, additive, no depth write. */

@@ -275,6 +275,8 @@ export const HUD_CSS = /* css */ `
 .gr-slide { display: inline-flex; align-items: center; gap: 10px; }
 .gr-slide .gr-range { width: 130px; }
 .gr-slide-v { min-width: 58px; text-align: right; font: 700 12.5px/1 var(--gr-font); color: var(--gr-text); font-variant-numeric: tabular-nums; }
+.gr-slide-v.gr-wide { min-width: 96px; }
+.gr-range:disabled { opacity: .35; }
 .gr-range { -webkit-appearance: none; appearance: none; width: 160px; height: 5px; border-radius: 3px; background: rgba(255,255,255,.18); outline: none; cursor: pointer; }
 .gr-range::-webkit-slider-thumb { -webkit-appearance: none; width: 18px; height: 18px; border-radius: 50%; background: var(--gr-accent); box-shadow: 0 2px 6px rgba(0,0,0,.4); }
 .gr-range::-moz-range-thumb { width: 18px; height: 18px; border: 0; border-radius: 50%; background: var(--gr-accent); }

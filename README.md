@@ -36,7 +36,7 @@ Backspace) smooths everything back to pristine.
 | V | next standing spot in the garden |
 | M | track planner (map) |
 | G | garden designer (paint your own garden) |
-| T | restart lap from the start line (knocked-over cones are set up again) |
+| T | restart lap from the start line (knocked-over cones are set up again, opponents line up behind you) |
 | R | flip the car back onto its wheels (the lap keeps running) |
 | N | day / night (Settings also has Morning / Day / Dusk / Night) |
 | L | headlights |
@@ -46,6 +46,16 @@ Backspace) smooths everything back to pristine.
 
 Gamepad (standard mapping): RT throttle, LT brake/reverse, left stick steer, A handbrake, B reset, X lights,
 Y camera, LB standing spot, RB restart lap, View = map, Menu = pause, D-pad up = day/night.
+
+## Racing opponents
+
+Settings → **Opponents**: up to five AI cars race round the active track with you (pick or make one with **M**). Two
+knobs: **their driving** (Beginner … Ace: how much grip they dare to use, braking, line, mistakes, racecraft) and
+**their car** (70–130 % of yours: your current car setup scaled in top speed, power and grip). There is no score and
+no start or finish — it is a few friends racing for fun: they go round and round on a racing line through the gates,
+take jumps and slow down for mud, pass on the side with room, try not to bump into you (they do sometimes), and get
+themselves going again after a spin. If they get away, cut a corner; **T** lines everybody up behind you again.
+Each opponent has its own colour and its own sound, and their tyres dig the ground like yours.
 
 ## Designing your own garden
 

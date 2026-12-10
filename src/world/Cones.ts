@@ -103,16 +103,24 @@ export class Cones {
   private readonly Iw = new Float64Array(9);
   private readonly R2 = new Float64Array(9);
   private readonly Iw2 = new Float64Array(9);
-  private readonly carR = new Float64Array(9);
-  private readonly carP = new Float64Array(3);
-  private readonly carHull = new Float64Array(3);
-  private readonly carSph = new Float64Array(4 * 9);
+  // the car being tested (one of `poses`): its rotation, centre of mass, hull centre, spheres (world)
+  private car!: VehiclePhysics;
+  private carR: Float64Array = new Float64Array(9);
+  private carP: Float64Array = new Float64Array(3);
+  private carHull: Float64Array = new Float64Array(3);
+  private carSph: Float64Array = new Float64Array(4 * 9);
   private carSphN = 0;
+  /** per car on the track: its pose at the current substep */
+  private readonly poses: Array<{ R: Float64Array; P: Float64Array; hull: Float64Array; sph: Float64Array; sphN: number }> = [];
+  /** the cars near any cone this tick (indices into the cars list) */
+  private readonly carsNear: number[] = [];
+  private cars: VehiclePhysics[] = [];
   private readonly hit = new Float64Array(7);
   private readonly cont = new Float64Array(5 * 16);
   private readonly near: number[] = [];
 
-  constructor(scene: THREE.Scene, private readonly ground: GroundSim, private readonly car: VehiclePhysics) {
+  /** `getCars`: every car on the track (the player's first); the cones collide with all of them */
+  constructor(scene: THREE.Scene, private readonly ground: GroundSim, private readonly getCars: () => VehiclePhysics[]) {
     this.spots = CONES;
     const n = (this.n = CONES.length);
     this.pos = new Float64Array(n * 3);
@@ -186,25 +194,45 @@ export class Cones {
     this.ppos.set(this.pos);
     this.pquat.set(this.quat);
     for (let i = 0; i < n; i++) this.soundCool[i] = Math.max(0, this.soundCool[i] - dt);
-    // broadphase: cones near the car's path this tick, and the awake ones
-    const car = this.car;
-    const p1 = car.state.position;
-    const p0 = car.prevPosition;
+    // broadphase: cones near a car's path this tick, and the awake ones; the cars near any cone
+    const cars = (this.cars = this.getCars());
     const near = this.near;
     near.length = 0;
+    const carsNear = this.carsNear;
+    carsNear.length = 0;
     const reach = 0.75;
-    for (let i = 0; i < n; i++) {
-      const x = this.pos[i * 3], z = this.pos[i * 3 + 2];
-      const d = distToSeg2(x, z, p0.x, p0.z, p1.x, p1.z);
-      if (d < reach * reach || this.awake[i]) near.push(i);
+    for (let c = 0; c < cars.length; c++) {
+      const p1 = cars[c].state.position;
+      const p0 = cars[c].prevPosition;
+      let hit = false;
+      for (let i = 0; i < n; i++) {
+        const x = this.pos[i * 3], z = this.pos[i * 3 + 2];
+        if (distToSeg2(x, z, p0.x, p0.z, p1.x, p1.z) >= reach * reach) continue;
+        hit = true;
+        if (!near.includes(i)) near.push(i);
+      }
+      if (hit) carsNear.push(c);
     }
+    for (let i = 0; i < n; i++) if (this.awake[i] && !near.includes(i)) near.push(i);
     if (near.length === 0) {
       this.awakeCount = 0;
       return;
     }
+    // awake cones can roll into any car: test them against every car
+    if (this.awakeCount > 0 || near.some((i) => this.awake[i])) {
+      carsNear.length = 0;
+      for (let c = 0; c < cars.length; c++) carsNear.push(c);
+    }
+    while (this.poses.length < cars.length) {
+      this.poses.push({ R: new Float64Array(9), P: new Float64Array(3), hull: new Float64Array(3), sph: new Float64Array(4 * 9), sphN: 0 });
+    }
     const h = dt / NSUB;
     for (let s = 0; s < NSUB; s++) {
-      this.carPose((s + 1) / NSUB);
+      for (const c of carsNear) {
+        this.use(c);
+        this.carPose((s + 1) / NSUB);
+        this.poses[c].sphN = this.carSphN;
+      }
       for (const i of near) this.substepCone(i, h);
       // cone against cone (only pairs with an awake cone)
       for (const i of near) {
@@ -239,7 +267,18 @@ export class Cones {
     mesh.instanceMatrix.needsUpdate = true;
   }
 
-  // ---- the car as a collider -------------------------------------------------------------------------
+  // ---- the cars as colliders -------------------------------------------------------------------------
+
+  /** Make car c (index into this.cars) the one carPose / boxContact / sphereContact work with. */
+  private use(c: number): void {
+    const p = this.poses[c];
+    this.car = this.cars[c];
+    this.carR = p.R;
+    this.carP = p.P;
+    this.carHull = p.hull;
+    this.carSph = p.sph;
+    this.carSphN = p.sphN;
+  }
 
   /** Car pose at fraction t of the tick: rotation, centre of mass, hull centre, spheres + wheels (world). */
   private carPose(t: number): void {
@@ -422,57 +461,60 @@ export class Cones {
     const P = this.pos, V = this.vel, W = this.ang;
     this.frame(i, this.R, this.Iw);
     const R = this.R;
-    // 1. the car: its hull box, then each sphere (bumpers, cab, wings, wheels); each contact resolved at once
+    // 1. the cars: each one's hull box, then each sphere (bumpers, cab, wings, wheels); each contact resolved at once
     let carHit = 0;
-    for (let k = -1; k < this.carSphN; k++) {
-      if (!(k < 0 ? this.boxContact(i) : this.sphereContact(i, k))) continue;
-      const hit = this.hit;
-      const nx = hit[3], ny = hit[4], nz = hit[5];
-      // the light cone gives way: push it out of the car
-      const push = hit[6] * 0.9;
-      P[o] += nx * push;
-      P[o + 1] += ny * push;
-      P[o + 2] += nz * push;
-      const hx = hit[0], hy = hit[1], hz = hit[2];
-      const rx = hx - P[o], ry = hy - P[o + 1], rz = hz - P[o + 2];
-      const cv = this.car.state.velocity, cw = this.car.state.angularVelocity;
-      const ax = hx - this.carP[0], ay = hy - this.carP[1], az = hz - this.carP[2];
-      // relative velocity cone - car at the contact
-      const vrx = V[o] + W[o + 1] * rz - W[o + 2] * ry - (cv.x + cw.y * az - cw.z * ay);
-      const vry = V[o + 1] + W[o + 2] * rx - W[o] * rz - (cv.y + cw.z * ax - cw.x * az);
-      const vrz = V[o + 2] + W[o] * ry - W[o + 1] * rx - (cv.z + cw.x * ay - cw.y * ax);
-      const vn = vrx * nx + vry * ny + vrz * nz;
-      if (vn >= 0) continue;
-      const kc = invEff(this.Iw, nx, ny, nz, rx, ry, rz);
-      const kk = this.car.propInvMass(nx, ny, nz, hx, hy, hz);
-      const jn = (-(1 + this.tune.eCar) * vn) / (kc + kk);
-      let jx = nx * jn, jy = ny * jn, jz = nz * jn;
-      // friction: the car drags the cone sideways / spins it
-      const tx0 = vrx - vn * nx, ty0 = vry - vn * ny, tz0 = vrz - vn * nz;
-      const vt = Math.sqrt(tx0 * tx0 + ty0 * ty0 + tz0 * tz0);
-      if (vt > 1e-5) {
-        const tx = tx0 / vt, ty = ty0 / vt, tz = tz0 / vt;
-        const kt = invEff(this.Iw, tx, ty, tz, rx, ry, rz) + this.car.propInvMass(tx, ty, tz, hx, hy, hz);
-        const jt = Math.min(MU_CAR * jn, vt / kt);
-        jx -= tx * jt;
-        jy -= ty * jt;
-        jz -= tz * jt;
-      }
-      this.applyImpulse(i, this.Iw, jx, jy, jz, rx, ry, rz);
-      this.car.applyPropImpulse(-jx, -jy, -jz, hx, hy, hz);
-      const lh = this.lastHit;
-      lh.part = k;
-      lh.aboveCom = rx * R[1] + ry * R[4] + rz * R[7];
-      lh.nx = nx;
-      lh.ny = ny;
-      lh.nz = nz;
-      lh.jn = jn;
-      this.awake[i] = 1;
-      this.rest[i] = 0;
-      if (-vn > carHit) carHit = -vn;
-      if (-vn > 0.35 && this.soundCool[i] <= 0) {
-        this.soundCool[i] = 0.12;
-        bus.emit('impact', { x: hx, y: hy, z: hz, nx: -nx, ny: -ny, nz: -nz, impulse: jn, speed: -vn, target: 'cone', targetId: this.spots[i].id });
+    for (const c of this.carsNear) {
+      this.use(c);
+      for (let k = -1; k < this.carSphN; k++) {
+        if (!(k < 0 ? this.boxContact(i) : this.sphereContact(i, k))) continue;
+        const hit = this.hit;
+        const nx = hit[3], ny = hit[4], nz = hit[5];
+        // the light cone gives way: push it out of the car
+        const push = hit[6] * 0.9;
+        P[o] += nx * push;
+        P[o + 1] += ny * push;
+        P[o + 2] += nz * push;
+        const hx = hit[0], hy = hit[1], hz = hit[2];
+        const rx = hx - P[o], ry = hy - P[o + 1], rz = hz - P[o + 2];
+        const cv = this.car.state.velocity, cw = this.car.state.angularVelocity;
+        const ax = hx - this.carP[0], ay = hy - this.carP[1], az = hz - this.carP[2];
+        // relative velocity cone - car at the contact
+        const vrx = V[o] + W[o + 1] * rz - W[o + 2] * ry - (cv.x + cw.y * az - cw.z * ay);
+        const vry = V[o + 1] + W[o + 2] * rx - W[o] * rz - (cv.y + cw.z * ax - cw.x * az);
+        const vrz = V[o + 2] + W[o] * ry - W[o + 1] * rx - (cv.z + cw.x * ay - cw.y * ax);
+        const vn = vrx * nx + vry * ny + vrz * nz;
+        if (vn >= 0) continue;
+        const kc = invEff(this.Iw, nx, ny, nz, rx, ry, rz);
+        const kk = this.car.propInvMass(nx, ny, nz, hx, hy, hz);
+        const jn = (-(1 + this.tune.eCar) * vn) / (kc + kk);
+        let jx = nx * jn, jy = ny * jn, jz = nz * jn;
+        // friction: the car drags the cone sideways / spins it
+        const tx0 = vrx - vn * nx, ty0 = vry - vn * ny, tz0 = vrz - vn * nz;
+        const vt = Math.sqrt(tx0 * tx0 + ty0 * ty0 + tz0 * tz0);
+        if (vt > 1e-5) {
+          const tx = tx0 / vt, ty = ty0 / vt, tz = tz0 / vt;
+          const kt = invEff(this.Iw, tx, ty, tz, rx, ry, rz) + this.car.propInvMass(tx, ty, tz, hx, hy, hz);
+          const jt = Math.min(MU_CAR * jn, vt / kt);
+          jx -= tx * jt;
+          jy -= ty * jt;
+          jz -= tz * jt;
+        }
+        this.applyImpulse(i, this.Iw, jx, jy, jz, rx, ry, rz);
+        this.car.applyPropImpulse(-jx, -jy, -jz, hx, hy, hz);
+        const lh = this.lastHit;
+        lh.part = k;
+        lh.aboveCom = rx * R[1] + ry * R[4] + rz * R[7];
+        lh.nx = nx;
+        lh.ny = ny;
+        lh.nz = nz;
+        lh.jn = jn;
+        this.awake[i] = 1;
+        this.rest[i] = 0;
+        if (-vn > carHit) carHit = -vn;
+        if (-vn > 0.35 && this.soundCool[i] <= 0) {
+          this.soundCool[i] = 0.12;
+          bus.emit('impact', { x: hx, y: hy, z: hz, nx: -nx, ny: -ny, nz: -nz, impulse: jn, speed: -vn, target: 'cone', targetId: this.spots[i].id, car: this.car.carId });
+        }
       }
     }
     if (!this.awake[i]) return;
@@ -508,7 +550,8 @@ export class Cones {
       C[b + 9] = C[b + 10] = C[b + 11] = 0; // accumulated friction impulse
       if (vn0 < -0.9 && this.soundCool[i] <= 0) {
         this.soundCool[i] = 0.15;
-        bus.emit('impact', { x: px, y: py, z: pz, nx: _n.x, ny: _n.y, nz: _n.z, impulse: MASS * -vn0, speed: -vn0 * 0.6, target: 'cone', targetId: this.spots[i].id });
+        // (no car: a cone landing never shakes the player's view)
+        bus.emit('impact', { x: px, y: py, z: pz, nx: _n.x, ny: _n.y, nz: _n.z, impulse: MASS * -vn0, speed: -vn0 * 0.6, target: 'cone', targetId: this.spots[i].id, car: -1 });
       }
       nc++;
     }

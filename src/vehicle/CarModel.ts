@@ -24,6 +24,11 @@ import type { VehicleSpec } from './VehicleSpec';
 export interface CarModelOptions {
   /** translucent replay ghost: no lights, no shadows */
   ghost?: boolean;
+  /**
+   * an opponent's car: its own livery colours (hue rotation, rad) and no real headlight (the lens LEDs and the tail
+   * glow still light up: every light costs shading time everywhere, see ARCHITECTURE.md)
+   */
+  opponent?: { hue: number; tint: readonly [number, number, number]; name: string };
   /** quality preset (spot shadow map size, texture resolution). Defaults to 'high'-like settings. */
   quality?: QualitySettings;
 }
@@ -147,7 +152,8 @@ export class CarModel {
 
   constructor(private readonly spec: VehicleSpec, opts: CarModelOptions = {}) {
     this.ghost = !!opts.ghost;
-    this.root.name = this.ghost ? 'car-ghost' : 'car';
+    const opp = opts.opponent && !this.ghost ? opts.opponent : null;
+    this.root.name = this.ghost ? 'car-ghost' : opp ? `car-${opp.name}` : 'car';
     this.chassis.name = 'car-chassis';
     this.root.add(this.chassis);
     this.rig = new CarRig(spec, this.chassis);
@@ -204,6 +210,10 @@ export class CarModel {
       const tex = getTextures(opts.quality);
       this.dirtU = makeDirtUniforms(tex.noise);
       this.mats = makeCarMaterials(this.dirtU, tex);
+      if (opp) {
+        this.mats.hue.value.set(Math.cos(opp.hue), Math.sin(opp.hue));
+        this.mats.tint.value.set(opp.tint[0], opp.tint[1], opp.tint[2]);
+      }
       const sb = this.mats.spinBones.value;
       sb.set(this.rig.corners[0].bSpin, this.rig.corners[1].bSpin, this.rig.corners[2].bSpin, this.rig.corners[3].bSpin);
       add(shared.uber, this.mats.uber, true, true, 'car-parts');
@@ -222,41 +232,44 @@ export class CarModel {
 
       // lights: created once, only intensities animate afterwards (see ARCHITECTURE.md). The cookie must be there
       // from the start (adding / removing a map later changes the light state and recompiles every program).
+      // Opponents have none (lens LEDs and the tail glow only).
       const spotShadow = opts.quality ? opts.quality.spotShadowMapSize : 1024;
-      const H = HEADLIGHT;
-      const s = new THREE.SpotLight(0xfff1de, 0, H.distance, H.angle, H.penumbra, H.decay);
-      s.name = 'car-headlight';
-      s.position.copy(HEAD_POS);
-      s.map = headlightCookie ??= makeHeadlightCookie();
-      // for shaders that light with the plain cone (no cookie): inside this radius (m) the cookie's flood keeps the
-      // irradiance on vertical blades at ~HEADLIGHT.floodEv, i.e. scale I / d^2 by min(1, (d / r)^2)
-      s.userData.nearFieldRadius = Math.sqrt(HEADLIGHT.cdBase / HEADLIGHT.floodEv);
-      const t = new THREE.Object3D();
-      t.position.set(HEAD_POS.x, HEAD_POS.y, HEAD_POS.z - 4.0);
-      this.root.add(t);
-      s.target = t;
-      // Texture units: the cookie and the shadow map take one sampler each in every lit material. With the garden's
-      // roaming lamp shadows (at most 3, on 'ultra') the busiest programs measure terrain 14 / car shell 13 of the
-      // 16 units WebGL2 guarantees, so every preset with spot shadows gives the headlight its shadow map too.
-      if (spotShadow > 0) {
-        s.castShadow = true;
-        s.shadow.mapSize.set(spotShadow, spotShadow);
-        s.shadow.camera.near = 0.04;
-        s.shadow.camera.far = H.distance;
-        s.shadow.bias = -0.00015;
-        s.shadow.normalBias = 0.012;
-        s.shadow.autoUpdate = false;
+      if (!opp) {
+        const H = HEADLIGHT;
+        const s = new THREE.SpotLight(0xfff1de, 0, H.distance, H.angle, H.penumbra, H.decay);
+        s.name = 'car-headlight';
+        s.position.copy(HEAD_POS);
+        s.map = headlightCookie ??= makeHeadlightCookie();
+        // for shaders that light with the plain cone (no cookie): inside this radius (m) the cookie's flood keeps the
+        // irradiance on vertical blades at ~HEADLIGHT.floodEv, i.e. scale I / d^2 by min(1, (d / r)^2)
+        s.userData.nearFieldRadius = Math.sqrt(HEADLIGHT.cdBase / HEADLIGHT.floodEv);
+        const t = new THREE.Object3D();
+        t.position.set(HEAD_POS.x, HEAD_POS.y, HEAD_POS.z - 4.0);
+        this.root.add(t);
+        s.target = t;
+        // Texture units: the cookie and the shadow map take one sampler each in every lit material. With the garden's
+        // roaming lamp shadows (at most 3, on 'ultra') the busiest programs measure terrain 14 / car shell 13 of the
+        // 16 units WebGL2 guarantees, so every preset with spot shadows gives the headlight its shadow map too.
+        if (spotShadow > 0) {
+          s.castShadow = true;
+          s.shadow.mapSize.set(spotShadow, spotShadow);
+          s.shadow.camera.near = 0.04;
+          s.shadow.camera.far = H.distance;
+          s.shadow.bias = -0.00015;
+          s.shadow.normalBias = 0.012;
+          s.shadow.autoUpdate = false;
+        }
+        this.root.add(s);
+        this.headSpot = s;
+        this.lightList.push(s);
       }
-      this.root.add(s);
-      this.headSpot = s;
-      this.lightList.push(s);
       this.tailGlow = new TailGlowDecal();
       this.root.add(this.tailGlow.mesh);
       nearField ??= new HeadlightNearField(OBSTACLES, FENCE, baseHeightAt);
 
       // shadow LOD: only the major parts go into shadow maps (screws, gear teeth, tread knobs... are skipped via the
       // draw range), and nothing at all into our own headlight's map (the whole car sits behind that light)
-      const own = s.castShadow ? s.shadow.camera : null;
+      const own = this.headSpot?.castShadow ? this.headSpot.shadow.camera : null;
       for (const m of this.meshes) {
         if (!m.castShadow) continue;
         const major = (m.geometry.userData.shadowCount as number | undefined) ?? Infinity;
@@ -268,7 +281,7 @@ export class CarModel {
         };
       }
 
-      bus.on('carReset', () => {
+      if (!opp) bus.on('carReset', () => {
         this.hasPrev = false;
         // teleported: the limiter must not fade down from wherever the car was (a flash against a wall)
         this.nearLevel = -1;

@@ -111,7 +111,7 @@ export class Input {
     });
     this.padConnected = this.anyPad();
     bus.on('impact', (e) => {
-      if (this.device !== 'gamepad' || e.speed < 0.8) return;
+      if (this.device !== 'gamepad' || e.speed < 0.8 || (e.car ?? 0) !== 0) return;
       const k = clamp((e.speed - 0.8) / 5, 0.1, 1);
       this.rumble(0.25 + 0.75 * k, 0.15 + 0.35 * k, 60 + 160 * k);
     });

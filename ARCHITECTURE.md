@@ -30,6 +30,29 @@ garden. Tracks (`TrackStore`) and ground saves (`Persistence`) are stored per ga
 `src/designer/` and must not import three.js or `layout.ts` (pure modules like `gardenDef.ts` / `softness.ts` are
 fine); playing a garden reloads the page.
 
+### Opponents (`src/game/Opponents.ts`, `OpponentDriver.ts`, `RacingLine.ts`)
+Up to 5 AI cars (Settings → Opponents: count, `aiSkill` 0..1, `aiCar` 0.7..1.3) race round the active track. Each is
+a full `VehiclePhysics` with its own `carId` (1..): its wheels use their own slots in the ground model
+(`WheelGroundContact.wheel = carId * 4 + i`, `simWheel` MAXW = 32), its `impact` / `bushContact` events carry `car`,
+and it never emits `carReset` (that event is the player's: lap timer, cones, camera). `CameraRig` / `Input` only shake
+/ rumble for `car` 0. Its `CarModel` uses `{ opponent: { hue, tint } }`: team colours by a livery hue rotation + tint of
+the white paint in the shell shader (every car runs that code, the player's with identity values, so no new
+programs), and no real light (lens LEDs and tail glow only — the lights budget). Its car = the player's car setup
+(`setTuning`) scaled by `aiCar` in motor speed, stall torque and tyre grip.
+`RacingLine.buildRacingLine(track)`: a closed line through every gate's passage (in the gate's direction), relaxed
+for low bending energy plus a little path length (`LINE_TUNE.shorten`), clear of obstacles and the fence, resampled
+every 0.25 m with curvature and free lateral room per point. `OpponentDriver`: speed profile from curvature, live
+surface grip (ruts, mud) and jump crests (lands before the next corner), braking pass; pure pursuit with a lateral
+offset; traffic (pass on the side with room, follow, go round a stopped car after a moment, make room side by side);
+counter-steer and throttle care in slides, wheels straight in the air; stuck / roof recovery (rescue = righted in
+place or put back on the line). Skill sets grip use, braking, steering noise, corner misjudgement, wheelspin and
+awareness (each driver ± a little, and its own gentle deviation from the line). Calibrated on the Garden Loop (laps,
+player parked away): skill 1 ≈ 9.6 s, 0.8 ≈ 10.0, 0.6 ≈ 10.6, 0.2 ≈ 11.8; aiCar 0.8 / 1 / 1.2 ≈ 10.9 / 10.3 / 9.7 s.
+`Opponents.contacts()`: car against car (sphere sets of hull, cab, wing, bumpers, wheels), two-body impulses with a
+separation bias, once per tick. `regroup()` (Game: after placing the player on T, track activation, init) lines them
+up on the line behind the start. Opponents' sounds: `AudioEngine.updateOpponents()` (a `CarSound` per car, equal-power
+panner, distance / air absorption / Doppler).
+
 ### Traffic cones (`src/world/Cones.ts`)
 Light rigid bodies (0.35 kg, low centre of mass) stepped by `Game.tick` after the car (`cones.step(TICK_DT)`, 4
 substeps for awake cones): base corners + tip against the live ground (sequential impulses, Coulomb friction that
@@ -84,14 +107,15 @@ Rules for module owners: edit only your files (create new ones inside your area 
 ```
 (track planner open > 2 frames: input.poll, editor.update, audio (silenced), hud — nothing else, no 3D render)
 input.poll(dt)
-while (acc >= TICK_DT): tick()          // autopilot|input → physics.step(TICK_DT) → cones.step → ground.tick → lapTimer.tick
+while (acc >= TICK_DT): tick()          // autopilot|input → physics.step(TICK_DT) → opponents.step (drivers + their
+                                         // physics) → opponents.contacts (car vs car) → cones.step → ground.tick → lapTimer.tick
                                          // (no ticks while paused or while the planner is open; no physics step
                                          // while the marshal holds a righted car, see Tracks)
 renderState = lerp(prev, current pose)   // wheels shared with physics.state
 driver hints (on its side / roof → "Press R"; pushing into an obstacle → "back out with S"; blocked both ways → R)
 particles.update(dt, camera, night)
 groundTex.sync()                         // dirty rects → GPU
-car.update(dt, renderState, night); ghost pose
+car.update(dt, renderState, night); opponents.update(alpha) (their car models); cones.update(alpha); ghost pose
 cameraRig.update(dt, renderState, car)
 terrain.update(camera); grass.update(dt, camera, time, night); garden.update(dt, time, night, camera, renderState)
 lighting.update(dt, carPos, camera); gateMarkers.update(...); editor.update(...) if open
@@ -100,7 +124,7 @@ pipeline.render(camera, dt, night)
 ```
 
 Construction order: RenderPipeline → Lighting → GroundSim (+ Persistence.load) → GroundTextures → TerrainRenderer →
-Grass → Garden → VehiclePhysics → CarModel (+ ghost CarModel) → Cones → Particles (ground.onEjecta → particles.spawn) →
+Grass → Garden → VehiclePhysics → CarModel (+ ghost CarModel) → Opponents → Cones → Particles (ground.onEjecta → particles.spawn) →
 CameraRig → Input → Hud → AudioEngine → TrackStore/LapTimer/GateMarkers/TrackEditor → GPU warm-up
 (`Game.prewarmGpu`, see the lights section) → `ready`. `index.html` shows a loading screen until then (main.ts fades
 it out once init() resolves; removed at once with `?test=1`).
