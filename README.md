@@ -47,6 +47,7 @@ Backspace) smooths everything back to pristine.
 
 Gamepad (standard mapping): RT throttle, LT brake/reverse, left stick steer, A handbrake, B reset, X lights,
 Y camera, LB standing spot, RB restart lap, View = map, Menu = pause, D-pad up = day/night.
+The controller rumbles on impacts and hard landings; Settings → **Controller vibration** sets how strongly (or off).
 
 ## Racing opponents
 

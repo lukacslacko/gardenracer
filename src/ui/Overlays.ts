@@ -29,6 +29,20 @@ const DRIVE_CODES = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDo
 const QUALITY_LEVELS: QualityLevel[] = ['low', 'medium', 'high', 'ultra'];
 const QUALITY_NAMES: Record<QualityLevel, string> = { low: 'Low', medium: 'Medium', high: 'High', ultra: 'Ultra' };
 
+/** A short test buzz on every connected gamepad that can vibrate (Settings → Controller vibration). */
+function testRumble(level: number): void {
+  if (!(level > 0) || typeof navigator.getGamepads !== 'function') return;
+  for (const gp of navigator.getGamepads()) {
+    const act = (gp as unknown as { vibrationActuator?: { playEffect?: (t: string, p: Record<string, number>) => Promise<unknown> } } | null)?.vibrationActuator;
+    if (!gp?.connected || !act?.playEffect) continue;
+    try {
+      void act.playEffect('dual-rumble', { duration: 140, strongMagnitude: level, weakMagnitude: level * 0.5 }).catch(() => {});
+    } catch {
+      /* no haptics */
+    }
+  }
+}
+
 interface Switch {
   el: HTMLButtonElement;
   on: boolean;
@@ -61,6 +75,7 @@ export class Overlays {
   private readonly assistSw: Switch;
   private readonly ghostSw: Switch;
   private readonly pointerSw: Switch;
+  private syncRumble: () => void = () => {};
   private readonly stableSw: Switch;
   private readonly presetBtns = new Map<string, HTMLButtonElement>();
   private readonly carSliders: Array<{ key: keyof CarSetup; input: HTMLInputElement; val: HTMLSpanElement; fmt: (v: number) => string }> = [];
@@ -178,6 +193,37 @@ export class Overlays {
       saveSettings();
       this.setSwitch(this.shakeSw, settings.cameraShake);
     });
+    {
+      // gamepad vibration strength (Input scales its rumble by it); moving the slider gives a short test buzz
+      const r = row('Controller vibration', 'Gamepad rumble on impacts and hard landings');
+      const wrap = h('div', 'gr-slide', undefined, r);
+      const val = h('span', 'gr-slide-v', '', wrap);
+      const input = h('input', 'gr-range', undefined, wrap);
+      input.type = 'range';
+      input.min = '0';
+      input.max = '1';
+      input.step = '0.05';
+      input.setAttribute('aria-label', 'Controller vibration strength');
+      const show = () => {
+        val.textContent = settings.rumble <= 0 ? 'Off' : `${Math.round(settings.rumble * 100)} %`;
+      };
+      let lastBuzz = 0;
+      input.addEventListener('input', () => {
+        settings.rumble = parseFloat(input.value);
+        saveSettings();
+        show();
+        const now = performance.now();
+        if (now - lastBuzz > 180) {
+          lastBuzz = now;
+          testRumble(settings.rumble);
+        }
+      });
+      input.addEventListener('change', () => input.blur());
+      this.syncRumble = () => {
+        if (document.activeElement !== input) input.value = String(settings.rumble);
+        show();
+      };
+    }
     this.assistSw = this.makeSwitch(row('Traction assist', 'Keyboard: eases the throttle in slow turns and slides'), () => {
       settings.tractionAssist = !settings.tractionAssist;
       saveSettings();
@@ -288,6 +334,7 @@ export class Overlays {
     this.setSwitch(this.ghostSw, settings.showGhost);
     this.setSwitch(this.pointerSw, settings.showGatePointer);
     this.setSwitch(this.stableSw, settings.stableCockpit);
+    this.syncRumble();
     this.syncUnits();
     this.syncCar();
     this.syncOpponents();

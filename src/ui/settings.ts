@@ -6,6 +6,8 @@ export interface UserSettings {
   steerSpeed: number;
   /** camera shake on impacts / landings */
   cameraShake: boolean;
+  /** gamepad vibration strength on impacts and hard landings, 0 (off) .. 1 */
+  rumble: number;
   /** show the frame-rate readout */
   showFps: boolean;
   units: 'kmh' | 'mph';
@@ -68,7 +70,7 @@ export const THROTTLE_LIMITS = [0.6, 0.8, 1] as const;
 
 /** Defaults: the 'Sport' car setup (Settings → Car setup has Easy / Relaxed presets for a calmer car). */
 const DEFAULTS: UserSettings = {
-  steerSpeed: 1, cameraShake: true, showFps: false, units: 'kmh', throttleLimit: 1, tractionAssist: true, showGhost: true, showGatePointer: true,
+  steerSpeed: 1, cameraShake: true, rumble: 1, showFps: false, units: 'kmh', throttleLimit: 1, tractionAssist: true, showGhost: true, showGatePointer: true,
   stableCockpit: true, ...CAR_PRESETS[2].setup, opponents: 0, aiSkill: 0.6, aiCar: 1,
 };
 
@@ -80,6 +82,7 @@ function load(): UserSettings {
       const v = JSON.parse(raw) as Partial<UserSettings>;
       if (typeof v.steerSpeed === 'number' && Number.isFinite(v.steerSpeed)) s.steerSpeed = Math.min(1.6, Math.max(0.6, v.steerSpeed));
       if (typeof v.cameraShake === 'boolean') s.cameraShake = v.cameraShake;
+      if (typeof v.rumble === 'number' && Number.isFinite(v.rumble)) s.rumble = Math.min(1, Math.max(0, v.rumble));
       if (typeof v.showFps === 'boolean') s.showFps = v.showFps;
       if (v.units === 'kmh' || v.units === 'mph') s.units = v.units;
       // the old throttle end-point (0.6 / 0.8 / 1) became the car setup's top speed + acceleration

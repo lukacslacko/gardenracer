@@ -320,9 +320,15 @@ export class Input {
     }
   }
 
-  /** Short rumble on the active gamepad (no-op without one / without haptics support). */
+  /**
+   * Short rumble on the active gamepad (no-op without one / without haptics support), scaled by Settings →
+   * Controller vibration (0 = off).
+   */
   rumble(strong: number, weak: number, ms: number): void {
-    if (this.padIndex < 0 || typeof navigator.getGamepads !== 'function') return;
+    const k = settings.rumble;
+    if (!(k > 0) || this.padIndex < 0 || typeof navigator.getGamepads !== 'function') return;
+    strong *= k;
+    weak *= k;
     const gp = navigator.getGamepads()[this.padIndex];
     const act = (gp as unknown as { vibrationActuator?: HapticActuator } | null)?.vibrationActuator;
     if (!act || typeof act.playEffect !== 'function') return;
