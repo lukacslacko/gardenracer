@@ -1,7 +1,8 @@
 // Camera modes:
 //  - chase    cinematic spring-damped follow cam behind the car (drift-aware yaw, speed-dependent distance / FOV,
 //             look-ahead, gentle banking), never inside the fence, trunks, shed, rocks, bushes or the ground. Swings
-//             round to look along the direction of travel when reversing for a while. Sub-view 1 = high chase.
+//             round to look along the direction of travel when reversing for a while. Sub-view 1 = high chase (the
+//             default view at start).
 //  - cockpit  "sitting in the car": attached at car.cockpitEye, yaw rigid (steering stays direct); pitch and roll are
 //             low-passed and partly levelled (setting 'stableCockpit'), so bumps and body roll are felt without the
 //             suspension chatter. Looks into turns. Sub-view 1 = bumper cam at car.hoodEye. Switching between the two
@@ -57,8 +58,11 @@ const _Y = new THREE.Vector3(0, 1, 0);
 export class CameraRig {
   readonly camera = new THREE.PerspectiveCamera(62, 16 / 9, 0.03, 300);
   mode: CameraMode = 'chase';
-  /** sub-view of the current mode (chase: 0 near / 1 high; cockpit: 0 driver / 1 bumper) */
-  sub = 0;
+  /**
+   * sub-view of the current mode (chase: 0 near / 1 high; cockpit: 0 driver / 1 bumper). The game starts in the high
+   * chase cam; ?cam=chase (and setMode('chase')) picks the near one.
+   */
+  sub = 1;
   /** viewpoint chosen by the auto spectator */
   autoView = 0;
 

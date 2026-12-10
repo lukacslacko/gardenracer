@@ -32,7 +32,7 @@ Backspace) smooths everything back to pristine.
 | A D / ← → | steer |
 | Space | handbrake (rear lock — handbrake turns) |
 | Shift | gentle 50 % throttle (slippery surfaces) |
-| C | cycle camera: chase · driver (sitting in the car) · standing in the garden · orbit |
+| C | cycle camera: chase (high, the default) · driver (sitting in the car) · bumper · standing in the garden · orbit · chase (near) |
 | V | next standing spot in the garden |
 | M | track planner (map) |
 | G | garden designer (paint your own garden) |
