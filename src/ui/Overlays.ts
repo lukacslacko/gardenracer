@@ -60,6 +60,7 @@ export class Overlays {
   private readonly fpsSw: Switch;
   private readonly assistSw: Switch;
   private readonly ghostSw: Switch;
+  private readonly pointerSw: Switch;
   private readonly stableSw: Switch;
   private readonly presetBtns = new Map<string, HTMLButtonElement>();
   private readonly carSliders: Array<{ key: keyof CarSetup; input: HTMLInputElement; val: HTMLSpanElement; fmt: (v: number) => string }> = [];
@@ -262,6 +263,11 @@ export class Overlays {
       saveSettings();
       this.setSwitch(this.ghostSw, settings.showGhost);
     });
+    this.pointerSw = this.makeSwitch(row('Next-gate pointer', 'Shows the way to the next gate — handy on a new track'), () => {
+      settings.showGatePointer = !settings.showGatePointer;
+      saveSettings();
+      this.setSwitch(this.pointerSw, settings.showGatePointer);
+    });
     this.fpsSw = this.makeSwitch(row('Show frame rate'), () => {
       settings.showFps = !settings.showFps;
       saveSettings();
@@ -280,6 +286,7 @@ export class Overlays {
     this.setSwitch(this.fpsSw, settings.showFps);
     this.setSwitch(this.assistSw, settings.tractionAssist);
     this.setSwitch(this.ghostSw, settings.showGhost);
+    this.setSwitch(this.pointerSw, settings.showGatePointer);
     this.setSwitch(this.stableSw, settings.stableCockpit);
     this.syncUnits();
     this.syncCar();

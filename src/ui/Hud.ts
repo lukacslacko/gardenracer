@@ -407,7 +407,8 @@ export class Hud {
       this.pointer.setAvoid(1, b.left - hr.left, b.top - hr.top, b.right - hr.left, b.bottom - hr.top);
     }
     const p = L.vehicle.position;
-    this.pointer.update(dt, track, lap, L.camera, p.x, p.y, p.z);
+    // (Settings → Next-gate pointer: helpful on a new track, distracting on one you know)
+    this.pointer.update(dt, settings.showGatePointer ? track : null, lap, L.camera, p.x, p.y, p.z);
     const key = track && lap && lap.running ? lap.nextGate : -1;
     if (key !== this.nextKey || track !== this.nextTrack) {
       this.nextKey = key;

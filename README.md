@@ -19,7 +19,8 @@ Production build: `npm run build` (output in `dist/`), serve it with `npx vite p
 **Car setup** (Settings → Car setup): presets Easy / Relaxed / Sport / Full plus sliders for top speed
 (10–75 km/h), acceleration, turning speed and steering lock — "Easy" gives a slow, forgiving car.
 
-Quality presets (Low / Medium / High / Ultra) are in Settings (gear icon). If the frame rate is low, try Medium.
+The badge that points the way to the next gate can be switched off in Settings (**Next-gate pointer**) once you
+know a track. Quality presets (Low / Medium / High / Ultra) are in Settings (gear icon). If the frame rate is low, try Medium.
 The garden's wear is saved in the browser (IndexedDB) and restored on reload; Settings → "Restore garden" (or
 Backspace) smooths everything back to pristine.
 
