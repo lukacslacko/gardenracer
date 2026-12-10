@@ -13,6 +13,7 @@
 // Exit code 1 if page errors occurred or ready never became true.
 import { createServer } from 'vite';
 import puppeteer from 'puppeteer-core';
+import { angleBackend, chromePath } from './chrome.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -44,10 +45,10 @@ const addr = server.httpServer.address();
 const base = `http://127.0.0.1:${addr.port}/`;
 
 const browser = await puppeteer.launch({
-  executablePath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  executablePath: chromePath(),
   headless: true,
   args: [
-    '--use-angle=metal',
+    `--use-angle=${angleBackend()}`,
     '--enable-gpu',
     '--ignore-gpu-blocklist',
     '--enable-webgl',

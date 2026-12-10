@@ -3,6 +3,11 @@
 //   matB (linear RGBA8): tangent normal.xy * 0.5 + 0.5, roughness, ambient occlusion
 // Layers (all tileable, physically scaled — see LAYER_TILE):
 //   0 packed dirt   1 loose soil   2 gravel   3 lawn   4 worn lawn   5 noise (matB only: 4 tileable macro noises)
+// Two passes per layer: FRAG (one program per layer, chosen by the LAYER define) evaluates the material once per texel
+// into a half-float scratch target; NORMAL_FRAG derives the normal from the neighbouring texels' heights and writes the
+// final layer. Keep it that way: on Windows, Chrome's default ANGLE/Direct3D backend compiles shaders with FXC, which
+// inlines and unrolls everything. One program holding all layers, with the material re-evaluated at four neighbours
+// for the normal, took FXC minutes; the GPU watchdog then killed Chrome's GPU process ("Error creating WebGL context").
 // Owner: terrain-render.
 import * as THREE from 'three';
 
@@ -21,9 +26,9 @@ void main() { gl_Position = vec4(position.xy, 0.0, 1.0); }
 const FRAG = /* glsl */ `
 precision highp float;
 precision highp int;
-uniform int uLayer;
+// LAYER (define): which layer this program generates
 uniform float uSize;
-uniform float uRelief;   // relief (m) / tile (m)
+// scratch outputs: outA = albedo, height; outB = roughness, AO (noise layer: the final matB values)
 layout(location = 0) out vec4 outA;
 layout(location = 1) out vec4 outB;
 
@@ -402,36 +407,67 @@ Mat layerWorn(vec2 uv) {
 }
 
 Mat evalLayer(vec2 uv) {
-  if (uLayer == 0) return layerPacked(uv);
-  if (uLayer == 1) return layerLoose(uv);
-  if (uLayer == 2) return layerGravel(uv);
-  if (uLayer == 3) return layerLawn(uv);
+#if LAYER == 0
+  return layerPacked(uv);
+#elif LAYER == 1
+  return layerLoose(uv);
+#elif LAYER == 2
+  return layerGravel(uv);
+#elif LAYER == 3
+  return layerLawn(uv);
+#else
   return layerWorn(uv);
+#endif
 }
 
 void main() {
   vec2 uv = gl_FragCoord.xy / uSize;
-  if (uLayer == 5) {
-    float a = fbm(uv, 4.0, 6, 90.0);
-    float b = fbm(uv, 6.0, 5, 91.0);
-    vec4 v = voronoiB(warp(uv, 4.0, 0.05, 92.0), 5.0, 93.0, 1.0);
-    float c = hash1(v.zw, 94.0) * 0.7 + 0.3 * smoothstep(0.0, 0.25, v.x);
-    float d = fbm(uv, 24.0, 4, 95.0);
-    outA = vec4(0.5, 0.5, 0.5, 0.5);
-    outB = vec4(saturate(a * 0.9 + 0.5), saturate(b * 0.9 + 0.5), c, saturate(d * 0.9 + 0.5));
+#if LAYER == 5
+  float a = fbm(uv, 4.0, 6, 90.0);
+  float b = fbm(uv, 6.0, 5, 91.0);
+  vec4 v = voronoiB(warp(uv, 4.0, 0.05, 92.0), 5.0, 93.0, 1.0);
+  float c = hash1(v.zw, 94.0) * 0.7 + 0.3 * smoothstep(0.0, 0.25, v.x);
+  float d = fbm(uv, 24.0, 4, 95.0);
+  outA = vec4(0.5, 0.5, 0.5, 0.5);
+  outB = vec4(saturate(a * 0.9 + 0.5), saturate(b * 0.9 + 0.5), c, saturate(d * 0.9 + 0.5));
+#else
+  Mat m = evalLayer(uv);
+  outA = vec4(clamp(m.albedo, 0.0, 1.0), m.h);
+  outB = vec4(clamp(m.rough, 0.03, 1.0), clamp(m.ao, 0.0, 1.0), 0.0, 0.0);
+#endif
+}
+`;
+
+// Second pass: copies albedo/height and turns the scratch heights into the tangent normal (central differences one
+// texel apart; every layer tiles, so the neighbours wrap around the edges).
+const NORMAL_FRAG = /* glsl */ `
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+uniform sampler2D tA;
+uniform sampler2D tB;
+uniform float uScale;   // relief (m) / tile (m) * size / 2: height difference across two texels -> slope
+uniform bool uCopy;     // noise layer: tB already holds the final values
+layout(location = 0) out vec4 outA;
+layout(location = 1) out vec4 outB;
+
+float hAt(ivec2 p, ivec2 size) { return texelFetch(tA, (p + size) % size, 0).a; }
+
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  ivec2 size = textureSize(tA, 0);
+  vec4 a = texelFetch(tA, p, 0);
+  vec4 b = texelFetch(tB, p, 0);
+  outA = a;
+  if (uCopy) {
+    outB = b;
     return;
   }
-  Mat m = evalLayer(uv);
-  float e = 1.0 / uSize;
-  float hx1 = evalLayer(uv + vec2(e, 0.0)).h;
-  float hx0 = evalLayer(uv - vec2(e, 0.0)).h;
-  float hy1 = evalLayer(uv + vec2(0.0, e)).h;
-  float hy0 = evalLayer(uv - vec2(0.0, e)).h;
-  vec2 g = vec2(hx1 - hx0, hy1 - hy0) / (2.0 * e) * uRelief;
+  vec2 g = vec2(hAt(p + ivec2(1, 0), size) - hAt(p - ivec2(1, 0), size),
+                hAt(p + ivec2(0, 1), size) - hAt(p - ivec2(0, 1), size)) * uScale;
   g = clamp(g, vec2(-3.0), vec2(3.0));
   vec3 n = normalize(vec3(-g, 1.0));
-  outA = vec4(clamp(m.albedo, 0.0, 1.0), m.h);
-  outB = vec4(n.xy * 0.5 + 0.5, clamp(m.rough, 0.03, 1.0), clamp(m.ao, 0.0, 1.0));
+  outB = vec4(n.xy * 0.5 + 0.5, b.x, b.y);
 }
 `;
 
@@ -483,14 +519,26 @@ export function generateGroundMaterials(renderer: THREE.WebGLRenderer, size: num
   texA.name = 'groundMatAlbedoHeight';
   texB.name = 'groundMatNormalRoughAO';
 
-  const mat = new THREE.RawShaderMaterial({
+  // scratch for one layer: albedo + height, roughness + AO (half float keeps the heights smooth for the normals)
+  const scratch = new THREE.WebGLRenderTarget(size, size, {
+    count: 2,
+    depthBuffer: false,
+    stencilBuffer: false,
+    generateMipmaps: false,
+    minFilter: THREE.NearestFilter,
+    magFilter: THREE.NearestFilter,
+    type: THREE.HalfFloatType,
+    format: THREE.RGBAFormat,
+  });
+  const normalMat = new THREE.RawShaderMaterial({
     glslVersion: THREE.GLSL3,
     vertexShader: VERT,
-    fragmentShader: FRAG,
+    fragmentShader: NORMAL_FRAG,
     uniforms: {
-      uLayer: { value: 0 },
-      uSize: { value: size },
-      uRelief: { value: 0 },
+      tA: { value: scratch.textures[0] },
+      tB: { value: scratch.textures[1] },
+      uScale: { value: 0 },
+      uCopy: { value: false },
     },
     depthTest: false,
     depthWrite: false,
@@ -498,7 +546,7 @@ export function generateGroundMaterials(renderer: THREE.WebGLRenderer, size: num
   });
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array([-1, -1, 0, 3, -1, 0, -1, 3, 0]), 3));
-  const mesh = new THREE.Mesh(geo, mat);
+  const mesh = new THREE.Mesh(geo, normalMat);
   mesh.frustumCulled = false;
   const scene = new THREE.Scene();
   scene.add(mesh);
@@ -510,8 +558,23 @@ export function generateGroundMaterials(renderer: THREE.WebGLRenderer, size: num
   for (let layer = 0; layer < LAYER_COUNT; layer++) {
     const last = layer === LAYER_COUNT - 1;
     for (const t of target.textures) t.mipmapsAutoUpdate = last;
-    mat.uniforms.uLayer.value = layer;
-    mat.uniforms.uRelief.value = LAYER_RELIEF[layer] / LAYER_TILE[layer];
+    const mat = new THREE.RawShaderMaterial({
+      glslVersion: THREE.GLSL3,
+      vertexShader: VERT,
+      fragmentShader: FRAG,
+      defines: { LAYER: layer },
+      uniforms: { uSize: { value: size } },
+      depthTest: false,
+      depthWrite: false,
+      blending: THREE.NoBlending,
+    });
+    mesh.material = mat;
+    renderer.setRenderTarget(scratch);
+    renderer.render(scene, cam);
+    mat.dispose();
+    normalMat.uniforms.uScale.value = ((LAYER_RELIEF[layer] / LAYER_TILE[layer]) * size) / 2;
+    normalMat.uniforms.uCopy.value = layer === LAYER.noise;
+    mesh.material = normalMat;
     renderer.setRenderTarget(target, layer);
     renderer.render(scene, cam);
   }
@@ -519,6 +582,7 @@ export function generateGroundMaterials(renderer: THREE.WebGLRenderer, size: num
   renderer.autoClear = prevAutoClear;
   for (const t of target.textures) t.mipmapsAutoUpdate = false;
   geo.dispose();
-  mat.dispose();
+  normalMat.dispose();
+  scratch.dispose();
   return { albedoHeight: texA, normalRough: texB, target, size, ms: performance.now() - t0 };
 }

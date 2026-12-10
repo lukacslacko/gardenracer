@@ -7,6 +7,7 @@
 //   node scripts/ground-probe.mjs --params "test=1&pause=1" --script scripts/ground-selftest.js   (exit 1 on failure)
 import { createServer } from 'vite';
 import puppeteer from 'puppeteer-core';
+import { angleBackend, chromePath } from './chrome.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -38,9 +39,9 @@ const server = await createServer({
 await server.listen();
 const base = `http://127.0.0.1:${server.httpServer.address().port}/`;
 const browser = await puppeteer.launch({
-  executablePath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  executablePath: chromePath(),
   headless: true,
-  args: ['--use-angle=metal', '--enable-gpu', '--ignore-gpu-blocklist', '--enable-webgl', '--no-first-run',
+  args: [`--use-angle=${angleBackend()}`, '--enable-gpu', '--ignore-gpu-blocklist', '--enable-webgl', '--no-first-run',
     '--no-default-browser-check', `--window-size=${width},${height}`],
   defaultViewport: { width, height, deviceScaleFactor: 1 },
 });
