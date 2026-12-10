@@ -489,3 +489,126 @@ export function badge(ctx: Ctx, x: number, y: number, text: string): void {
   ctx.fillText(text, x, y + 0.5);
   ctx.restore();
 }
+
+// ---- cones -----------------------------------------------------------------------------------------
+
+/** One traffic cone seen from above: square dark base, orange body, white collar (min. a few px across). */
+function coneTop(ctx: Ctx, v: BoardView, x: number, z: number, alpha = 1): void {
+  const cx = toSX(v, x);
+  const cy = toSY(v, z);
+  const b = Math.max(4, 0.085 * v.scale);
+  const r = Math.max(3.2, 0.066 * v.scale);
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.shadowColor = 'rgba(0,0,0,0.45)';
+  ctx.shadowBlur = 3;
+  ctx.shadowOffsetY = 1;
+  ctx.fillStyle = '#1f1f1e';
+  ctx.fillRect(cx - b, cy - b, b * 2, b * 2);
+  ctx.shadowColor = 'transparent';
+  ctx.beginPath();
+  ctx.arc(cx, cy, r, 0, Math.PI * 2);
+  ctx.fillStyle = '#f05a14';
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(cx, cy, r * 0.58, 0, Math.PI * 2);
+  ctx.strokeStyle = '#f4f1e8';
+  ctx.lineWidth = Math.max(1, r * 0.22);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(cx, cy, Math.max(0.8, r * 0.16), 0, Math.PI * 2);
+  ctx.fillStyle = '#ff8a4a';
+  ctx.fill();
+  ctx.restore();
+}
+
+/** Screen radius used to pick a cone (CSS px). */
+export const conePickRadius = (v: BoardView): number => Math.max(9, 0.16 * v.scale);
+
+/** All cones; the selected one with a ring and the hovered one with a faint ring. */
+export function drawCones(ctx: Ctx, v: BoardView, cones: ReadonlyArray<{ x: number; z: number }>, sel: number, hover: number): void {
+  for (let i = 0; i < cones.length; i++) coneTop(ctx, v, cones[i].x, cones[i].z);
+  const ring = (i: number, strong: boolean) => {
+    const c = cones[i];
+    if (!c) return;
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(toSX(v, c.x), toSY(v, c.z), conePickRadius(v) + 2, 0, Math.PI * 2);
+    ctx.strokeStyle = strong ? '#fff' : 'rgba(255,255,255,0.55)';
+    ctx.lineWidth = strong ? 2 : 1.2;
+    if (strong) {
+      ctx.shadowColor = 'rgba(0,0,0,0.6)';
+      ctx.shadowBlur = 4;
+    }
+    ctx.stroke();
+    ctx.restore();
+  };
+  if (hover >= 0 && hover !== sel) ring(hover, false);
+  if (sel >= 0) ring(sel, true);
+}
+
+/** Preview of cones about to be placed (one, or a row) with their count. */
+export function drawConeDraft(ctx: Ctx, v: BoardView, spots: ReadonlyArray<{ x: number; z: number }>, ax: number, az: number, bx: number, bz: number, room: number): void {
+  if (spots.length > 1) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(toSX(v, ax), toSY(v, az));
+    ctx.lineTo(toSX(v, bx), toSY(v, bz));
+    ctx.setLineDash([5, 4]);
+    ctx.strokeStyle = 'rgba(255,255,255,0.7)';
+    ctx.lineWidth = 1.3;
+    ctx.stroke();
+    ctx.restore();
+  }
+  for (const s of spots) coneTop(ctx, v, s.x, s.z, 0.75);
+  if (spots.length > 1) {
+    const len = Math.hypot(bx - ax, bz - az);
+    const gap = len / (spots.length - 1);
+    badge(ctx, (toSX(v, ax) + toSX(v, bx)) / 2, (toSY(v, az) + toSY(v, bz)) / 2 - 18,
+      `${spots.length} cones · ${gap.toFixed(1)} m apart${room <= spots.length ? ' · max reached' : ''}`);
+  }
+}
+
+// ---- height brush ------------------------------------------------------------------------------------
+
+/**
+ * Height brush cursor: the full radius, a dashed ring where the brush has half its effect, the change it makes and
+ * the painted height under the centre.
+ */
+export function drawHeightCursor(ctx: Ctx, v: BoardView, x: number, z: number, r: number, amountMm: number, flatten: boolean, hereMm: number): void {
+  const sx = toSX(v, x);
+  const sy = toSY(v, z);
+  const R = Math.max(3, r * v.scale);
+  const col = flatten ? '200,200,190' : amountMm >= 0 ? '255,196,92' : '110,170,255';
+  ctx.save();
+  const g = ctx.createRadialGradient(sx, sy, 0, sx, sy, R);
+  g.addColorStop(0, `rgba(${col},0.42)`);
+  g.addColorStop(0.5, `rgba(${col},0.2)`);
+  g.addColorStop(1, `rgba(${col},0.02)`);
+  ctx.beginPath();
+  ctx.arc(sx, sy, R, 0, Math.PI * 2);
+  ctx.fillStyle = g;
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(8,10,9,0.55)';
+  ctx.lineWidth = 3;
+  ctx.stroke();
+  ctx.strokeStyle = 'rgba(255,255,255,0.95)';
+  ctx.lineWidth = 1.4;
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(sx, sy, R * 0.5, 0, Math.PI * 2);
+  ctx.setLineDash([4, 4]);
+  ctx.strokeStyle = 'rgba(255,255,255,0.7)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.beginPath();
+  ctx.arc(sx, sy, 1.8, 0, Math.PI * 2);
+  ctx.fillStyle = '#fff';
+  ctx.fill();
+  ctx.restore();
+  const mag = (mm: number) => `${Math.abs(mm / 10).toFixed(Math.abs(mm) % 10 ? 1 : 0)} cm`;
+  const cm = (mm: number) => `${mm > 0 ? '+' : mm < 0 ? '−' : ''}${mag(mm)}`;
+  const what = flatten ? 'flatten' : amountMm === 0 ? 'set a height' : `${amountMm > 0 ? 'raise' : 'lower'} ${mag(amountMm)}`;
+  badge(ctx, sx, sy - R - 14, `${what} · here ${cm(hereMm)}`);
+}

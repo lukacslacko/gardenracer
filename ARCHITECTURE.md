@@ -11,14 +11,35 @@ textures/geometry/audio are generated procedurally at startup (small generated f
 
 ## Gardens (built-in and custom)
 
-`src/world/gardenDef.ts` defines custom gardens (size, painted lawn/dirt/gravel grid at 10 cm, puddles, fence
-lamps, bumpiness) and their localStorage store. `main.ts` picks the garden (saved choice, `?garden=<id>`, or the
-test hook `?demoGarden=WxD`), calls `configureWorld(width, depth)` and only then dynamically imports the game, so
-every module evaluates `WORLD`, `GRID` and `layout.ts` for that garden. `layout.ts` builds either the authored back
-garden or the custom one (`IS_CUSTOM_GARDEN`, `GARDEN_ID`, `GARDEN_NAME`, `PLAY_AREA`); feature areas that only
-exist in the authored garden (flower bed, veg patch, patio, jump, gravel path) are "nowhere" in custom gardens.
-Tracks (`TrackStore`) and ground saves (`Persistence`) are stored per garden. The Garden Designer UI lives in
-`src/designer/` and must not import three.js or `layout.ts`; playing a garden reloads the page.
+`src/world/gardenDef.ts` defines custom gardens and their localStorage store: size; on one 10 cm grid the painted
+lawn/dirt/gravel, a softness level per cell (0..20, `SOFT_NORMAL` = 8 is the ground as it was before softness) and a
+ground height offset per cell (mm); puddles; traffic cones; fence lamps; bumpiness. The new fields are optional in
+storage (`sanitizeGarden` fills them), so older gardens load unchanged. `src/world/softness.ts` says what a softness
+level means per surface (compaction, loose soil, moisture, gravel depth, turf density — calibrated rut depths in its
+header); the normal level reproduces the old composition exactly. `main.ts` picks the garden (saved choice,
+`?garden=<id>`, or the test hook `?demoGarden=WxD`), calls `configureWorld(width, depth)` and only then dynamically
+imports the game, so every module evaluates `WORLD`, `GRID` and `layout.ts` for that garden. `layout.ts` builds
+either the authored back garden or the custom one (`IS_CUSTOM_GARDEN`, `GARDEN_ID`, `GARDEN_NAME`, `PLAY_AREA`);
+feature areas that only exist in the authored garden (flower bed, veg patch, patio, jump, gravel path) are "nowhere"
+in custom gardens. Painted heights enter `baseHeightAt` through bicubic (Catmull-Rom) interpolation of the mm grid,
+skipping 8 × 8-cell blocks without height. `CONES` are the custom garden's traffic cones; `CONE_OBSTACLES` /
+`MAP_OBSTACLES` give them to the track planner (map, gate anchors, `OBSTACLE_BY_ID`) — they are not in `OBSTACLES`,
+which physics, particles and cameras treat as fixed. `LAYOUT_SIGNATURE` (a hash of the custom garden's ground-shaping
+content, 0 for the authored garden) is mixed into the save fingerprint, so wear is never restored onto an edited
+garden. Tracks (`TrackStore`) and ground saves (`Persistence`) are stored per garden. The Garden Designer UI lives in
+`src/designer/` and must not import three.js or `layout.ts` (pure modules like `gardenDef.ts` / `softness.ts` are
+fine); playing a garden reloads the page.
+
+### Traffic cones (`src/world/Cones.ts`)
+Light rigid bodies (0.35 kg, low centre of mass) stepped by `Game.tick` after the car (`cones.step(TICK_DT)`, 4
+substeps for awake cones): base corners + tip against the live ground (sequential impulses, Coulomb friction that
+rises while the base slides fast, so a hit cone trips over its leading edge instead of being bulldozed upright),
+the fence, other cones, and the car as a moving collider (hull box against points on the cone's surface; bumper /
+cab / wheel spheres against the tapered body analytically; pose interpolated through the tick) with two-body
+impulses (`VehiclePhysics.propInvMass` / `applyPropImpulse`). Resting cones sleep. One `InstancedMesh`, in the scene
+before the GPU warm-up; `cones.update(alpha)` interpolates the poses. `carReset` (not in place) and `groundReset` set
+every cone up at home again. Impacts go out as `impact` events with `target: 'cone'` (plastic knock). `cones.tune`
+holds the friction / restitution calibration (see its comment).
 
 ## Conventions
 
@@ -63,7 +84,7 @@ Rules for module owners: edit only your files (create new ones inside your area 
 ```
 (track planner open > 2 frames: input.poll, editor.update, audio (silenced), hud — nothing else, no 3D render)
 input.poll(dt)
-while (acc >= TICK_DT): tick()          // autopilot|input → physics.step(TICK_DT) → ground.tick → lapTimer.tick
+while (acc >= TICK_DT): tick()          // autopilot|input → physics.step(TICK_DT) → cones.step → ground.tick → lapTimer.tick
                                          // (no ticks while paused or while the planner is open; no physics step
                                          // while the marshal holds a righted car, see Tracks)
 renderState = lerp(prev, current pose)   // wheels shared with physics.state
@@ -79,7 +100,7 @@ pipeline.render(camera, dt, night)
 ```
 
 Construction order: RenderPipeline → Lighting → GroundSim (+ Persistence.load) → GroundTextures → TerrainRenderer →
-Grass → Garden → VehiclePhysics → CarModel (+ ghost CarModel) → Particles (ground.onEjecta → particles.spawn) →
+Grass → Garden → VehiclePhysics → CarModel (+ ghost CarModel) → Cones → Particles (ground.onEjecta → particles.spawn) →
 CameraRig → Input → Hud → AudioEngine → TrackStore/LapTimer/GateMarkers/TrackEditor → GPU warm-up
 (`Game.prewarmGpu`, see the lights section) → `ready`. `index.html` shows a loading screen until then (main.ts fades
 it out once init() resolves; removed at once with `?test=1`).
@@ -183,7 +204,8 @@ devicePixelRatio change (moving the window to another display) resizes the pipel
 
 ## Testing & debugging
 
-`node scripts/shot.mjs` starts a private Vite server and headless Chrome (real GPU via ANGLE/Metal), loads the game,
+`node scripts/shot.mjs` starts a private Vite server and headless Chrome (real GPU via the platform's ANGLE backend:
+Metal on macOS, Direct3D 11 on Windows — `scripts/chrome.mjs`; override with `CHROME_PATH` / `ANGLE`), loads the game,
 waits for `window.__game.ready`, prints console output, and saves screenshots (open PNGs with the Read tool).
 
 ```

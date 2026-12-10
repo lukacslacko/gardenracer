@@ -160,7 +160,8 @@ export interface VehicleState {
   time: number;
 }
 
-export type ObstacleKind = 'tree' | 'bush' | 'lamp' | 'rock' | 'shed';
+/** 'cone': a traffic cone of a custom garden (a light dynamic prop, never a fixed obstacle; see world/Cones.ts) */
+export type ObstacleKind = 'tree' | 'bush' | 'lamp' | 'rock' | 'shed' | 'cone';
 
 /** Collision / impact report (published on the event bus as 'impact'). */
 export interface ImpactEvent {

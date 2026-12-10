@@ -1,11 +1,16 @@
 // Starting points for "New garden": obstacle-free layouts generated procedurally for any size.
-import { decodePaint, newGardenDef, PAINT, type PaintKind, type PuddleDef } from '../world/gardenDef';
-import { clampPuddle, fillEllipse, fillRect, makeGrid, stampCapsule, stampPolyline, type Grid } from './paintOps';
+import { decodePaint, newGardenDef, PAINT, type ConeDef, type PaintKind, type PuddleDef } from '../world/gardenDef';
+import { beginHeightStroke, clampPuddle, fillEllipse, fillRect, makeGrid, stampCapsule, stampHeight, stampPolyline, type Grid } from './paintOps';
 
 export interface TemplateResult {
   data: Uint8Array;
   puddles: PuddleDef[];
   bumpiness: number;
+  /** optional softness per cell (default: all normal) */
+  soft?: Uint8Array;
+  /** optional ground height per cell (mm, default: flat) */
+  heights?: Int16Array;
+  cones?: ConeDef[];
 }
 
 export interface GardenTemplate {
@@ -158,5 +163,49 @@ export const TEMPLATES: GardenTemplate[] = [
     },
   },
 ];
+
+// a loop with jumps, a muddy corner and a cone chicane (shows off heights, softness and cones)
+TEMPLATES.push({
+  id: 'moto',
+  name: 'Motocross',
+  blurb: 'A dirt loop with two jumps, a muddy hairpin and a cone chicane',
+  build(width, depth) {
+    const g = makeGrid(width, depth);
+    const hw = trackHalf(width, depth);
+    const m = 1.3 + hw;
+    const n = 360;
+    const pts = curve(width, depth, n, (t, a, b) => [(a / 2 - m) * Math.cos(t), (b / 2 - m) * Math.sin(t)]);
+    stampPolyline(g, pts, hw, PAINT.dirt, true);
+    const at = (f: number) => {
+      const p = Math.floor(f * n) % n;
+      const q = (p + 1) % n;
+      return { x: pts[p * 2], z: pts[p * 2 + 1], dx: pts[q * 2] - pts[p * 2], dz: pts[q * 2 + 1] - pts[p * 2 + 1] };
+    };
+    // muddy hairpin at one end of the loop
+    for (let p = Math.round(n * 0.92); p < Math.round(n * 1.08); p++) {
+      const q = (p + 1) % n;
+      const a = p % n;
+      stampCapsule(g, pts[a * 2], pts[a * 2 + 1], pts[q * 2], pts[q * 2 + 1], hw, PAINT.dirt, undefined, 18);
+    }
+    // two jumps across the long straights: ridges laid across the track
+    const jumps = [0.27, 0.73].map((f) => at(f));
+    for (const j of jumps) {
+      const l = Math.hypot(j.dx, j.dz) || 1;
+      const ux = -j.dz / l, uz = j.dx / l;
+      const st = beginHeightStroke(g);
+      stampHeight(g, st, j.x - ux * hw, j.z - uz * hw, j.x + ux * hw, j.z + uz * hw, Math.min(1.1, hw * 1.2), 260, false);
+    }
+    // a cone chicane on the bend before the far hairpin
+    const c = at(0.39);
+    const cones = [-1, 0, 1].map((k) => {
+      const along = k * 1.6;
+      const side = (k % 2 === 0 ? 1 : -1) * hw * 0.45;
+      const l = Math.hypot(c.dx, c.dz) || 1;
+      const fx = c.dx / l, fz = c.dz / l;
+      return { x: c.x + fx * along - fz * side, z: c.z + fz * along + fx * side };
+    });
+    return { data: g.data, soft: g.soft, heights: g.height, cones, puddles: [], bumpiness: 0.3 };
+  },
+});
 
 export const TEMPLATE_BY_ID: ReadonlyMap<string, GardenTemplate> = new Map(TEMPLATES.map((t) => [t.id, t]));

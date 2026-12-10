@@ -36,7 +36,7 @@ Backspace) smooths everything back to pristine.
 | V | next standing spot in the garden |
 | M | track planner (map) |
 | G | garden designer (paint your own garden) |
-| T | restart lap from the start line |
+| T | restart lap from the start line (knocked-over cones are set up again) |
 | R | flip the car back onto its wheels (the lap keeps running) |
 | N | day / night (Settings also has Morning / Day / Dusk / Night) |
 | L | headlights |
@@ -52,9 +52,21 @@ Y camera, LB standing spot, RB restart lap, View = map, Menu = pause, D-pad up =
 Press **G** (or Pause → Garden designer). Pick the built-in back garden, or create your own: choose a size from
 8 × 6 m up to 50 × 40 m, paint lawn, dirt and gravel with a brush or straight-line tool, drop up to six puddles,
 choose lamp posts along the fence (for night riding) or none, and set the ground bumpiness. Templates (oval, figure
-eight, dirt yard, gravel pit, rally…) give a quick start. Custom gardens are obstacle-free — just you, the fence and
-the ground. "Play this garden" reloads the game in it; every garden keeps its own tracks and its own wear.
-Very large gardens take a few seconds longer to load and use more memory.
+eight, dirt yard, gravel pit, rally, motocross…) give a quick start. "Play this garden" reloads the game in it; every
+garden keeps its own tracks and its own wear. Very large gardens take a few seconds longer to load and use more memory.
+
+- **Softness** (1 / 2 / 3, then the Softness slider): how easily the painted ground ruts. Dirt goes from hard-packed
+  through loose to mud that ruts like the wet ground by a puddle; lawn from dry and firm to soggy turf that tears up
+  within a few laps; gravel from a thin scatter on hard soil to deep loose stones. Softer ground also looks it (darker,
+  damper) on the map and in the game.
+- **Height** (4): raise or lower the ground with the brush (radius and height change in cm), or lay ridges and trenches
+  with the line tool; Alt inverts, Flatten smooths back to level. Presets: **Jump** (one click makes a mound like the
+  back garden's jump), **Bump**, **Hollow**.
+- **Cones** (C): click to place a traffic cone, drag to set out a row, drag a cone to move it, Del removes it. Cones are
+  light plastic: the car knocks them over and shoves them about; restarting a lap sets them up again. In the track
+  planner, gates snap to cones.
+
+Custom gardens have no fixed obstacles: just you, the fence, the ground and the cones.
 
 ## Making a track
 

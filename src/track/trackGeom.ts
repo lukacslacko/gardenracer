@@ -5,7 +5,7 @@ import { cross2, distToSegment } from '../core/math';
 import type { Gate, GateEndpoint, TrackDef } from '../core/types';
 import { DEFAULT_SPEC } from '../vehicle/VehicleSpec';
 import {
-  DIRT_PATCH, FENCE, FLOWER_BED, GRAVEL_AREA, GRAVEL_PATH, GRAVEL_PATH_HALF_WIDTH, JUMP, OBSTACLE_BY_ID, OBSTACLES, PUDDLES, VEG_PATCH,
+  DIRT_PATCH, FENCE, FLOWER_BED, GRAVEL_AREA, GRAVEL_PATH, GRAVEL_PATH_HALF_WIDTH, JUMP, MAP_OBSTACLES, OBSTACLE_BY_ID, OBSTACLES, PUDDLES, VEG_PATCH,
   type Obstacle,
 } from '../world/layout';
 
@@ -84,7 +84,7 @@ export function placeName(x: number, z: number): string {
   }
   let best: Obstacle | null = null;
   let bd = 2.5;
-  for (const o of OBSTACLES) {
+  for (const o of MAP_OBSTACLES) {
     const d = obstacleSurfaceDist(o, x, z);
     if (d < bd) {
       bd = d;

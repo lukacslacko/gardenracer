@@ -1,7 +1,7 @@
 // Procedural surface textures for the garden designer map (canvas 2D only): seamless lawn / dirt / gravel tiles used
 // as world-space patterns (with a mip chain, since canvas patterns are not mipmapped and shimmer when minified), a
 // low-resolution relief + colour-variation overlay (breaks up tiling, shows bumpiness), and small thumbnails.
-import { PAINT_CELL, type PuddleDef } from '../world/gardenDef';
+import { PAINT_CELL, SOFT_MAX, SOFT_NORMAL, type ConeDef, type PuddleDef } from '../world/gardenDef';
 import type { Grid } from './paintOps';
 
 /** Flat colours (thumbnails, legend swatches, brush previews). */
@@ -304,8 +304,13 @@ export function makeRelief(width: number, depth: number, bumpiness: number, out?
 
 // ---- thumbnails ------------------------------------------------------------------------------------
 
-/** Flat-colour picture of a garden (paint + puddles) fitted into tw x th pixels (aspect kept, centred). */
-export function renderThumb(g: Grid, puddles: PuddleDef[], tw: number, th: number, canvas?: HTMLCanvasElement): HTMLCanvasElement {
+/**
+ * Flat-colour picture of a garden (paint with a hint of softness and painted height, puddles, cones) fitted into
+ * tw x th pixels (aspect kept, centred).
+ */
+export function renderThumb(
+  g: Grid, puddles: PuddleDef[], tw: number, th: number, canvas?: HTMLCanvasElement, cones: readonly ConeDef[] = [],
+): HTMLCanvasElement {
   const c = canvas ?? newCanvas(tw, th);
   if (c.width !== tw || c.height !== th) {
     c.width = tw;
@@ -333,13 +338,16 @@ export function renderThumb(g: Grid, puddles: PuddleDef[], tw: number, th: numbe
         for (let sx = 0; sx < 2; sx++) {
           const i = Math.min(g.w - 1, Math.floor((x + 0.25 + sx * 0.5) * cellsPerPx));
           const j = Math.min(g.h - 1, Math.floor((y + 0.25 + sy * 0.5) * cellsPerPx));
-          const k = g.data[j * g.w + i];
+          const c = j * g.w + i;
+          const k = g.data[c];
           const col = SURFACE_RGB[k] ?? SURFACE_RGB[0];
           let lift = 0;
           if (stripes && k === 0) lift = Math.sin(((x + 0.25 + sx * 0.5) / s - g.width / 2) * (Math.PI / 0.9)) > 0 ? 7 : -5;
-          r += col[0] + lift * 0.5;
-          gg += col[1] + lift;
-          b += col[2] + lift * 0.3;
+          // soft ground a little darker, raised ground lighter, hollows darker
+          const tone = 1 - ((g.soft[c] - SOFT_NORMAL) / SOFT_MAX) * 0.35 + g.height[c] / 1500;
+          r += (col[0] + lift * 0.5) * tone;
+          gg += (col[1] + lift) * tone;
+          b += (col[2] + lift * 0.3) * tone;
         }
       }
       const o = (y * pw + x) * 4;
@@ -354,6 +362,13 @@ export function renderThumb(g: Grid, puddles: PuddleDef[], tw: number, th: numbe
   for (const p of puddles) {
     ctx.beginPath();
     ctx.ellipse(ox + (p.x + g.width / 2) * s, oy + (p.z + g.depth / 2) * s, Math.max(1, p.rx * s * 0.85), Math.max(1, p.rz * s * 0.85), p.rot, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.fillStyle = '#f05a14';
+  const cr = Math.max(1, Math.min(2.5, 0.12 * s));
+  for (const c of cones) {
+    ctx.beginPath();
+    ctx.arc(ox + (c.x + g.width / 2) * s, oy + (c.z + g.depth / 2) * s, cr, 0, Math.PI * 2);
     ctx.fill();
   }
   // fence line

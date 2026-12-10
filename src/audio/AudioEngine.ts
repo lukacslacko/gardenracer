@@ -492,6 +492,8 @@ export class AudioEngine {
       case 'lamp': b = pick(bank.metal); break;
       case 'rock': b = pick(bank.rock); break;
       case 'bush': b = pick(bank.rustle); body = 0; break;
+      // a hollow plastic traffic cone: the plastic knock alone, a touch higher
+      case 'cone': b = pick(bank.plastic); body = 0; break;
       case 'ground': b = pick(bank.thump); body = 0.2; break;
       default: b = pick(bank.scrape); body = 0.25; break;
     }

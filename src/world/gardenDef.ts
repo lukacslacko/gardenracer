@@ -3,17 +3,34 @@
 // world size, the ground grid and the layout every module is built from).
 //
 // The authored back garden (src/world/layout.ts) is the built-in garden with id DEFAULT_GARDEN_ID. Custom gardens
-// are a fenced rectangle of any size within GARDEN_LIMITS, painted per PAINT_CELL with lawn / dirt / gravel, with
-// optional puddles and optional lamp posts along the fence, and no other obstacles.
+// are a fenced rectangle of any size within GARDEN_LIMITS, painted per PAINT_CELL with lawn / dirt / gravel (each
+// cell with its own softness), with painted ground height (mounds, ridges, hollows), optional puddles, optional lamp
+// posts along the fence and traffic cones, and no other obstacles.
 
-/** Paint resolution (m). */
+/** Paint resolution (m). Softness and height use the same grid. */
 export const PAINT_CELL = 0.1;
 
-export const GARDEN_LIMITS = { minWidth: 8, maxWidth: 50, minDepth: 6, maxDepth: 40, maxPuddles: 6 } as const;
+export const GARDEN_LIMITS = { minWidth: 8, maxWidth: 50, minDepth: 6, maxDepth: 40, maxPuddles: 6, maxCones: 80 } as const;
 
 /** Painted surface kinds (values stored in the paint grid). */
 export const PAINT = { grass: 0, dirt: 1, gravel: 2 } as const;
 export type PaintKind = (typeof PAINT)[keyof typeof PAINT];
+
+/**
+ * Softness levels stored per paint cell: 0 = firmest .. SOFT_MAX = softest (how easily the ground ruts). SOFT_NORMAL
+ * is the ground as it was before softness could be painted; what a level means per surface is in world/softness.ts.
+ */
+export const SOFT_MAX = 20;
+export const SOFT_NORMAL = 8;
+
+/** Painted height offsets are stored in whole millimetres, within +-HEIGHT_LIMIT_MM. */
+export const HEIGHT_LIMIT_MM = 600;
+
+/** A traffic cone standing upright at (x, z) (world coordinates). */
+export interface ConeDef {
+  x: number;
+  z: number;
+}
 
 /** A puddle: an elliptical dip filled with water (world coordinates; the garden is centred on the origin). */
 export interface PuddleDef {
@@ -35,7 +52,12 @@ export interface GardenDef {
   depth: number;
   /** paint grid, encodePaint() of a Uint8Array of size paintDims(width, depth) (row-major, row j = z) */
   paint: string;
+  /** softness per paint cell, encodeSoft() ('' = all SOFT_NORMAL) */
+  soft: string;
+  /** ground height offsets per paint cell in mm, encodeHeights() ('' = flat) */
+  heights: string;
   puddles: PuddleDef[];
+  cones: ConeDef[];
   /** lamp posts for night riding: none, or along the inside of the fence */
   lamps: 'none' | 'fence';
   /** gentle ground undulation 0..1 (0 = flat) */
@@ -80,9 +102,51 @@ export function fenceLampSpots(width: number, depth: number, inset = 0.45, spaci
   return out;
 }
 
-// ---- paint encoding: run-length (value byte + LEB128 run length) -> base64 -------------------------
+// ---- grid encodings ---------------------------------------------------------------------------------
+// Paint and softness: run-length (value byte + LEB128 run length) -> base64.
+// Heights: row-major deltas between consecutive cells, run-length coded (zig-zag LEB128 delta + LEB128 run of equal
+// deltas) -> base64, so flat ground and even slopes cost a few bytes and smooth mounds ~2 bytes per cell.
 
-export function encodePaint(data: Uint8Array): string {
+function pushVarint(out: number[], v: number): void {
+  let r = v >>> 0;
+  do {
+    let b = r & 0x7f;
+    r >>>= 7;
+    if (r) b |= 0x80;
+    out.push(b);
+  } while (r);
+}
+
+function bytesToB64(out: number[]): string {
+  let s = '';
+  const bytes = Uint8Array.from(out);
+  for (let k = 0; k < bytes.length; k += 0x8000) s += String.fromCharCode(...bytes.subarray(k, k + 0x8000));
+  return btoa(s);
+}
+
+function b64ToBin(s: string): string {
+  try {
+    return atob(s || '');
+  } catch {
+    return '';
+  }
+}
+
+/** Reads one LEB128 value at p.i (advances it); -1 when the data ends inside the value. */
+function readVarint(bin: string, p: { i: number }): number {
+  let r = 0;
+  let shift = 0;
+  let b = 0;
+  do {
+    if (p.i >= bin.length) return -1;
+    b = bin.charCodeAt(p.i++);
+    r += (b & 0x7f) * 2 ** shift;
+    shift += 7;
+  } while (b & 0x80 && shift < 35);
+  return r;
+}
+
+function encodeBytes(data: Uint8Array): string {
   const out: number[] = [];
   let i = 0;
   while (i < data.length) {
@@ -90,54 +154,95 @@ export function encodePaint(data: Uint8Array): string {
     let n = 1;
     while (i + n < data.length && data[i + n] === v) n++;
     out.push(v);
-    let r = n;
-    do {
-      let b = r & 0x7f;
-      r >>>= 7;
-      if (r) b |= 0x80;
-      out.push(b);
-    } while (r);
+    pushVarint(out, n);
     i += n;
   }
-  let s = '';
-  const bytes = Uint8Array.from(out);
-  for (let k = 0; k < bytes.length; k += 0x8000) s += String.fromCharCode(...bytes.subarray(k, k + 0x8000));
-  return btoa(s);
+  return bytesToB64(out);
 }
 
-/** Decodes into a grid of exactly `n` cells (missing cells = grass, extra data ignored, invalid values = grass). */
-export function decodePaint(s: string, n: number): Uint8Array {
-  const grid = new Uint8Array(n);
-  let bin = '';
-  try {
-    bin = atob(s || '');
-  } catch {
-    return grid;
-  }
-  let p = 0;
+/** Byte grid of exactly `n` cells: missing cells and values above `max` become `fill`, extra data is ignored. */
+function decodeBytes(s: string, n: number, max: number, fill: number): Uint8Array {
+  const grid = new Uint8Array(n).fill(fill);
+  const bin = b64ToBin(s);
+  const p = { i: 0 };
   let o = 0;
-  while (p < bin.length && o < n) {
-    const v = bin.charCodeAt(p++);
-    let r = 0;
-    let shift = 0;
-    let b = 0;
-    do {
-      if (p >= bin.length) return grid;
-      b = bin.charCodeAt(p++);
-      r |= (b & 0x7f) << shift;
-      shift += 7;
-    } while (b & 0x80 && shift < 35);
-    const val = v <= 2 ? v : 0;
+  while (p.i < bin.length && o < n) {
+    const v = bin.charCodeAt(p.i++);
+    const r = readVarint(bin, p);
+    if (r < 0) break;
     const end = Math.min(n, o + r);
-    grid.fill(val, o, end);
+    grid.fill(v <= max ? v : fill, o, end);
     o = end;
   }
   return grid;
 }
 
-/** Resize a paint grid keeping it centred (new area filled with `fill`). */
-export function resizePaint(old: Uint8Array, ow: number, oh: number, nw: number, nh: number, fill: PaintKind = PAINT.grass): Uint8Array {
-  const g = new Uint8Array(nw * nh).fill(fill);
+export function encodePaint(data: Uint8Array): string {
+  return encodeBytes(data);
+}
+
+/** Decodes into a grid of exactly `n` cells (missing cells = grass, extra data ignored, invalid values = grass). */
+export function decodePaint(s: string, n: number): Uint8Array {
+  return decodeBytes(s, n, 2, PAINT.grass);
+}
+
+/** Softness grid -> string; '' when every cell is SOFT_NORMAL. */
+export function encodeSoft(data: Uint8Array): string {
+  for (let k = 0; k < data.length; k++) if (data[k] !== SOFT_NORMAL) return encodeBytes(data);
+  return '';
+}
+
+/** Softness grid of exactly `n` cells ('' or missing cells = SOFT_NORMAL). */
+export function decodeSoft(s: string, n: number): Uint8Array {
+  return decodeBytes(s, n, SOFT_MAX, SOFT_NORMAL);
+}
+
+/** Height grid (mm) -> string; '' when the ground is flat. */
+export function encodeHeights(h: Int16Array): string {
+  let any = false;
+  for (let k = 0; k < h.length && !any; k++) any = h[k] !== 0;
+  if (!any) return '';
+  const out: number[] = [];
+  let prev = 0;
+  let i = 0;
+  while (i < h.length) {
+    const d = h[i] - prev;
+    let run = 1;
+    while (i + run < h.length && h[i + run] - h[i + run - 1] === d) run++;
+    pushVarint(out, d >= 0 ? d * 2 : -d * 2 - 1);
+    pushVarint(out, run);
+    prev = h[i + run - 1];
+    i += run;
+  }
+  return bytesToB64(out);
+}
+
+/** Height grid (mm) of exactly `n` cells ('' or missing cells = 0, values clamped to +-HEIGHT_LIMIT_MM). */
+export function decodeHeights(s: string, n: number): Int16Array {
+  const h = new Int16Array(n);
+  if (!s) return h;
+  const bin = b64ToBin(s);
+  const p = { i: 0 };
+  let o = 0;
+  let prev = 0;
+  while (p.i < bin.length && o < n) {
+    const z = readVarint(bin, p);
+    const run = readVarint(bin, p);
+    if (z < 0 || run < 0) break;
+    const d = z % 2 === 0 ? z / 2 : -(z + 1) / 2;
+    const end = Math.min(n, o + run);
+    for (; o < end; o++) {
+      prev += d;
+      h[o] = Math.max(-HEIGHT_LIMIT_MM, Math.min(HEIGHT_LIMIT_MM, prev));
+    }
+  }
+  return h;
+}
+
+/** Resize a cell grid keeping it centred (new area filled with `fill`). */
+export function resizeGrid<T extends Uint8Array | Int16Array>(old: T, ow: number, oh: number, nw: number, nh: number, fill: number): T {
+  const g = (old instanceof Int16Array ? new Int16Array(nw * nh) : new Uint8Array(nw * nh)) as T;
+  g.fill(fill);
   const dx = Math.round((nw - ow) / 2);
   const dz = Math.round((nh - oh) / 2);
   for (let j = 0; j < oh; j++) {
@@ -150,6 +255,41 @@ export function resizePaint(old: Uint8Array, ow: number, oh: number, nw: number,
     }
   }
   return g;
+}
+
+/** Resize a paint grid keeping it centred (new area filled with `fill`). */
+export function resizePaint(old: Uint8Array, ow: number, oh: number, nw: number, nh: number, fill: PaintKind = PAINT.grass): Uint8Array {
+  return resizeGrid(old, ow, oh, nw, nh, fill);
+}
+
+/** Keep a cone inside the fence (its base is 0.17 m across). */
+export function clampCone(c: ConeDef, width: number, depth: number): ConeDef {
+  const m = 0.15;
+  return {
+    x: Math.min(width / 2 - m, Math.max(-width / 2 + m, c.x)),
+    z: Math.min(depth / 2 - m, Math.max(-depth / 2 + m, c.z)),
+  };
+}
+
+/**
+ * Hash of everything that shapes the ground of a custom garden (size, paint, softness, heights, puddles,
+ * bumpiness). Saved wear is only restored onto the garden it was dug into (see Persistence).
+ */
+export function gardenSignature(def: GardenDef): number {
+  const parts = [
+    `${def.width}x${def.depth}`, def.paint, def.soft, def.heights, def.bumpiness.toFixed(3),
+    def.puddles.map((p) => [p.x, p.z, p.rx, p.rz, p.rot].map((v) => v.toFixed(3)).join(',')).join(';'),
+  ];
+  let h = 0x811c9dc5 | 0;
+  for (const s of parts) {
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    h ^= 0x7c;
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
 }
 
 function newId(): string {
@@ -175,8 +315,8 @@ export function newGardenDef(name = 'My garden', width = 24, depth = 16): Garden
     }
   }
   return {
-    version: 1, id: newId(), name, width: sz.width, depth: sz.depth, paint: encodePaint(g), puddles: [],
-    lamps: 'fence', bumpiness: 0.4, updated: Date.now(),
+    version: 1, id: newId(), name, width: sz.width, depth: sz.depth, paint: encodePaint(g), soft: '', heights: '',
+    puddles: [], cones: [], lamps: 'fence', bumpiness: 0.4, updated: Date.now(),
   };
 }
 
@@ -200,6 +340,12 @@ export function sanitizeGarden(x: unknown): GardenDef | null {
       rx, rz, rot: Number.isFinite(p.rot) ? p.rot : 0,
     });
   }
+  const cones: ConeDef[] = [];
+  for (const c of Array.isArray(o.cones) ? o.cones : []) {
+    if (cones.length >= GARDEN_LIMITS.maxCones) break;
+    if (!c || !Number.isFinite(c.x) || !Number.isFinite(c.z)) continue;
+    cones.push(clampCone(c, sz.width, sz.depth));
+  }
   return {
     version: 1,
     id: o.id,
@@ -207,7 +353,10 @@ export function sanitizeGarden(x: unknown): GardenDef | null {
     width: sz.width,
     depth: sz.depth,
     paint: typeof o.paint === 'string' ? o.paint : '',
+    soft: typeof o.soft === 'string' ? o.soft : '',
+    heights: typeof o.heights === 'string' ? o.heights : '',
     puddles: clean,
+    cones,
     lamps: o.lamps === 'none' ? 'none' : 'fence',
     bumpiness: Number.isFinite(o.bumpiness) ? Math.min(1, Math.max(0, o.bumpiness as number)) : 0.4,
     updated: Number.isFinite(o.updated) ? (o.updated as number) : Date.now(),

@@ -378,6 +378,25 @@ export class VehiclePhysics {
     bus.emit('carReset', { inPlace } as unknown as GameEvents['carReset']);
   }
 
+  /**
+   * Light dynamic props (traffic cones, world/Cones.ts) collide with the chassis themselves, between ticks: they read
+   * the chassis shapes from `spec` (hull, spheres) and `state` (pose, velocities, wheel centres) and push back through
+   * these two. 1 / effective mass of the chassis for an impulse along unit n at world point p (current pose):
+   */
+  propInvMass(nx: number, ny: number, nz: number, px: number, py: number, pz: number): number {
+    const b = this.body;
+    return b.invEffMass(nx, ny, nz, px - b.pos.x, py - b.pos.y, pz - b.pos.z);
+  }
+
+  /** Apply a world impulse j at world point p to the chassis (a prop pushing back); `state` velocities follow. */
+  applyPropImpulse(jx: number, jy: number, jz: number, px: number, py: number, pz: number): void {
+    const b = this.body;
+    if (!Number.isFinite(jx + jy + jz + px + py + pz)) return;
+    b.applyImpulse(jx, jy, jz, px - b.pos.x, py - b.pos.y, pz - b.pos.z);
+    this.state.velocity.copy(b.vel);
+    this.state.angularVelocity.copy(b.angVel);
+  }
+
   /** Test helper: set the car's speed along its heading, wheels rolling accordingly. */
   setForwardSpeed(v: number): void {
     const b = this.body;

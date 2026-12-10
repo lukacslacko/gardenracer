@@ -1,6 +1,9 @@
-// Pure paint-grid operations for the garden designer (no DOM): brush / strip stamping, fills, puddle clamping,
-// lamp spots. Grid layout as in gardenDef.ts: cell (i, j) covers x in [-width/2 + i*c, ...), z likewise, row-major.
-import { GARDEN_LIMITS, PAINT, PAINT_CELL, paintDims, type PaintKind, type PuddleDef } from '../world/gardenDef';
+// Pure paint-grid operations for the garden designer (no DOM): brush / strip stamping (surface + softness, or
+// ground height), fills, puddle clamping, lamp spots. Grid layout as in gardenDef.ts: cell (i, j) covers
+// x in [-width/2 + i*c, ...), z likewise, row-major; softness and height share it.
+import {
+  GARDEN_LIMITS, HEIGHT_LIMIT_MM, PAINT, PAINT_CELL, paintDims, SOFT_NORMAL, type PaintKind, type PuddleDef,
+} from '../world/gardenDef';
 
 export interface Grid {
   /** cells */
@@ -9,7 +12,12 @@ export interface Grid {
   /** metres */
   width: number;
   depth: number;
+  /** surface kind per cell */
   data: Uint8Array;
+  /** softness level per cell (0..SOFT_MAX) */
+  soft: Uint8Array;
+  /** ground height offset per cell (mm) */
+  height: Int16Array;
 }
 
 /** Cell rectangle, i0/j0 inclusive, i1/j1 exclusive. */
@@ -26,11 +34,21 @@ export const PUDDLE_MAX_R = 3;
 const PUDDLE_FENCE_MARGIN = 0.3;
 export const BRUSH_MIN = 0.1;
 export const BRUSH_MAX = 4;
+/** height brush radius range (m): a mound narrower than ~0.2 m is a spike the car cannot drive */
+export const HBRUSH_MIN = 0.2;
+export const HBRUSH_MAX = 4;
+/** height change of one stroke (mm) */
+export const HAMOUNT_MAX = 400;
 
-export function makeGrid(width: number, depth: number, data?: Uint8Array): Grid {
+export function makeGrid(width: number, depth: number, data?: Uint8Array, soft?: Uint8Array, height?: Int16Array): Grid {
   const { w, h } = paintDims(width, depth);
-  const d = data && data.length === w * h ? data : new Uint8Array(w * h);
-  return { w, h, width, depth, data: d };
+  const n = w * h;
+  return {
+    w, h, width, depth,
+    data: data && data.length === n ? data : new Uint8Array(n),
+    soft: soft && soft.length === n ? soft : new Uint8Array(n).fill(SOFT_NORMAL),
+    height: height && height.length === n ? height : new Int16Array(n),
+  };
 }
 
 /** Counts of each paint kind. */
@@ -42,11 +60,11 @@ export function countKinds(data: Uint8Array, out: number[] = [0, 0, 0]): number[
 
 /**
  * Paints every cell whose centre lies within `r` metres of the segment (x0,z0)-(x1,z1) (a capsule — a round brush
- * dragged along the segment, so consecutive pointer samples join without gaps). Updates `counts` if given.
- * Returns the rectangle of changed cells, or null when nothing changed.
+ * dragged along the segment, so consecutive pointer samples join without gaps) with `kind` and, if given, softness
+ * `soft`. Updates `counts` if given. Returns the rectangle of changed cells, or null when nothing changed.
  */
 export function stampCapsule(
-  g: Grid, x0: number, z0: number, x1: number, z1: number, r: number, kind: PaintKind, counts?: number[],
+  g: Grid, x0: number, z0: number, x1: number, z1: number, r: number, kind: PaintKind, counts?: number[], soft?: number,
 ): Rect | null {
   const c = PAINT_CELL;
   // cell-centre coordinates: cell i's centre is at u = i
@@ -67,6 +85,8 @@ export function stampCapsule(
   const len2 = du * du + dv * dv;
   const inv = len2 > 1e-9 ? 1 / len2 : 0;
   const data = g.data;
+  const sg = g.soft;
+  const setSoft = soft !== undefined;
   let ci0 = g.w;
   let cj0 = g.h;
   let ci1 = -1;
@@ -83,8 +103,9 @@ export function stampCapsule(
       if (eu * eu + ev * ev > R2) continue;
       const k = row + i;
       const old = data[k];
-      if (old === kind) continue;
+      if (old === kind && (!setSoft || sg[k] === soft)) continue;
       data[k] = kind;
+      if (setSoft) sg[k] = soft;
       if (counts) {
         counts[old]--;
         counts[kind]++;
@@ -96,6 +117,87 @@ export function stampCapsule(
     }
   }
   return ci1 < 0 ? null : { i0: ci0, j0: cj0, i1: ci1 + 1, j1: cj1 + 1 };
+}
+
+// ---- ground height ---------------------------------------------------------------------------------
+
+/**
+ * One height stroke: the heights before it and, per cell, the strongest brush weight it has applied so far. A
+ * stroke raises a cell by amount * weight (or flattens it by the weight) once, however often the brush passes, so
+ * a drag lays one even ridge and a click one mound.
+ */
+export interface HeightStroke {
+  base: Int16Array;
+  weight: Float32Array;
+}
+
+export function beginHeightStroke(g: Grid): HeightStroke {
+  return { base: g.height.slice(), weight: new Float32Array(g.height.length) };
+}
+
+/**
+ * Brush weight of a mound of radius r at distance d: a cosine bump, 1 in the middle, 0 at the rim (the shape of
+ * the jump in the back garden).
+ */
+export const moundProfile = (d: number, r: number): number => (d >= r ? 0 : 0.5 + 0.5 * Math.cos((Math.PI * d) / r));
+
+/**
+ * Height brush along the segment (x0,z0)-(x1,z1) with radius r: raises by `amountMm` x the mound profile of the
+ * distance to the segment (negative lowers), or with `flatten` pulls the ground back towards level by the same
+ * weight. Returns the rectangle of changed cells, or null.
+ */
+export function stampHeight(
+  g: Grid, st: HeightStroke, x0: number, z0: number, x1: number, z1: number, r: number, amountMm: number, flatten: boolean,
+): Rect | null {
+  const c = PAINT_CELL;
+  const u0 = (x0 + g.width / 2) / c - 0.5;
+  const v0 = (z0 + g.depth / 2) / c - 0.5;
+  const u1 = (x1 + g.width / 2) / c - 0.5;
+  const v1 = (z1 + g.depth / 2) / c - 0.5;
+  const R = Math.max(1, r / c);
+  const ia = Math.max(0, Math.floor(Math.min(u0, u1) - R));
+  const ib = Math.min(g.w - 1, Math.ceil(Math.max(u0, u1) + R));
+  const ja = Math.max(0, Math.floor(Math.min(v0, v1) - R));
+  const jb = Math.min(g.h - 1, Math.ceil(Math.max(v0, v1) + R));
+  if (ia > ib || ja > jb) return null;
+  const du = u1 - u0;
+  const dv = v1 - v0;
+  const len2 = du * du + dv * dv;
+  const inv = len2 > 1e-9 ? 1 / len2 : 0;
+  const H = g.height;
+  let ci0 = g.w, cj0 = g.h, ci1 = -1, cj1 = -1;
+  for (let j = ja; j <= jb; j++) {
+    const pv = j - v0;
+    for (let i = ia; i <= ib; i++) {
+      const pu = i - u0;
+      let t = (pu * du + pv * dv) * inv;
+      t = t < 0 ? 0 : t > 1 ? 1 : t;
+      const eu = pu - t * du;
+      const ev = pv - t * dv;
+      const wgt = moundProfile(Math.sqrt(eu * eu + ev * ev), R);
+      const k = j * g.w + i;
+      if (wgt <= st.weight[k]) continue;
+      st.weight[k] = wgt;
+      const b = st.base[k];
+      let nv = flatten ? Math.round(b * (1 - wgt)) : Math.round(b + amountMm * wgt);
+      nv = nv < -HEIGHT_LIMIT_MM ? -HEIGHT_LIMIT_MM : nv > HEIGHT_LIMIT_MM ? HEIGHT_LIMIT_MM : nv;
+      if (nv === H[k]) continue;
+      H[k] = nv;
+      if (i < ci0) ci0 = i;
+      if (i > ci1) ci1 = i;
+      if (j < cj0) cj0 = j;
+      if (j > cj1) cj1 = j;
+    }
+  }
+  return ci1 < 0 ? null : { i0: ci0, j0: cj0, i1: ci1 + 1, j1: cj1 + 1 };
+}
+
+/** Painted height (mm) of the cell under a world point (0 outside). */
+export function heightAtCell(g: Grid, x: number, z: number): number {
+  const i = Math.floor((x + g.width / 2) / PAINT_CELL);
+  const j = Math.floor((z + g.depth / 2) / PAINT_CELL);
+  if (i < 0 || j < 0 || i >= g.w || j >= g.h) return 0;
+  return g.height[j * g.w + i];
 }
 
 /** Paint a closed or open polyline (world metres, flat [x0, z0, x1, z1, ...]) with a round brush. */
@@ -187,6 +289,24 @@ export function insidePuddle(p: PuddleDef, x: number, z: number, grow = 1): bool
 export const puddleArea = (p: PuddleDef): number => Math.PI * p.rx * p.rz;
 
 export const MAX_PUDDLES = GARDEN_LIMITS.maxPuddles;
+
+// ---- cones -----------------------------------------------------------------------------------------
+
+export const MAX_CONES = GARDEN_LIMITS.maxCones;
+export const CONE_GAP_MIN = 0.4;
+export const CONE_GAP_MAX = 5;
+
+/** Spots for a row of cones from a to b, `gap` metres apart (at least the two ends), at most `max`. */
+export function coneRow(ax: number, az: number, bx: number, bz: number, gap: number, max: number): Array<{ x: number; z: number }> {
+  const len = Math.hypot(bx - ax, bz - az);
+  const n = Math.min(max, Math.max(2, Math.round(len / gap) + 1));
+  const out: Array<{ x: number; z: number }> = [];
+  for (let k = 0; k < n; k++) {
+    const t = n > 1 ? k / (n - 1) : 0;
+    out.push({ x: ax + (bx - ax) * t, z: az + (bz - az) * t });
+  }
+  return out;
+}
 
 // ---- lamps -----------------------------------------------------------------------------------------
 

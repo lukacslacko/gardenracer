@@ -15,7 +15,7 @@ import { WORLD } from '../core/config';
 import { bus } from '../core/events';
 import type { GateEndpoint, TrackDef } from '../core/types';
 import type { GroundSim } from '../ground/GroundSim';
-import { GARDEN_GATE, OBSTACLE_BY_ID, OBSTACLES, type Obstacle } from '../world/layout';
+import { GARDEN_GATE, MAP_OBSTACLES, OBSTACLE_BY_ID, type Obstacle } from '../world/layout';
 import { EDITOR_CSS, ICONS } from './editorStyles';
 import { GroundMap } from './GroundMap';
 import {
@@ -1205,7 +1205,7 @@ export class TrackEditor {
     const wz = toWZ(v, sy);
     let bo: Obstacle | null = null;
     let bd = 1e9;
-    for (const o of OBSTACLES) {
+    for (const o of MAP_OBSTACLES) {
       const d = obstacleSurfaceDist(o, wx, wz) - Math.max(0.08, 7 / v.scale);
       if (d < 0 && d < bd) {
         bd = d;
@@ -1214,7 +1214,7 @@ export class TrackEditor {
     }
     // tree canopies count for hover names too (but trunks/bodies win)
     if (!bo) {
-      for (const o of OBSTACLES) {
+      for (const o of MAP_OBSTACLES) {
         if (o.kind === 'tree' && Math.hypot(wx - o.x, wz - o.z) < (o.canopyRadius ?? 1) * 0.92) {
           bo = o;
           break;
@@ -1685,7 +1685,7 @@ export class TrackEditor {
     ctx.textAlign = 'center';
     ctx.textBaseline = 'top';
     ctx.lineJoin = 'round';
-    for (const o of OBSTACLES) {
+    for (const o of MAP_OBSTACLES) {
       const x = toSX(v, o.x);
       const y = toSY(v, o.z) + Math.max(8, (o.kind === 'tree' ? o.radius : o.kind === 'shed' ? (o.halfZ ?? 1) : o.radius) * v.scale + 4);
       ctx.strokeStyle = 'rgba(10,12,10,0.85)';

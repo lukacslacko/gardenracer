@@ -66,7 +66,18 @@ Below: what is still open, roughly by priority. Area names refer to the module m
   float fields per 2 cm cell; a coarser grid or Uint16 fields for big gardens would halve that.
 - Custom gardens have no trees, so night riding relies on fence lamps + headlights; the middle of a very large
   garden stays dark. A "lamp posts on a grid" option or a moon-brightness boost could help.
-- The designer cannot place jumps/mounds or obstacles yet (deliberately obstacle-free for now).
+- The designer paints softness and ground height and places traffic cones; fixed obstacles (trees, rocks, a shed)
+  still cannot be placed. Cone behaviour is calibrated by head-on hits (`Cones.tune`): play-test glancing hits, cones
+  under the car and cones on steep painted slopes.
+- Painted heights are not limited by slope: a tall mound with a small radius makes walls steeper than the soil's
+  angle of repose, which crumble once the car disturbs them (physically right, maybe surprising). The designer could
+  warn about slopes steeper than ~35°.
+- Windows: Chrome's default ANGLE/Direct3D 11 backend compiles shaders with FXC, which inlines and unrolls everything;
+  a big procedural shader can take minutes and trip the GPU watchdog ("Error creating WebGL context"). The ground
+  material generator was split per layer for this (terrainMaterials.ts); keep new bake shaders small and check them
+  with `node scripts/shot.mjs` on Windows.
+- The loose-soil material texture shows a faint seam along two tile edges: periodic cell hashing uses
+  `mod(n + g, P)`, which can round to P instead of 0 depending on how a program is compiled (terrainMaterials.ts).
 - The car setup's acceleration slider is an ESC current limit (gentle launch, same top speed); top speed is
   calibrated on flat ground (TOP_SPEED_CAL in VehiclePhysics.ts) and reads a little lower uphill / on gravel.
 

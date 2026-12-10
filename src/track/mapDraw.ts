@@ -3,7 +3,7 @@
 import { WORLD } from '../core/config';
 import { hash2 } from '../core/math';
 import type { Gate } from '../core/types';
-import { GARDEN_GATE, OBSTACLES, type Obstacle } from '../world/layout';
+import { GARDEN_GATE, MAP_OBSTACLES, OBSTACLES, type Obstacle } from '../world/layout';
 import type { GateOpening } from './trackGeom';
 
 export interface MapView {
@@ -185,7 +185,7 @@ export function drawObstacles(ctx: Ctx, v: MapView): void {
   // shadows first
   ctx.save();
   ctx.fillStyle = 'rgba(10,20,8,0.16)';
-  for (const o of OBSTACLES) {
+  for (const o of MAP_OBSTACLES) {
     const cx = toSX(v, o.x);
     const cy = toSY(v, o.z);
     if (o.kind === 'tree') {
@@ -214,11 +214,13 @@ export function drawObstacles(ctx: Ctx, v: MapView): void {
   }
   ctx.restore();
 
-  for (const o of OBSTACLES) {
+  for (const o of MAP_OBSTACLES) {
     const cx = toSX(v, o.x);
     const cy = toSY(v, o.z);
     const r = o.radius * S;
-    if (o.kind === 'bush') {
+    if (o.kind === 'cone') {
+      drawConeTop(ctx, cx, cy, S, o.rotY ?? 0);
+    } else if (o.kind === 'bush') {
       const g = ctx.createRadialGradient(cx - r * 0.35, cy - r * 0.4, r * 0.1, cx, cy, r * 1.05);
       g.addColorStop(0, '#6f9a49');
       g.addColorStop(0.6, '#3f6b2c');
@@ -390,6 +392,31 @@ export function drawObstacles(ctx: Ctx, v: MapView): void {
 
 function lerp2(a: [number, number], b: [number, number], t: number): [number, number] {
   return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+}
+
+/** A traffic cone seen from above (at its home spot): square dark base, orange body, white collar. */
+export function drawConeTop(ctx: Ctx, cx: number, cy: number, S: number, rot: number): void {
+  const b = Math.max(4.5, 0.085 * S);
+  const r = Math.max(3.6, 0.066 * S);
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate(rot);
+  ctx.fillStyle = '#1f1f1e';
+  ctx.fillRect(-b, -b, b * 2, b * 2);
+  ctx.restore();
+  ctx.beginPath();
+  ctx.arc(cx, cy, r, 0, Math.PI * 2);
+  ctx.fillStyle = '#f05a14';
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(cx, cy, r * 0.58, 0, Math.PI * 2);
+  ctx.strokeStyle = '#f4f1e8';
+  ctx.lineWidth = Math.max(1, r * 0.22);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(cx, cy, Math.max(0.8, r * 0.16), 0, Math.PI * 2);
+  ctx.fillStyle = '#ff8a4a';
+  ctx.fill();
 }
 
 /** Ring around an obstacle body (hover / snap / anchor highlight). */

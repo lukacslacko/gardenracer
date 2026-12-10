@@ -158,6 +158,15 @@ export const DESIGNER_CSS = /* css */ `
 .gd-opts .gd-val { font-variant-numeric: tabular-nums; color: var(--gd-text); font-weight: 650; min-width: 46px; }
 .gd-opts .gd-range { width: 150px; }
 .gd-opts .gd-btn { border: 1px solid var(--gd-line-2); background: rgba(255,255,255,0.04); height: 28px; }
+.gd-opts .gd-seg { display: inline-grid; grid-template-columns: auto auto; padding: 2px; gap: 2px; }
+.gd-opts .gd-seg button { height: 24px; padding: 0 8px; font-size: 11.5px; }
+.gd-opts .gd-range.soft { width: 120px; }
+.gd-opts.h .gd-range { width: 104px; }
+.gd-opts.h { gap: 8px; }
+.gd-opts .gd-word { color: var(--gd-text); font-weight: 650; min-width: 74px; }
+.gd-opts .gd-pill { height: 24px; }
+.gd-opts .gd-range:disabled { opacity: 0.35; }
+.gd-sw.cone { border-radius: 3px; background: linear-gradient(#f05a14 0 40%, #f4f1e8 40% 58%, #f05a14 58%); }
 .gd-vbar { position: absolute; right: 12px; bottom: 14px; display: flex; flex-direction: column; gap: 2px; padding: 4px; border-radius: 11px; background: rgba(16,20,18,0.92); border: 1px solid var(--gd-line-2); box-shadow: 0 6px 24px rgba(0,0,0,0.35); }
 .gd-vbar .gd-btn { border-color: transparent; background: transparent; }
 .gd-vbar .gd-btn:hover { background: rgba(255,255,255,0.09); }
@@ -333,5 +342,10 @@ export const ICONS = {
   lamp: svg('<path d="M12 21V10"/><path d="M8 21h8"/><path d="M8.5 10h7l-1.2-4.5h-4.6z"/><path d="M12 3v1"/>', 15),
   noLamp: svg('<path d="M12 21v-8"/><path d="M8 21h8"/><path d="M8.5 10h7l-1.2-4.5h-4.6z"/><path d="M4 4l16 16"/>', 15),
   check: svg('<path d="M5 12.5l4.5 4.5L19 7.5"/>', 13),
+  /** a mound with a slope arrow */
+  height: svg('<path d="M2.5 19.5c3.2 0 4.6-8 9.5-8s6.3 8 9.5 8"/><path d="M12 3.5v5M9.8 5.7L12 3.5l2.2 2.2"/>'),
+  /** traffic cone */
+  cone: svg('<path d="M4 20.5h16"/><path d="M6.5 20.5L10.6 4h2.8l4.1 16.5"/><path d="M8.6 12.5h6.8M7.5 16.5h9"/>'),
+  flatten: svg('<path d="M3 17h18"/><path d="M5.5 13.5c2-3 4-4.5 6.5-4.5s4.5 1.5 6.5 4.5" stroke-dasharray="2.2 2.4"/><path d="M12 5v4.5M10 7.5l2 2 2-2"/>'),
   dot: '<span class="gd-dot"></span>',
 };

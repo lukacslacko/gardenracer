@@ -26,6 +26,7 @@ import { settings, settingsMeta } from '../ui/settings';
 import { CarModel } from '../vehicle/CarModel';
 import { VehiclePhysics } from '../vehicle/VehiclePhysics';
 import { DEFAULT_SPEC } from '../vehicle/VehicleSpec';
+import { Cones } from '../world/Cones';
 import { Garden } from '../world/Garden';
 import { PUDDLES, SPAWN } from '../world/layout';
 import { Autopilot } from './Autopilot';
@@ -75,6 +76,8 @@ export class Game {
   car!: CarModel;
   ghost!: CarModel;
   particles!: Particles;
+  /** traffic cones of a custom garden (knocked about by the car; none in the back garden) */
+  cones!: Cones;
   cameraRig!: CameraRig;
   input!: Input;
   hud!: Hud;
@@ -184,6 +187,7 @@ export class Game {
     this.ghost.root.visible = false;
     scene.add(this.ghost.root);
 
+    this.cones = new Cones(scene, this.ground, this.physics);
     this.particles = new Particles(scene, this.ground, q);
     this.ground.onEjecta = (e) => this.particles.spawn(e);
     this.particles.vehicle = this.physics.state;
@@ -318,6 +322,7 @@ export class Game {
       const ctl = this.autopilot.mode !== 'off' ? this.autopilot.drive(this.physics.state, this.apControl, TICK_DT) : this.input.control;
       this.physics.step(TICK_DT, ctl);
     }
+    this.cones.step(TICK_DT);
     this.ground.tick(TICK_DT);
     this.lapTimer.tick(TICK_DT, this.physics.prevPosition, this.physics.state.position, this.physics.state.quaternion);
     this.time += TICK_DT;
@@ -404,6 +409,7 @@ export class Game {
     this.particles.update(pdt, cam, night);
     this.groundTex.sync();
     this.car.update(pdt, rs, night);
+    this.cones.update(frozen ? 1 : this.acc / TICK_DT);
     const gp = this.lapTimer.ghostPose(frozen ? 1 : this.acc / TICK_DT);
     this.ghost.root.visible = !!gp;
     if (gp) {
@@ -928,6 +934,7 @@ export class Game {
       geometries: info.memory.geometries,
       programs: info.programs?.length ?? 0,
       particles: this.particles.count,
+      cones: { count: this.cones.n, awake: this.cones.awakeCount },
       time: Math.round(this.time * 100) / 100,
       pos: [s.position.x, s.position.y, s.position.z].map((v) => Math.round(v * 1000) / 1000),
       speed: Math.round(s.forwardSpeed * 100) / 100,

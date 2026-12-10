@@ -9,23 +9,46 @@
 import { WORLD } from '../core/config';
 import { clamp, distToSegment, fbm2, noise2, saturate, smoothstep } from '../core/math';
 import type { ObstacleKind, TrackDef } from '../core/types';
-import { activeGarden, decodePaint, fenceLampSpots, PAINT, PAINT_CELL, paintDims, type GardenDef } from './gardenDef';
+import {
+  activeGarden, decodeHeights, decodePaint, decodeSoft, fenceLampSpots, gardenSignature, PAINT, PAINT_CELL, paintDims,
+  SOFT_MAX, type GardenDef,
+} from './gardenDef';
+import {
+  dirtCompaction, dirtLooseFactor, dirtWetness, gravelCompaction, gravelDepth, gravelLooseFactor, gravelWetness,
+  lawnCompaction, lawnDensity, lawnWetness,
+} from './softness';
 
 // ---- which garden ------------------------------------------------------------------------------------------
 // The authored back garden below, or a player-made custom garden (gardenDef.ts; chosen by main.ts before this
-// module loads, together with the world size). Custom gardens are obstacle-free: a fenced, painted rectangle with
-// optional puddles and optional lamp posts along the fence.
+// module loads, together with the world size). Custom gardens have no fixed obstacles: a fenced, painted rectangle
+// (surfaces with their softness, painted ground height) with optional puddles, optional lamp posts along the fence
+// and traffic cones (light dynamic props, see CONES).
 const CUSTOM: GardenDef | null = activeGarden();
 export const IS_CUSTOM_GARDEN = CUSTOM !== null;
 export const GARDEN_ID = CUSTOM ? CUSTOM.id : 'default';
 export const GARDEN_NAME = CUSTOM ? CUSTOM.name : 'Back garden';
+/**
+ * Changes whenever the shape of a custom garden's ground changes (paint, softness, heights, puddles, size,
+ * bumpiness); 0 for the authored garden. Persistence mixes it into its layout fingerprint, so wear dug into an
+ * earlier version of a garden is never restored onto an edited one.
+ */
+export const LAYOUT_SIGNATURE = CUSTOM ? gardenSignature(CUSTOM) : 0;
 /** an area that is nowhere (custom gardens have no flower bed, veg patch, patio, jump...) */
 const NOWHERE = { x0: 1e5, x1: 1e5, z0: 1e5, z1: 1e5 };
-// paint grid of the custom garden (declared up here: PUDDLES evaluates the terrain at load)
+// paint, softness and height grids of the custom garden (declared up here: PUDDLES evaluates the terrain at load)
 const PAINT_DIMS = CUSTOM ? paintDims(CUSTOM.width, CUSTOM.depth) : { w: 1, h: 1 };
 const PAINT_GRID: Uint8Array = CUSTOM ? decodePaint(CUSTOM.paint, PAINT_DIMS.w * PAINT_DIMS.h) : new Uint8Array(1);
+const SOFT_GRID: Uint8Array = CUSTOM ? decodeSoft(CUSTOM.soft, PAINT_DIMS.w * PAINT_DIMS.h) : new Uint8Array(1);
+const HEIGHT_GRID: Int16Array = CUSTOM ? decodeHeights(CUSTOM.heights, PAINT_DIMS.w * PAINT_DIMS.h) : new Int16Array(1);
+/** 8 x 8-cell blocks that have painted height within 2 cells (the bicubic footprint): everywhere else it is 0 */
+const HB = 8;
+const HB_W = Math.ceil(PAINT_DIMS.w / HB);
+const HEIGHT_BLOCKS = buildHeightBlocks();
 const BUMP = CUSTOM ? CUSTOM.bumpiness : 0;
-const _w = { grass: 0, dirt: 0, gravel: 0 };
+const _w = { grass: 0, dirt: 0, gravel: 0, soft: 0 };
+/** Catmull-Rom weight scratch of paintedHeight */
+const _cwx = new Float64Array(4);
+const _cwz = new Float64Array(4);
 
 
 export interface Obstacle {
@@ -133,9 +156,39 @@ function fenceLamps(def: GardenDef): Obstacle[] {
   }));
 }
 
+/** Fixed obstacles: the car, particles and cameras collide with these. */
 export const OBSTACLES: Obstacle[] = CUSTOM ? fenceLamps(CUSTOM) : AUTHORED_OBSTACLES;
 
-export const OBSTACLE_BY_ID: ReadonlyMap<string, Obstacle> = new Map(OBSTACLES.map((o) => [o.id, o]));
+/** A traffic cone's home: where it stands upright (it can be knocked over; see world/Cones.ts). */
+export interface ConeSpot {
+  id: string;
+  name: string;
+  x: number;
+  z: number;
+  /** yaw of its square base (rad) */
+  rot: number;
+}
+
+/** Traffic cones of a custom garden (none in the authored garden). */
+export const CONES: ConeSpot[] = (CUSTOM?.cones ?? []).map((c, i) => ({
+  id: `cone-${i + 1}`, name: `Cone ${i + 1}`, x: c.x, z: c.z,
+  // each cone a little turned, the same every time
+  rot: (((Math.sin((i + 1) * 12.9898) * 43758.5453) % 1) + 1) % 1 * (Math.PI / 2),
+}));
+
+/**
+ * The cones as obstacles at their home spots, for the track planner (gate anchors, map) only: they move, so physics,
+ * particles and cameras do not treat them as fixed obstacles.
+ */
+export const CONE_OBSTACLES: Obstacle[] = CONES.map((c, i) => ({
+  id: c.id, kind: 'cone' as const, name: c.name, x: c.x, z: c.z, shape: 'cylinder' as const, radius: 0.09, height: 0.28,
+  rotY: c.rot, variant: i,
+}));
+
+/** Everything the track planner shows and snaps gates to: the fixed obstacles and the cones. */
+export const MAP_OBSTACLES: Obstacle[] = [...OBSTACLES, ...CONE_OBSTACLES];
+
+export const OBSTACLE_BY_ID: ReadonlyMap<string, Obstacle> = new Map(MAP_OBSTACLES.map((o) => [o.id, o]));
 
 const FENCE_H = 1.6;
 const FENCE_T = 0.05;
@@ -347,7 +400,10 @@ export const DEFAULT_TRACK: TrackDef = {
 // ---- custom gardens: painted surfaces, gentle undulation, puddle dips ------------------------------------------
 
 
-/** Bilinear one-hot weights of the paint around (x, z), with a little edge noise so borders look natural. */
+/**
+ * Bilinear one-hot weights of the paint around (x, z), with a little edge noise so borders look natural, and the
+ * bilinear softness there (0..1).
+ */
 function paintWeights(x: number, z: number): typeof _w {
   const n = 0.07 * fbm2(x * 2.1, z * 2.1, 2, 5);
   const W = PAINT_DIMS.w, H = PAINT_DIMS.h;
@@ -358,17 +414,71 @@ function paintWeights(x: number, z: number): typeof _w {
   const i = Math.floor(fx), j = Math.floor(fz);
   const tx = fx - i, tz = fz - j;
   const i1 = Math.min(W - 1, i + 1), j1 = Math.min(H - 1, j + 1);
-  _w.grass = _w.dirt = _w.gravel = 0;
-  const add = (v: number, wt: number) => {
+  _w.grass = _w.dirt = _w.gravel = _w.soft = 0;
+  const add = (k: number, wt: number) => {
+    const v = PAINT_GRID[k];
     if (v === PAINT.dirt) _w.dirt += wt;
     else if (v === PAINT.gravel) _w.gravel += wt;
     else _w.grass += wt;
+    _w.soft += SOFT_GRID[k] * wt;
   };
-  add(PAINT_GRID[j * W + i], (1 - tx) * (1 - tz));
-  add(PAINT_GRID[j * W + i1], tx * (1 - tz));
-  add(PAINT_GRID[j1 * W + i], (1 - tx) * tz);
-  add(PAINT_GRID[j1 * W + i1], tx * tz);
+  add(j * W + i, (1 - tx) * (1 - tz));
+  add(j * W + i1, tx * (1 - tz));
+  add(j1 * W + i, (1 - tx) * tz);
+  add(j1 * W + i1, tx * tz);
+  _w.soft /= SOFT_MAX;
   return _w;
+}
+
+function buildHeightBlocks(): Uint8Array {
+  const W = PAINT_DIMS.w, H = PAINT_DIMS.h;
+  const blocks = new Uint8Array(HB_W * Math.ceil(H / HB));
+  if (!CUSTOM?.heights) return blocks;
+  for (let j = 0; j < H; j++) {
+    for (let i = 0; i < W; i++) {
+      if (HEIGHT_GRID[j * W + i] === 0) continue;
+      const bi0 = Math.max(0, i - 2) >> 3, bi1 = Math.min(W - 1, i + 2) >> 3;
+      const bj0 = Math.max(0, j - 2) >> 3, bj1 = Math.min(H - 1, j + 2) >> 3;
+      for (let bj = bj0; bj <= bj1; bj++) for (let bi = bi0; bi <= bi1; bi++) blocks[bj * HB_W + bi] = 1;
+    }
+  }
+  return blocks;
+}
+
+/** Catmull-Rom weights for fraction t. */
+function catmullRom(t: number, w: Float64Array): void {
+  const t2 = t * t, t3 = t2 * t;
+  w[0] = 0.5 * (-t3 + 2 * t2 - t);
+  w[1] = 0.5 * (3 * t3 - 5 * t2 + 2);
+  w[2] = 0.5 * (-3 * t3 + 4 * t2 + t);
+  w[3] = 0.5 * (t3 - t2);
+}
+
+/** Painted ground height (m) at (x, z): bicubic (Catmull-Rom) through the mm grid, so mounds stay smooth to drive. */
+function paintedHeight(x: number, z: number): number {
+  const W = PAINT_DIMS.w, H = PAINT_DIMS.h;
+  const fx = (x - WORLD.minX) / PAINT_CELL - 0.5;
+  const fz = (z - WORLD.minZ) / PAINT_CELL - 0.5;
+  const i = Math.floor(fx), j = Math.floor(fz);
+  const ci = i < 0 ? 0 : i >= W ? W - 1 : i;
+  const cj = j < 0 ? 0 : j >= H ? H - 1 : j;
+  if (!HEIGHT_BLOCKS[(cj >> 3) * HB_W + (ci >> 3)]) return 0;
+  catmullRom(fx - i, _cwx);
+  catmullRom(fz - j, _cwz);
+  let sum = 0;
+  for (let b = 0; b < 4; b++) {
+    let jj = j - 1 + b;
+    jj = jj < 0 ? 0 : jj >= H ? H - 1 : jj;
+    const row = jj * W;
+    let r = 0;
+    for (let a = 0; a < 4; a++) {
+      let ii = i - 1 + a;
+      ii = ii < 0 ? 0 : ii >= W ? W - 1 : ii;
+      r += _cwx[a] * HEIGHT_GRID[row + ii];
+    }
+    sum += _cwz[b] * r;
+  }
+  return sum * 0.001;
 }
 
 function customBaseNoPuddle(x: number, z: number): number {
@@ -379,6 +489,8 @@ function customBaseNoPuddle(x: number, z: number): number {
   h -= 0.02 * smoothstep(0.2, 0.8, paintWeights(x, z).dirt);
   const edge = Math.min(x - WORLD.minX, WORLD.maxX - x, z - WORLD.minZ, WORLD.maxZ - z);
   h += 0.04 * (1 - smoothstep(0, 0.6, edge));
+  // painted mounds, ridges and hollows (the outside ground blends from the fence-line height, so no seam)
+  h += paintedHeight(x, z);
   return h;
 }
 
@@ -395,8 +507,11 @@ function customPuddleDip(x: number, z: number): number {
   return d;
 }
 
-function customWetnessAt(x: number, z: number): number {
-  let w = 0.12 + 0.05 * noise2(x * 0.7, z * 0.7, 31);
+/** `pw`: paintWeights(x, z) when the caller has them already (saves the edge-noise evaluation). */
+function customWetnessAt(x: number, z: number, pw: typeof _w = paintWeights(x, z)): number {
+  // painted softness sets the soil moisture of each surface (0.12 everywhere at normal softness)
+  const s = pw.soft;
+  let w = pw.grass * lawnWetness(s) + pw.dirt * dirtWetness(s) + pw.gravel * gravelWetness(s) + 0.05 * noise2(x * 0.7, z * 0.7, 31);
   for (const p of CUSTOM!.puddles) w = Math.max(w, 1 - smoothstep(0.6, 1.6, ellipseR(x, z, p.x, p.z, p.rx, p.rz, p.rot)));
   return saturate(w);
 }
@@ -404,18 +519,23 @@ function customWetnessAt(x: number, z: number): number {
 function customSurfaceAt(x: number, z: number, out: SurfaceInit): SurfaceInit {
   const fine = noise2(x * 6.0, z * 6.0, 9);
   const pw = paintWeights(x, z);
+  // painted softness (see softness.ts; normal softness gives exactly the composition used before it existed)
+  const s = pw.soft;
+  const lawn = smoothstep(0.15, 0.85, pw.grass);
+  const bare = smoothstep(0.15, 0.85, pw.dirt);
   const gravel = smoothstep(0.15, 0.85, pw.gravel);
+  const looseK = pw.grass + pw.dirt * dirtLooseFactor(s) + pw.gravel * gravelLooseFactor(s);
   // puddle beds are bare, wet soil
   let pud = 0;
   for (const p of CUSTOM!.puddles) pud = Math.max(pud, 1 - smoothstep(0.85, 1.15, ellipseR(x, z, p.x, p.z, p.rx, p.rz, p.rot)));
   // a thin worn strip along the fence, like in any real lawn
   const edge = Math.min(x - WORLD.minX, WORLD.maxX - x, z - WORLD.minZ, WORLD.maxZ - z);
   const fenceBare = (1 - smoothstep(0.05, 0.3, edge)) * 0.6;
-  const dirt = Math.max(smoothstep(0.15, 0.85, pw.dirt), pud, fenceBare);
-  out.gravel = 0.035 * gravel * (1 - pud) * (0.85 + 0.15 * fine);
-  out.grass = saturate((1 - dirt) * (1 - gravel) * (0.92 + 0.08 * fine));
-  out.loose = clamp(0.003 + 0.002 * (0.5 + 0.5 * fine), 0, 0.03) * (1 - out.grass);
-  out.compaction = saturate(0.5 * smoothstep(0.15, 0.85, pw.dirt) + 0.6 * gravel);
-  out.wetness = customWetnessAt(x, z);
+  const dirt = Math.max(bare, pud, fenceBare);
+  out.gravel = gravelDepth(s) * gravel * (1 - pud) * (0.85 + 0.15 * fine);
+  out.grass = saturate((1 - dirt) * (1 - gravel) * (0.92 + 0.08 * fine) * lawnDensity(s));
+  out.loose = clamp((0.003 + 0.002 * (0.5 + 0.5 * fine)) * looseK, 0, 0.03) * (1 - out.grass);
+  out.compaction = saturate(dirtCompaction(s) * bare + gravelCompaction(s) * gravel + lawnCompaction(s) * lawn);
+  out.wetness = customWetnessAt(x, z, pw);
   return out;
 }

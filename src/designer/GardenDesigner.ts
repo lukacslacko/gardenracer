@@ -1,59 +1,83 @@
-// Garden designer: a full-screen overlay to create obstacle-free custom gardens — pick a size, paint lawn / dirt /
-// gravel, place puddles, choose lamps and bumpiness — stored through GardenStore (src/world/gardenDef.ts).
+// Garden designer: a full-screen overlay to create custom gardens — pick a size, paint lawn / dirt / gravel (each
+// with its softness: how easily it ruts), paint ground height (mounds, jumps, ridges, hollows), place puddles and
+// traffic cones, choose lamps and bumpiness — stored through GardenStore (src/world/gardenDef.ts).
 //
-// Independence: this module (and everything under src/designer/) imports only gardenDef.ts plus DOM / canvas code —
-// never three.js or src/world/layout.ts — because the game's layout is built from the garden chosen at page load.
+// Independence: this module (and everything under src/designer/) imports only gardenDef.ts / softness.ts plus DOM /
+// canvas code — never three.js or src/world/layout.ts — because the game's layout is built from the garden chosen
+// at page load.
 //
 // Keys while open (window capture phase, so the game underneath never sees them): 1 / 2 / 3 lawn / dirt / gravel ·
-// B brush · L line · P puddles · F fill the garden · [ ] brush size · G grid · 0 fit · + / - zoom ·
-// Ctrl/Cmd+Z undo · Shift+Ctrl/Cmd+Z or Ctrl+Y redo · Del delete puddle · arrows nudge puddle · N new garden ·
-// Esc cancel / deselect / close. Mouse: drag to paint (Shift-click = straight line from the last stroke),
-// Space-drag / right-drag / middle-drag pan, wheel zoom.
+// 4 ground height · B brush · L line · P puddles · C cones · F fill the garden (height: flatten it) · [ ] brush size ·
+// G grid · 0 fit · + / - zoom · Ctrl/Cmd+Z undo · Shift+Ctrl/Cmd+Z or Ctrl+Y redo · Del delete the selected puddle /
+// cone · arrows nudge it · N new garden · Esc cancel / deselect / close. Mouse: drag to paint (Shift-click = straight
+// line from the last stroke; height: Alt inverts raise / lower), cones: click to place, drag for a row, drag a cone to
+// move it; Space-drag / right-drag / middle-drag pan, wheel zoom.
 // Edits autosave (debounced) to GardenStore; "Play" saves, sets GardenStore.activeId and calls onPlay(id).
 import {
-  clampSize, decodePaint, DEFAULT_GARDEN_ID, encodePaint, GARDEN_LIMITS, GardenStore, PAINT, resizePaint,
+  clampCone, clampSize, decodeHeights, decodePaint, decodeSoft, DEFAULT_GARDEN_ID, encodeHeights, encodePaint,
+  encodeSoft, GARDEN_LIMITS, GardenStore, PAINT, resizeGrid, resizePaint, SOFT_MAX, SOFT_NORMAL, type ConeDef,
   type GardenDef, type PaintKind, type PuddleDef,
 } from '../world/gardenDef';
+import { softnessBlurb, softnessWord } from '../world/softness';
 import { BACK_GARDEN_INFO, backGardenSvg } from './builtinPreview';
 import {
-  badge, drawBoardShadow, drawBrushCursor, drawFence, drawGrid, drawLamps, drawLegend, drawPuddle, drawPuddleDraft,
-  drawPuddleSelection, drawStripPreview, puddleHandles, toSX, toSY, toWX, toWZ, type PuddleHandle,
+  badge, conePickRadius, drawBoardShadow, drawBrushCursor, drawConeDraft, drawCones, drawFence, drawGrid,
+  drawHeightCursor, drawLamps, drawLegend, drawPuddle, drawPuddleDraft, drawPuddleSelection, drawStripPreview,
+  puddleHandles, toSX, toSY, toWX, toWZ, type PuddleHandle,
 } from './designerDraw';
 import { DESIGNER_CSS, ICONS } from './designerStyles';
 import {
-  BRUSH_MAX, BRUSH_MIN, clampPuddle, fenceLampSpots, insidePuddle, makeGrid, MAX_PUDDLES, puddleArea, PUDDLE_MAX_R,
-  PUDDLE_MIN_R, type Grid,
+  BRUSH_MAX, BRUSH_MIN, clampPuddle, CONE_GAP_MAX, CONE_GAP_MIN, coneRow, fenceLampSpots, HAMOUNT_MAX, HBRUSH_MAX,
+  HBRUSH_MIN, heightAtCell, insidePuddle, makeGrid, MAX_CONES, MAX_PUDDLES, puddleArea, PUDDLE_MAX_R, PUDDLE_MIN_R,
+  type Grid, type HeightStroke,
 } from './paintOps';
 import { PaintLayer, type BoardView } from './PaintLayer';
 import { renderThumb, SURFACE_CSS, SURFACE_NAMES } from './surfaces';
 import { TEMPLATE_BY_ID, TEMPLATES } from './templates';
 
-type Tool = 'brush' | 'line' | 'puddle';
+type Tool = 'brush' | 'line' | 'puddle' | 'cone';
+/** what the brush / line tools paint: a surface (0 lawn, 1 dirt, 2 gravel) or the ground height */
+const HEIGHT = 3;
+type Channel = PaintKind | typeof HEIGHT;
+type HeightMode = 'raise' | 'flatten';
 
 /** Everything undo / redo restores. */
 interface Snap {
   width: number;
   depth: number;
   paint: string;
+  soft: string;
+  heights: string;
   puddles: PuddleDef[];
+  cones: ConeDef[];
   lamps: 'none' | 'fence';
   bumpiness: number;
 }
 
 type Drag =
   | { kind: 'pan'; id: number; sx: number; sy: number; cx: number; cz: number }
-  | { kind: 'paint'; id: number; x: number; z: number; before: Snap; changed: boolean }
-  | { kind: 'line'; id: number; ax: number; az: number; bx: number; bz: number }
+  | { kind: 'paint'; id: number; x: number; z: number; before: Snap; changed: boolean; hs: HeightStroke | null; amount: number }
+  | { kind: 'line'; id: number; ax: number; az: number; bx: number; bz: number; amount: number }
   | { kind: 'pnew'; id: number; ax: number; az: number; bx: number; bz: number; before: Snap }
   | { kind: 'pmove'; id: number; index: number; ox: number; oz: number; before: Snap; moved: boolean }
-  | { kind: 'phandle'; id: number; index: number; handle: PuddleHandle; before: Snap; moved: boolean };
+  | { kind: 'phandle'; id: number; index: number; handle: PuddleHandle; before: Snap; moved: boolean }
+  | { kind: 'cnew'; id: number; ax: number; az: number; bx: number; bz: number; sx: number; sy: number; row: boolean }
+  | { kind: 'cmove'; id: number; index: number; ox: number; oz: number; before: Snap; moved: boolean };
 
 interface Prefs {
-  surface: PaintKind;
+  surface: Channel;
   tool: Tool;
   brush: number;
   grid: boolean;
   lastId: string | null;
+  /** softness per surface (lawn, dirt, gravel), 0..SOFT_MAX */
+  soft: number[];
+  /** height brush: change per stroke (mm, + raises), mode and radius (m) */
+  hAmount: number;
+  hMode: HeightMode;
+  hBrush: number;
+  /** distance between the cones of a row (m) */
+  coneGap: number;
 }
 
 const PREFS_KEY = 'gardenracer.designer.ui.v1';
@@ -62,7 +86,16 @@ const SAVE_DELAY_MS = 500;
 const DEFAULT_AREA = BACK_GARDEN_INFO.width * BACK_GARDEN_INFO.depth;
 const BIG_AREA = 1000;
 const SIZE_PRESETS: Array<[number, number, string]> = [[16, 12, 'Small'], [28, 20, 'Back garden'], [40, 30, 'Big'], [50, 40, 'Huge']];
-const SURFACE_KEYS: Record<string, PaintKind> = { Digit1: PAINT.grass, Digit2: PAINT.dirt, Digit3: PAINT.gravel, Numpad1: PAINT.grass, Numpad2: PAINT.dirt, Numpad3: PAINT.gravel };
+const SURFACE_KEYS: Record<string, Channel> = {
+  Digit1: PAINT.grass, Digit2: PAINT.dirt, Digit3: PAINT.gravel, Digit4: HEIGHT,
+  Numpad1: PAINT.grass, Numpad2: PAINT.dirt, Numpad3: PAINT.gravel, Numpad4: HEIGHT,
+};
+/** height brush presets: name, radius (m), change (mm) */
+const HEIGHT_PRESETS: Array<[string, string, number, number]> = [
+  ['jump', 'Jump', 1.1, 280],
+  ['bump', 'Bump', 0.35, 80],
+  ['hollow', 'Hollow', 1.0, -150],
+];
 const SURFACE_CLASS = ['lawn', 'dirt', 'gravel'];
 /** modifier key name for labels (Cmd on Apple keyboards; both Ctrl and Cmd work everywhere) */
 const MOD = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl';
@@ -71,25 +104,42 @@ const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&
 const fmtM = (n: number) => (Number.isInteger(n) ? `${n}` : n.toFixed(1));
 const fmtArea = (a: number) => `${Math.round(a).toLocaleString('en-US')} m²`;
 const brushLabel = (r: number) => `${r < 1 ? r.toFixed(2) : r.toFixed(1)} m`;
+/** signed height in cm: "+28 cm", "−15 cm" */
+const cmLabel = (mm: number) => `${mm > 0 ? '+' : mm < 0 ? '−' : ''}${Math.abs(mm / 10).toFixed(Math.abs(mm) % 10 ? 1 : 0)} cm`;
+const copyCone = (c: ConeDef): ConeDef => ({ x: c.x, z: c.z });
 /** brush slider position 0..1000 <-> radius (logarithmic: fine control of small brushes) */
 const brushToSlider = (r: number) => Math.round((Math.log(r / BRUSH_MIN) / Math.log(BRUSH_MAX / BRUSH_MIN)) * 1000);
 const sliderToBrush = (s: number) => roundBrush(BRUSH_MIN * Math.pow(BRUSH_MAX / BRUSH_MIN, s / 1000));
+const hBrushToSlider = (r: number) => Math.round((Math.log(r / HBRUSH_MIN) / Math.log(HBRUSH_MAX / HBRUSH_MIN)) * 1000);
+const sliderToHBrush = (s: number) => roundHBrush(HBRUSH_MIN * Math.pow(HBRUSH_MAX / HBRUSH_MIN, s / 1000));
 function roundBrush(r: number): number {
   const q = r < 1 ? 0.05 : 0.1;
   return Number(Math.min(BRUSH_MAX, Math.max(BRUSH_MIN, Math.round(r / q) * q)).toFixed(2));
 }
 const copyPuddle = (p: PuddleDef): PuddleDef => ({ x: p.x, z: p.z, rx: p.rx, rz: p.rz, rot: p.rot });
 
+function roundHBrush(r: number): number {
+  return Number(Math.min(HBRUSH_MAX, Math.max(HBRUSH_MIN, Math.round(r / 0.05) * 0.05)).toFixed(2));
+}
+
 function loadPrefs(): Prefs {
-  const d: Prefs = { surface: PAINT.dirt, tool: 'brush', brush: 0.6, grid: true, lastId: null };
+  const d: Prefs = {
+    surface: PAINT.dirt, tool: 'brush', brush: 0.6, grid: true, lastId: null, soft: [SOFT_NORMAL, SOFT_NORMAL, SOFT_NORMAL],
+    hAmount: 280, hMode: 'raise', hBrush: 1.1, coneGap: 1.5,
+  };
   try {
     const o = JSON.parse(localStorage.getItem(PREFS_KEY) ?? 'null') as Partial<Prefs> | null;
     if (!o || typeof o !== 'object') return d;
-    if (o.surface === 0 || o.surface === 1 || o.surface === 2) d.surface = o.surface;
-    if (o.tool === 'brush' || o.tool === 'line' || o.tool === 'puddle') d.tool = o.tool;
+    if (o.surface === 0 || o.surface === 1 || o.surface === 2 || o.surface === HEIGHT) d.surface = o.surface;
+    if (o.tool === 'brush' || o.tool === 'line' || o.tool === 'puddle' || o.tool === 'cone') d.tool = o.tool;
     if (Number.isFinite(o.brush)) d.brush = roundBrush(o.brush as number);
     if (typeof o.grid === 'boolean') d.grid = o.grid;
     if (typeof o.lastId === 'string') d.lastId = o.lastId;
+    if (Array.isArray(o.soft) && o.soft.length === 3 && o.soft.every((v) => Number.isInteger(v) && v >= 0 && v <= SOFT_MAX)) d.soft = o.soft.slice();
+    if (Number.isFinite(o.hAmount)) d.hAmount = Math.max(-HAMOUNT_MAX, Math.min(HAMOUNT_MAX, Math.round((o.hAmount as number) / 10) * 10));
+    if (o.hMode === 'raise' || o.hMode === 'flatten') d.hMode = o.hMode;
+    if (Number.isFinite(o.hBrush)) d.hBrush = roundHBrush(o.hBrush as number);
+    if (Number.isFinite(o.coneGap)) d.coneGap = Math.max(CONE_GAP_MIN, Math.min(CONE_GAP_MAX, o.coneGap as number));
   } catch {
     /* storage blocked: defaults */
   }
@@ -133,6 +183,8 @@ export class GardenDesigner {
   private readonly sizeNum: Record<'w' | 'd', HTMLInputElement> = {} as Record<'w' | 'd', HTMLInputElement>;
   private bumpRange!: HTMLInputElement;
   private brushRange: HTMLInputElement | null = null;
+  /** which options bar is built (they are rebuilt only when the tool / surface kind changes) */
+  private optsMode = '';
 
   // garden being edited (working copy; GardenStore holds the saved version). null = the built-in garden.
   private def: GardenDef | null = null;
@@ -145,12 +197,15 @@ export class GardenDesigner {
 
   // tools
   private readonly prefs = loadPrefs();
-  private surface: PaintKind = this.prefs.surface;
+  private surface: Channel = this.prefs.surface;
   private tool: Tool = this.prefs.tool;
   private brush = this.prefs.brush;
   private showGrid = this.prefs.grid;
   private selPuddle = -1;
   private hoverPuddle = -1;
+  private selCone = -1;
+  private hoverCone = -1;
+  private altDown = false;
   private hoverHandle: PuddleHandle | null = null;
   private drag: Drag | null = null;
   private lastPaint: { x: number; z: number } | null = null;
@@ -188,6 +243,7 @@ export class GardenDesigner {
     window.addEventListener('keyup', this.onKeyUp, true);
     window.addEventListener('blur', () => {
       this.spaceDown = false;
+      this.altDown = false;
       if (this.drag) this.endDrag(false);
     });
     // never lose work: flush the pending autosave when the page goes away or into the background
@@ -260,7 +316,11 @@ export class GardenDesigner {
   /** A copy of the custom garden being edited (paint up to date), or null for the built-in garden. */
   get editingDef(): GardenDef | null {
     if (!this.def) return null;
-    return { ...this.def, paint: encodePaint(this.layer.grid.data), puddles: this.def.puddles.map(copyPuddle) };
+    const g = this.layer.grid;
+    return {
+      ...this.def, paint: encodePaint(g.data), soft: encodeSoft(g.soft), heights: encodeHeights(g.height),
+      puddles: this.def.puddles.map(copyPuddle), cones: this.def.cones.map(copyCone),
+    };
   }
 
   /** Show a garden by id (custom id or 'default'). */
@@ -271,17 +331,23 @@ export class GardenDesigner {
     const src = id === DEFAULT_GARDEN_ID ? null : GardenStore.get(id);
     this.selPuddle = -1;
     this.hoverPuddle = -1;
+    this.selCone = -1;
+    this.hoverCone = -1;
     this.lastPaint = null;
     if (!src) {
       this.def = null;
       this.selId = DEFAULT_GARDEN_ID;
     } else {
-      this.def = { ...src, puddles: src.puddles.map((p) => clampPuddle(p, src.width, src.depth)) };
+      this.def = {
+        ...src, puddles: src.puddles.map((p) => clampPuddle(p, src.width, src.depth)),
+        cones: src.cones.map((c) => clampCone(c, src.width, src.depth)),
+      };
       this.selId = src.id;
-      const g = makeGrid(src.width, src.depth);
-      g.data = decodePaint(src.paint, g.w * g.h);
-      this.layer.setGrid(g);
+      this.layer.setGrid(this.gridFor(src));
+      const g = this.layer.grid;
       this.def.paint = encodePaint(g.data);
+      this.def.soft = encodeSoft(g.soft);
+      this.def.heights = encodeHeights(g.height);
       this.prefs.lastId = src.id;
       this.savePrefs();
     }
@@ -291,6 +357,16 @@ export class GardenDesigner {
       this.layout();
       this.fit();
     }
+  }
+
+  /** The paint, softness and height grids of a stored garden. */
+  private gridFor(g: { width: number; depth: number; paint: string; soft: string; heights: string }): Grid {
+    const grid = makeGrid(g.width, g.depth);
+    const n = grid.w * grid.h;
+    grid.data = decodePaint(g.paint, n);
+    grid.soft = decodeSoft(g.soft, n);
+    grid.height = decodeHeights(g.heights, n);
+    return grid;
   }
 
   /** Create a custom garden from a template (see templates.ts ids) and select it. Returns its id. */
@@ -305,7 +381,10 @@ export class GardenDesigner {
       width: sz.width,
       depth: sz.depth,
       paint: encodePaint(res.data),
+      soft: res.soft ? encodeSoft(res.soft) : '',
+      heights: res.heights ? encodeHeights(res.heights) : '',
       puddles: res.puddles.slice(0, MAX_PUDDLES).map((p) => clampPuddle(p, sz.width, sz.depth)),
+      cones: (res.cones ?? []).slice(0, MAX_CONES).map((c) => clampCone(c, sz.width, sz.depth)),
       lamps: 'fence',
       bumpiness: res.bumpiness,
       updated: Date.now(),
@@ -344,7 +423,8 @@ export class GardenDesigner {
     d.updated = Date.now();
     GardenStore.save(d);
     const back = GardenStore.get(d.id);
-    const ok = !!back && back.paint === d.paint && back.width === d.width && back.depth === d.depth && back.puddles.length === d.puddles.length;
+    const ok = !!back && back.paint === d.paint && back.soft === d.soft && back.heights === d.heights && back.width === d.width &&
+      back.depth === d.depth && back.puddles.length === d.puddles.length && back.cones.length === d.cones.length;
     this.saveState = ok ? 'saved' : 'error';
     if (!ok) this.toast('Could not save — the browser storage is full or blocked', true);
     if (this.root) {
@@ -392,10 +472,12 @@ export class GardenDesigner {
         <div class="gd-bars">
           <div class="gd-bar gd-tools">
             ${surfBtn(PAINT.grass, '1')}${surfBtn(PAINT.dirt, '2')}${surfBtn(PAINT.gravel, '3')}
+            <button class="gd-btn surf" data-surf="${HEIGHT}" title="Ground height — raise mounds and jumps, dig hollows (4)">${ICONS.height}<span>Height</span><span class="gd-kbd">4</span></button>
             <div class="gd-sep"></div>
             <button class="gd-btn" data-tool="brush" title="Brush — drag to paint (B)">${ICONS.brush}<span class="gd-tl">Brush</span></button>
             <button class="gd-btn" data-tool="line" title="Straight strip — drag to lay a track (L)">${ICONS.line}<span class="gd-tl">Line</span></button>
             <button class="gd-btn" data-tool="puddle" title="Puddles — draw, move, resize (P)">${ICONS.puddle}<span class="gd-tl">Puddle</span></button>
+            <button class="gd-btn" data-tool="cone" title="Traffic cones — click to place one, drag for a row, drag a cone to move it (C)">${ICONS.cone}<span class="gd-tl">Cones</span></button>
             <div class="gd-sep"></div>
             <button class="gd-btn icon" data-act="undo" title="Undo (${MOD}+Z)">${ICONS.undo}</button>
             <button class="gd-btn icon" data-act="redo" title="Redo (${MOD}+Shift+Z)">${ICONS.redo}</button>
@@ -433,6 +515,14 @@ export class GardenDesigner {
             <div data-o="plist"></div>
           </div>
           <div class="gd-sec">
+            <div class="gd-sec-h"><span>Traffic cones</span><span class="gd-count" data-o="ccount"></span></div>
+            <div data-o="cinfo"></div>
+          </div>
+          <div class="gd-sec">
+            <div class="gd-sec-h"><span>Ground height</span><span class="gd-count" data-o="hcount"></span></div>
+            <div data-o="hinfo"></div>
+          </div>
+          <div class="gd-sec">
             <div class="gd-sec-h"><span>Lamp posts</span></div>
             <div class="gd-seg" data-o="lamps">
               <button data-lamps="fence">${ICONS.lamp}Along the fence</button>
@@ -449,13 +539,14 @@ export class GardenDesigner {
             <div class="gd-sec-h"><span>Shortcuts</span></div>
             <div class="gd-keys">
               <span><span class="gd-kbd">1</span><span class="gd-kbd">2</span><span class="gd-kbd">3</span></span><span>Lawn · Dirt · Gravel</span>
-              <span><span class="gd-kbd">B</span><span class="gd-kbd">L</span><span class="gd-kbd">P</span></span><span>Brush · Line · Puddle</span>
-              <span><span class="gd-kbd">F</span></span><span>Fill the garden with the surface</span>
+              <span><span class="gd-kbd">4</span></span><span>Ground height (hold <span class="gd-kbd">Alt</span> to lower)</span>
+              <span><span class="gd-kbd">B</span><span class="gd-kbd">L</span><span class="gd-kbd">P</span><span class="gd-kbd">C</span></span><span>Brush · Line · Puddle · Cones</span>
+              <span><span class="gd-kbd">F</span></span><span>Fill the garden with the surface (height: flatten)</span>
               <span><span class="gd-kbd">[</span><span class="gd-kbd">]</span></span><span>Brush size</span>
               <span><span class="gd-kbd">Shift</span></span><span>click: straight line · line: snap angle</span>
               <span><span class="gd-kbd">Space</span></span><span>drag to pan (or right-drag) · wheel zooms</span>
               <span><span class="gd-kbd">${MOD}</span><span class="gd-kbd">Z</span></span><span>Undo · with Shift: redo</span>
-              <span><span class="gd-kbd">Del</span></span><span>Delete the selected puddle</span>
+              <span><span class="gd-kbd">Del</span></span><span>Delete the selected puddle or cone</span>
             </div>
           </div>
         </div>
@@ -495,11 +586,13 @@ export class GardenDesigner {
     // clicks on buttons never keep focus (Space pans, and must not re-click the last button)
     r.addEventListener('click', (e) => {
       const t = e.target as HTMLElement;
-      const b = t.closest<HTMLElement>('[data-act],[data-tool],[data-surf],[data-lamps],[data-preset],[data-tpl]');
+      const b = t.closest<HTMLElement>('[data-act],[data-tool],[data-surf],[data-lamps],[data-preset],[data-tpl],[data-hmode],[data-hpreset]');
       if (!b || !r.contains(b)) return;
       if (b instanceof HTMLButtonElement && (e as MouseEvent).detail > 0) b.blur();
       if (b.dataset.tool) this.setTool(b.dataset.tool as Tool);
-      else if (b.dataset.surf) this.setSurface(Number(b.dataset.surf) as PaintKind);
+      else if (b.dataset.surf) this.setSurface(Number(b.dataset.surf) as Channel);
+      else if (b.dataset.hmode) this.setHeightMode(b.dataset.hmode === 'flatten' ? 'flatten' : 'raise');
+      else if (b.dataset.hpreset) this.applyHeightPreset(b.dataset.hpreset);
       else if (b.dataset.lamps) this.setLamps(b.dataset.lamps === 'none' ? 'none' : 'fence');
       else if (b.dataset.preset) {
         const [w, d] = b.dataset.preset.split('x').map(Number);
@@ -656,6 +749,15 @@ export class GardenDesigner {
       case 'pdel':
         if (this.selPuddle >= 0) this.deletePuddle(this.selPuddle);
         break;
+      case 'cdel':
+        if (this.selCone >= 0) this.deleteCone(this.selCone);
+        break;
+      case 'cclear':
+        this.clearCones();
+        break;
+      case 'flatten':
+        this.flattenGarden();
+        break;
       case 'modal-close':
         this.closeModal();
         break;
@@ -728,16 +830,11 @@ export class GardenDesigner {
 
   private thumbFor(g: GardenDef): HTMLCanvasElement {
     const live = this.def && this.def.id === g.id ? this.def : g;
-    const key = `${live.updated}|${live.width}|${live.depth}|${live.paint.length}|${live.puddles.length}`;
+    const key = `${live.updated}|${live.width}|${live.depth}|${live.paint.length}|${live.soft.length}|${live.heights.length}|${live.puddles.length}|${live.cones.length}`;
     const hit = this.thumbs.get(g.id);
     if (hit && hit.key === key) return hit.canvas;
-    let grid: Grid;
-    if (this.def && this.def.id === g.id) grid = this.layer.grid;
-    else {
-      grid = makeGrid(g.width, g.depth);
-      grid.data = decodePaint(g.paint, grid.w * grid.h);
-    }
-    const cv = renderThumb(grid, live.puddles, 58 * 2, 42 * 2, hit?.canvas);
+    const grid: Grid = this.def && this.def.id === g.id ? this.layer.grid : this.gridFor(g);
+    const cv = renderThumb(grid, live.puddles, 58 * 2, 42 * 2, hit?.canvas, live.cones);
     cv.style.width = '58px';
     cv.style.height = '42px';
     this.thumbs.set(g.id, { key, canvas: cv });
@@ -808,7 +905,8 @@ export class GardenDesigner {
 
   private renderToolbar(): void {
     if (!this.root) return;
-    this.root.querySelectorAll<HTMLElement>('[data-surf]').forEach((b) => b.classList.toggle('on', Number(b.dataset.surf) === this.surface && this.tool !== 'puddle'));
+    const painting = this.tool === 'brush' || this.tool === 'line';
+    this.root.querySelectorAll<HTMLElement>('[data-surf]').forEach((b) => b.classList.toggle('on', Number(b.dataset.surf) === this.surface && painting));
     this.root.querySelectorAll<HTMLElement>('[data-tool]').forEach((b) => b.classList.toggle('on', b.dataset.tool === this.tool));
     this.root.querySelector('[data-act="grid"]')?.classList.toggle('on', this.showGrid);
     this.renderUndoButtons();
@@ -824,7 +922,9 @@ export class GardenDesigner {
 
   private renderOpts(): void {
     const o = this.optsEl;
+    o.classList.remove('h');
     if (this.tool === 'puddle') {
+      this.optsMode = 'puddle';
       const n = this.def?.puddles.length ?? 0;
       const sel = this.selPuddle >= 0 && this.def ? this.def.puddles[this.selPuddle] : null;
       o.innerHTML = `<span class="gd-sw water"></span><span><b>${n}</b> of ${MAX_PUDDLES} puddles</span>
@@ -833,19 +933,88 @@ export class GardenDesigner {
       this.brushRange = null;
       return;
     }
-    if (!this.brushRange) {
-      o.innerHTML = `<span class="gd-sl">Brush</span>
-        <div class="gd-rangewrap"><input type="range" class="gd-range" data-o="brush" min="0" max="1000" step="1" aria-label="Brush size"/></div>
-        <span class="gd-val" data-o="brushv"></span>
-        <div class="gd-sep"></div>
-        <button class="gd-btn sm" data-act="fill" title="Fill the whole garden with the selected surface (F)">${ICONS.fill}<span data-o="filll"></span><span class="gd-kbd">F</span></button>`;
+    if (this.tool === 'cone') {
+      if (this.optsMode !== 'cone') {
+        this.optsMode = 'cone';
+        this.brushRange = null;
+        o.innerHTML = `<span class="gd-sw cone"></span><span data-o="cn"></span>
+          <div class="gd-sep"></div>
+          <span class="gd-sl" title="Distance between the cones of a row (drag on the map to lay a row)">Row spacing</span>
+          <div class="gd-rangewrap"><input type="range" class="gd-range" data-o="cgap" min="${CONE_GAP_MIN}" max="${CONE_GAP_MAX}" step="0.1" aria-label="Spacing of a row of cones"/></div>
+          <span class="gd-val" data-o="cgapv"></span>
+          <span data-o="csel"></span>`;
+        const rg = o.querySelector<HTMLInputElement>('[data-o="cgap"]')!;
+        rg.addEventListener('input', () => {
+          this.prefs.coneGap = Number(rg.value);
+          this.renderConeOpts();
+          this.requestDraw();
+        });
+        rg.addEventListener('change', () => this.savePrefs());
+        rg.addEventListener('pointerup', () => rg.blur());
+      }
+      this.renderConeOpts();
+      return;
+    }
+    const mode = this.surface === HEIGHT ? 'height' : 'surface';
+    o.classList.toggle('h', mode === 'height');
+    if (this.optsMode !== mode || !this.brushRange) {
+      this.optsMode = mode;
+      if (mode === 'surface') {
+        o.innerHTML = `<span class="gd-sl">Brush</span>
+          <div class="gd-rangewrap"><input type="range" class="gd-range" data-o="brush" min="0" max="1000" step="1" aria-label="Brush size"/></div>
+          <span class="gd-val" data-o="brushv"></span>
+          <div class="gd-sep"></div>
+          <span class="gd-sl" title="How easily the painted ground ruts">Softness</span>
+          <div class="gd-rangewrap"><input type="range" class="gd-range soft" data-o="soft" min="0" max="${SOFT_MAX}" step="1" aria-label="Softness: how easily the ground ruts"/>
+            <i class="gd-tick" style="left:calc(7px + (100% - 14px) * ${SOFT_NORMAL / SOFT_MAX})" title="Normal"></i></div>
+          <span class="gd-word" data-o="softv"></span>
+          <div class="gd-sep"></div>
+          <button class="gd-btn sm" data-act="fill" title="Fill the whole garden with the selected surface and softness (F)">${ICONS.fill}<span data-o="filll"></span><span class="gd-kbd">F</span></button>`;
+        const sr = o.querySelector<HTMLInputElement>('[data-o="soft"]')!;
+        sr.addEventListener('input', () => {
+          this.prefs.soft[this.surface as PaintKind] = Number(sr.value);
+          this.renderBrush(false);
+          this.renderHint();
+        });
+        sr.addEventListener('change', () => this.savePrefs());
+        sr.addEventListener('pointerup', () => sr.blur());
+      } else {
+        o.innerHTML = `<div class="gd-seg" data-o="hmode">
+            <button data-hmode="raise" title="Raise or lower the ground (hold Alt to invert)">${ICONS.height}Raise / lower</button>
+            <button data-hmode="flatten" title="Pull the ground back to level">${ICONS.flatten}Flatten</button></div>
+          <div class="gd-sep"></div>
+          <span class="gd-sl">Radius</span>
+          <div class="gd-rangewrap"><input type="range" class="gd-range" data-o="brush" min="0" max="1000" step="1" aria-label="Height brush radius"/></div>
+          <span class="gd-val" data-o="brushv"></span>
+          <div class="gd-sep"></div>
+          <span class="gd-sl">Height</span>
+          <div class="gd-rangewrap"><input type="range" class="gd-range soft" data-o="hamt" min="${-HAMOUNT_MAX / 10}" max="${HAMOUNT_MAX / 10}" step="1" aria-label="Height change in centimetres"/>
+            <i class="gd-tick" style="left:calc(7px + (100% - 14px) * 0.5)" title="0"></i></div>
+          <span class="gd-val" data-o="hamtv"></span>
+          <div class="gd-sep"></div>
+          ${HEIGHT_PRESETS.map(([id, name, r, mm]) => `<button class="gd-pill" data-hpreset="${id}" title="${name}: ${brushLabel(r)} radius, ${cmLabel(mm)}">${name}</button>`).join('')}`;
+        const ar = o.querySelector<HTMLInputElement>('[data-o="hamt"]')!;
+        ar.addEventListener('input', () => {
+          this.prefs.hAmount = Number(ar.value) * 10;
+          this.renderBrush(false);
+          this.renderHint();
+          this.requestDraw();
+        });
+        ar.addEventListener('change', () => this.savePrefs());
+        ar.addEventListener('pointerup', () => ar.blur());
+      }
       const rg = o.querySelector<HTMLInputElement>('[data-o="brush"]')!;
       rg.addEventListener('input', () => {
-        this.brush = sliderToBrush(Number(rg.value));
+        if (this.surface === HEIGHT) this.prefs.hBrush = sliderToHBrush(Number(rg.value));
+        else this.brush = sliderToBrush(Number(rg.value));
         this.renderBrush(false);
+        this.renderHint();
         this.requestDraw();
       });
-      rg.addEventListener('change', () => this.savePrefs());
+      rg.addEventListener('change', () => {
+        this.prefs.brush = this.brush;
+        this.savePrefs();
+      });
       rg.addEventListener('pointerup', () => rg.blur());
       this.brushRange = rg;
     }
@@ -854,12 +1023,65 @@ export class GardenDesigner {
 
   private renderBrush(moveSlider: boolean): void {
     if (!this.brushRange) return;
-    if (moveSlider) this.brushRange.value = String(brushToSlider(this.brush));
+    const o = this.optsEl;
+    const height = this.surface === HEIGHT;
+    if (moveSlider) this.brushRange.value = String(height ? hBrushToSlider(this.prefs.hBrush) : brushToSlider(this.brush));
     this.brushRange.style.setProperty('--p', `${Number(this.brushRange.value) / 10}%`);
-    const v = this.optsEl.querySelector('[data-o="brushv"]');
-    if (v) v.textContent = brushLabel(this.brush);
-    const f = this.optsEl.querySelector('[data-o="filll"]');
-    if (f) f.textContent = `Fill with ${SURFACE_NAMES[this.surface].toLowerCase()}`;
+    const v = o.querySelector('[data-o="brushv"]');
+    if (v) v.textContent = brushLabel(height ? this.prefs.hBrush : this.brush);
+    if (height) {
+      const flat = this.prefs.hMode === 'flatten';
+      o.querySelectorAll<HTMLElement>('[data-hmode]').forEach((b) => b.classList.toggle('on', b.dataset.hmode === this.prefs.hMode));
+      const ar = o.querySelector<HTMLInputElement>('[data-o="hamt"]');
+      if (ar) {
+        if (moveSlider) ar.value = String(this.prefs.hAmount / 10);
+        ar.disabled = flat;
+        ar.style.setProperty('--p', `${((this.prefs.hAmount + HAMOUNT_MAX) / (2 * HAMOUNT_MAX)) * 100}%`);
+      }
+      const av = o.querySelector('[data-o="hamtv"]');
+      if (av) av.textContent = flat ? '—' : cmLabel(this.prefs.hAmount);
+      o.querySelectorAll<HTMLElement>('[data-hpreset]').forEach((b) => {
+        const p = HEIGHT_PRESETS.find((h) => h[0] === b.dataset.hpreset);
+        b.classList.toggle('on', !!p && !flat && Math.abs(p[2] - this.prefs.hBrush) < 0.01 && p[3] === this.prefs.hAmount);
+      });
+      return;
+    }
+    const kind = this.surface as PaintKind;
+    const sr = o.querySelector<HTMLInputElement>('[data-o="soft"]');
+    const lvl = this.prefs.soft[kind];
+    if (sr) {
+      if (moveSlider) sr.value = String(lvl);
+      sr.style.setProperty('--p', `${(lvl / SOFT_MAX) * 100}%`);
+      sr.title = softnessBlurb(kind, lvl);
+    }
+    const sv = o.querySelector<HTMLElement>('[data-o="softv"]');
+    if (sv) {
+      sv.textContent = softnessWord(kind, lvl);
+      sv.title = softnessBlurb(kind, lvl);
+    }
+    const f = o.querySelector('[data-o="filll"]');
+    if (f) f.textContent = `Fill with ${SURFACE_NAMES[kind].toLowerCase()}`;
+  }
+
+  private renderConeOpts(): void {
+    const o = this.optsEl;
+    const d = this.def;
+    const n = d?.cones.length ?? 0;
+    const cn = o.querySelector('[data-o="cn"]');
+    if (cn) cn.innerHTML = `<b>${n}</b> of ${MAX_CONES} cones`;
+    const rg = o.querySelector<HTMLInputElement>('[data-o="cgap"]');
+    if (rg) {
+      if (document.activeElement !== rg) rg.value = String(this.prefs.coneGap);
+      rg.style.setProperty('--p', `${((this.prefs.coneGap - CONE_GAP_MIN) / (CONE_GAP_MAX - CONE_GAP_MIN)) * 100}%`);
+    }
+    const gv = o.querySelector('[data-o="cgapv"]');
+    if (gv) gv.textContent = `${this.prefs.coneGap.toFixed(1)} m`;
+    const cs = o.querySelector('[data-o="csel"]');
+    if (cs) {
+      cs.innerHTML = this.selCone >= 0 && d?.cones[this.selCone]
+        ? `<button class="gd-btn sm danger" data-act="cdel" title="Delete the selected cone (Del)">${ICONS.trash}<span>Delete cone</span></button>`
+        : '';
+    }
   }
 
   private renderSide(): void {
@@ -867,8 +1089,35 @@ export class GardenDesigner {
     this.renderSize();
     this.renderStats();
     this.renderPuddles();
+    this.renderCones();
+    this.renderHeights();
     this.renderLamps();
     this.renderBump();
+  }
+
+  private renderCones(): void {
+    const d = this.def;
+    if (!d || !this.root) return;
+    this.root.querySelector<HTMLElement>('[data-o="ccount"]')!.textContent = `${d.cones.length} / ${MAX_CONES}`;
+    const el = this.root.querySelector<HTMLElement>('[data-o="cinfo"]')!;
+    el.innerHTML = d.cones.length
+      ? `<div class="gd-note">${ICONS.info}<span>Light plastic cones: the car knocks them over and pushes them about. Restarting a lap (<span class="gd-kbd">T</span>) sets them up again. In the track planner, gates snap to them.</span></div>
+        <div class="gd-row" style="margin-top:8px"><button class="gd-btn sm danger" data-act="cclear" title="Remove every cone">${ICONS.trash}<span>Remove all cones</span></button></div>`
+      : `<div class="gd-empty">No cones yet. Pick <b>Cones</b> (<span class="gd-kbd">C</span>): click to place one, drag to set out a row — slaloms, chicanes, gates for the track planner.</div>`;
+    if (this.tool === 'cone') this.renderConeOpts();
+  }
+
+  private renderHeights(): void {
+    const d = this.def;
+    if (!d || !this.root) return;
+    const L = this.layer;
+    const raised = L.raised;
+    this.root.querySelector<HTMLElement>('[data-o="hcount"]')!.textContent = raised ? `${cmLabel(L.minHeight).replace(' cm', '')} … ${cmLabel(L.maxHeight)}` : 'flat';
+    const el = this.root.querySelector<HTMLElement>('[data-o="hinfo"]')!;
+    el.innerHTML = raised
+      ? `<div class="gd-area"><b>${fmtArea(raised * 0.01)}</b><span>shaped</span></div>
+        <div class="gd-row" style="margin-top:8px"><button class="gd-btn sm" data-act="flatten" title="Level the whole garden (undoable)">${ICONS.flatten}<span>Flatten all</span></button></div>`
+      : `<div class="gd-empty">Flat ground. Pick <b>Height</b> (<span class="gd-kbd">4</span>) to raise mounds and jumps or dig hollows — one click with the <b>Jump</b> preset makes a jump like the one in the back garden; the line tool lays ridges.</div>`;
   }
 
   private renderSize(): void {
@@ -959,15 +1208,31 @@ export class GardenDesigner {
 
   private renderHint(): void {
     if (!this.def) return;
-    const sname = SURFACE_NAMES[this.surface].toLowerCase();
+    const height = this.surface === HEIGHT;
+    const sname = height ? '' : `${softnessWord(this.surface, this.prefs.soft[this.surface as PaintKind]).toLowerCase()} ${SURFACE_NAMES[this.surface as PaintKind].toLowerCase()}`;
+    const flat = this.prefs.hMode === 'flatten';
+    const amt = this.prefs.hAmount;
+    const hverb = flat ? 'flatten the ground' : amt === 0 ? 'change the ground (set a height first)' : `${amt > 0 ? 'raise' : 'lower'} the ground by ${cmLabel(Math.abs(amt)).replace('+', '')}`;
     let h: string;
     const d = this.drag;
     if (this.spaceDown || d?.kind === 'pan') h = 'Drag to <b>pan</b> · wheel zooms · <b>0</b> fits the garden';
-    else if (this.tool === 'brush') h = `Drag to paint <b>${sname}</b> · <b>Shift</b>-click: straight line · <b>[ ]</b> brush size · <b>1 2 3</b> lawn / dirt / gravel · <b>L</b> line · <b>P</b> puddles · <b>F</b> fill`;
+    else if (this.tool === 'brush' && height) {
+      const click = flat ? 'smooths mounds and hollows back to level' : amt >= 0 ? 'one click makes a mound (<b>Jump</b>: like the back garden’s)' : 'one click digs a hollow';
+      h = `Drag to <b>${hverb}</b> — ${click} · <b>Alt</b> inverts · <b>[ ]</b> radius · <b>L</b> line: a ridge · <b>1 2 3</b> back to surfaces`;
+    }
+    else if (this.tool === 'brush') h = `Drag to paint <b>${sname}</b> · <b>Shift</b>-click: straight line · <b>[ ]</b> brush size · <b>1 2 3</b> lawn / dirt / gravel · <b>4</b> height · <b>F</b> fill`;
     else if (this.tool === 'line') {
       h = d?.kind === 'line'
-        ? `Release to lay the strip · hold <b>Shift</b> to snap the angle · <b>Esc</b> cancels`
-        : `Drag to lay a straight <b>${sname}</b> strip ${(this.brush * 2).toFixed(1)} m wide — quick tracks · <b>[ ]</b> width · <b>B</b> brush · <b>P</b> puddles`;
+        ? `Release to lay the ${height ? 'ridge' : 'strip'} · hold <b>Shift</b> to snap the angle · <b>Esc</b> cancels`
+        : height
+          ? `Drag to lay a straight ridge or trench (${hverb}) ${(this.prefs.hBrush * 2).toFixed(1)} m wide · <b>Alt</b> inverts · <b>[ ]</b> width · <b>B</b> brush`
+          : `Drag to lay a straight <b>${sname}</b> strip ${(this.brush * 2).toFixed(1)} m wide — quick tracks · <b>[ ]</b> width · <b>B</b> brush · <b>P</b> puddles`;
+    } else if (this.tool === 'cone') {
+      const n = this.def.cones.length;
+      if (d?.kind === 'cnew') h = d.row ? 'Release to set out the row · <b>Shift</b> snaps the angle · <b>Esc</b> cancels' : 'Release to place the cone · drag further for a row';
+      else if (this.selCone >= 0) h = 'Drag the cone to move it · <b>Del</b> removes it · arrows nudge · click empty ground for another cone';
+      else if (n >= MAX_CONES) h = `That’s the maximum of ${MAX_CONES} cones — drag one to move it, or delete some`;
+      else h = `Click to place a <b>traffic cone</b> · drag to set out a row ${this.prefs.coneGap.toFixed(1)} m apart · drag a cone to move it · the car knocks them over`;
     } else {
       const n = this.def.puddles.length;
       if (d?.kind === 'pnew') h = 'Release to place the puddle · its dip is 0.8 – 6 m across';
@@ -984,6 +1249,7 @@ export class GardenDesigner {
     if (this.drag && this.drag.kind !== 'pan') this.endDrag(true);
     this.tool = t;
     if (t !== 'puddle') this.selPuddle = -1;
+    if (t !== 'cone') this.selCone = -1;
     this.prefs.tool = t;
     this.savePrefs();
     this.renderToolbar();
@@ -993,9 +1259,9 @@ export class GardenDesigner {
     this.requestDraw();
   }
 
-  private setSurface(k: PaintKind): void {
+  private setSurface(k: Channel): void {
     this.surface = k;
-    if (this.tool === 'puddle') this.setTool('brush');
+    if (this.tool === 'puddle' || this.tool === 'cone') this.setTool('brush');
     this.prefs.surface = k;
     this.savePrefs();
     this.renderToolbar();
@@ -1004,7 +1270,8 @@ export class GardenDesigner {
   }
 
   private setBrush(r: number): void {
-    this.brush = roundBrush(r);
+    if (this.surface === HEIGHT) this.prefs.hBrush = roundHBrush(r);
+    else this.brush = roundBrush(r);
     this.prefs.brush = this.brush;
     this.savePrefs();
     this.renderBrush(true);
@@ -1030,21 +1297,128 @@ export class GardenDesigner {
 
   private fillGarden(): void {
     if (!this.def) return;
+    if (this.surface === HEIGHT) {
+      this.flattenGarden();
+      return;
+    }
     if (this.drag) this.endDrag(true);
+    const kind = this.surface as PaintKind;
     const before = this.snap();
-    if (!this.layer.fill(this.surface)) {
-      this.toast(`The garden is already all ${SURFACE_NAMES[this.surface].toLowerCase()}`);
+    const word = softnessWord(kind, this.prefs.soft[kind]).toLowerCase();
+    if (!this.layer.fill(kind, this.prefs.soft[kind])) {
+      this.toast(`The garden is already all ${word} ${SURFACE_NAMES[kind].toLowerCase()}`);
       return;
     }
     this.commit(before, true);
-    this.toast(`Filled with ${SURFACE_NAMES[this.surface].toLowerCase()} — ${MOD}+Z undoes it`);
+    this.toast(`Filled with ${word} ${SURFACE_NAMES[kind].toLowerCase()} — ${MOD}+Z undoes it`);
+  }
+
+  /** Level the whole garden (undoable). */
+  private flattenGarden(): void {
+    if (!this.def) return;
+    if (this.drag) this.endDrag(true);
+    const before = this.snap();
+    if (!this.layer.flattenAll()) {
+      this.toast('The ground is already flat');
+      return;
+    }
+    this.commit(before, true);
+    this.toast(`Ground flattened — ${MOD}+Z undoes it`);
+  }
+
+  private setHeightMode(m: HeightMode): void {
+    this.prefs.hMode = m;
+    this.savePrefs();
+    this.renderBrush(true);
+    this.renderHint();
+    this.requestDraw();
+  }
+
+  private applyHeightPreset(id: string): void {
+    const p = HEIGHT_PRESETS.find((h) => h[0] === id);
+    if (!p) return;
+    this.prefs.hBrush = p[2];
+    this.prefs.hAmount = p[3];
+    this.prefs.hMode = 'raise';
+    this.savePrefs();
+    this.renderBrush(true);
+    this.renderHint();
+    this.requestDraw();
+    this.toast(`${p[1]}: ${brushLabel(p[2])} radius, ${cmLabel(p[3])} — click on the map`);
+  }
+
+  // ---- cones -------------------------------------------------------------------------------------------
+
+  private hitCone(sx: number, sy: number): number {
+    const d = this.def;
+    if (!d) return -1;
+    const R = conePickRadius(this.view);
+    let best = -1;
+    let bd = R * R;
+    for (let i = 0; i < d.cones.length; i++) {
+      const c = d.cones[i];
+      const dd = (toSX(this.view, c.x) - sx) ** 2 + (toSY(this.view, c.z) - sy) ** 2;
+      if (dd <= bd) {
+        bd = dd;
+        best = i;
+      }
+    }
+    return best;
+  }
+
+  private deleteCone(i: number): void {
+    const d = this.def;
+    if (!d || i < 0 || i >= d.cones.length) return;
+    const before = this.snap();
+    d.cones.splice(i, 1);
+    this.selCone = -1;
+    this.hoverCone = -1;
+    this.commit(before, false);
+  }
+
+  private clearCones(): void {
+    const d = this.def;
+    if (!d || !d.cones.length) return;
+    const before = this.snap();
+    const n = d.cones.length;
+    d.cones = [];
+    this.selCone = -1;
+    this.hoverCone = -1;
+    this.commit(before, false);
+    this.toast(`Removed ${n} cone${n === 1 ? '' : 's'} — ${MOD}+Z undoes it`);
+  }
+
+  private nudgeCone(dx: number, dz: number): void {
+    const d = this.def;
+    if (!d || this.selCone < 0 || !d.cones[this.selCone]) return;
+    const before = this.snap();
+    const c = d.cones[this.selCone];
+    d.cones[this.selCone] = clampCone({ x: c.x + dx, z: c.z + dz }, d.width, d.depth);
+    this.commit(before, false);
+  }
+
+  /** Height change (mm) of a stroke started now: the slider value, inverted while Alt is held. */
+  private heightAmount(alt: boolean): number {
+    return alt ? -this.prefs.hAmount : this.prefs.hAmount;
+  }
+
+  /** The cones a "new cones" drag would place (one for a click, else a row). */
+  private draftCones(d: Extract<Drag, { kind: 'cnew' }>): ConeDef[] {
+    const def = this.def!;
+    const room = MAX_CONES - def.cones.length;
+    if (room <= 0) return [];
+    const spots = d.row ? coneRow(d.ax, d.az, d.bx, d.bz, this.prefs.coneGap, room) : [{ x: d.ax, z: d.az }];
+    return spots.map((c) => clampCone(c, def.width, def.depth));
   }
 
   // ---- history / commit / save ----------------------------------------------------------------------
 
   private snap(): Snap {
     const d = this.def!;
-    return { width: d.width, depth: d.depth, paint: d.paint, puddles: d.puddles.map(copyPuddle), lamps: d.lamps, bumpiness: d.bumpiness };
+    return {
+      width: d.width, depth: d.depth, paint: d.paint, soft: d.soft, heights: d.heights, puddles: d.puddles.map(copyPuddle),
+      cones: d.cones.map(copyCone), lamps: d.lamps, bumpiness: d.bumpiness,
+    };
   }
 
   private history(): { undo: Snap[]; redo: Snap[] } {
@@ -1057,11 +1431,17 @@ export class GardenDesigner {
     return h;
   }
 
-  /** An edit finished: record `before` for undo, bring def.paint up to date, autosave, refresh. */
+  /** An edit finished: record `before` for undo, bring the encoded grids up to date, autosave, refresh. */
   private commit(before: Snap | null, paintChanged: boolean): void {
     const d = this.def;
     if (!d) return;
-    if (paintChanged) d.paint = encodePaint(this.layer.grid.data);
+    if (paintChanged) {
+      this.layer.refreshStats();
+      const g = this.layer.grid;
+      d.paint = encodePaint(g.data);
+      d.soft = encodeSoft(g.soft);
+      d.heights = encodeHeights(g.height);
+    }
     if (before) {
       const h = this.history();
       h.undo.push(before);
@@ -1090,19 +1470,19 @@ export class GardenDesigner {
     }
     to.push(this.snap());
     const sizeChanged = s.width !== d.width || s.depth !== d.depth;
-    const paintChanged = s.paint !== d.paint;
+    const paintChanged = s.paint !== d.paint || s.soft !== d.soft || s.heights !== d.heights;
     d.width = s.width;
     d.depth = s.depth;
     d.paint = s.paint;
+    d.soft = s.soft;
+    d.heights = s.heights;
     d.puddles = s.puddles.map(copyPuddle);
+    d.cones = s.cones.map(copyCone);
     d.lamps = s.lamps;
     d.bumpiness = s.bumpiness;
-    if (sizeChanged || paintChanged) {
-      const g = makeGrid(s.width, s.depth);
-      g.data = decodePaint(s.paint, g.w * g.h);
-      this.layer.setGrid(g);
-    }
+    if (sizeChanged || paintChanged) this.layer.setGrid(this.gridFor(s));
     if (this.selPuddle >= d.puddles.length) this.selPuddle = -1;
+    if (this.selCone >= d.cones.length) this.selCone = -1;
     if (sizeChanged) {
       this.layout();
       this.fit();
@@ -1141,7 +1521,7 @@ export class GardenDesigner {
   private beginSizeDrag(): void {
     if (this.sizeBase || !this.def) return;
     const g = this.layer.grid;
-    this.sizeBase = { snap: this.snap(), grid: { ...g, data: g.data.slice() } };
+    this.sizeBase = { snap: this.snap(), grid: { ...g, data: g.data.slice(), soft: g.soft.slice(), height: g.height.slice() } };
   }
 
   /** Live resize from the state before the drag, so shrinking and growing back loses nothing. */
@@ -1155,11 +1535,16 @@ export class GardenDesigner {
       return;
     }
     const g = makeGrid(sz.width, sz.depth);
-    g.data = resizePaint(base.grid.data, base.grid.w, base.grid.h, g.w, g.h, PAINT.grass);
+    const bg = base.grid;
+    g.data = resizePaint(bg.data, bg.w, bg.h, g.w, g.h, PAINT.grass);
+    g.soft = resizeGrid(bg.soft, bg.w, bg.h, g.w, g.h, SOFT_NORMAL);
+    g.height = resizeGrid(bg.height, bg.w, bg.h, g.w, g.h, 0);
     this.layer.setGrid(g);
     d.width = sz.width;
     d.depth = sz.depth;
     d.puddles = base.snap.puddles.map((p) => clampPuddle(p, sz.width, sz.depth));
+    // cones keep their place relative to the centre (pulled inside a shrinking fence)
+    d.cones = base.snap.cones.map((c) => clampCone(c, sz.width, sz.depth));
     // keep the zoom while the garden fits, so the change in size is visible
     this.layout();
     const v = this.view;
@@ -1168,6 +1553,7 @@ export class GardenDesigner {
     this.renderSize();
     this.scheduleStats();
     this.renderPuddles();
+    this.renderCones();
     this.renderLamps();
     this.renderChips();
     this.requestDraw();
@@ -1250,7 +1636,10 @@ export class GardenDesigner {
     if (id === this.def?.id) this.flushSave();
     const src = GardenStore.get(id);
     if (!src) return;
-    const copy: GardenDef = { ...src, id: GardenStore.newId(), name: this.uniqueName(`${src.name} copy`), puddles: src.puddles.map(copyPuddle), updated: Date.now() };
+    const copy: GardenDef = {
+      ...src, id: GardenStore.newId(), name: this.uniqueName(`${src.name} copy`), puddles: src.puddles.map(copyPuddle),
+      cones: src.cones.map(copyCone), updated: Date.now(),
+    };
     GardenStore.save(copy);
     this.selectGarden(copy.id);
     this.toast(`Duplicated as “${copy.name}”`);
@@ -1443,13 +1832,32 @@ export class GardenDesigner {
     } else if (e.button === 0) {
       if (this.tool === 'brush') {
         const before = this.snap();
-        let changed: boolean;
-        if (e.shiftKey && this.lastPaint) changed = this.layer.stroke(this.lastPaint.x, this.lastPaint.z, x, z, this.brush, this.surface);
-        else changed = this.layer.stroke(x, z, x, z, this.brush, this.surface);
-        this.drag = { kind: 'paint', id, x, z, before, changed };
-        if (changed) this.scheduleStats();
+        const from = e.shiftKey && this.lastPaint ? this.lastPaint : { x, z };
+        if (this.surface === HEIGHT) {
+          const hs = this.layer.beginHeight();
+          const amount = this.heightAmount(e.altKey);
+          const changed = this.layer.heightStroke(hs, from.x, from.z, x, z, this.prefs.hBrush, amount, this.prefs.hMode === 'flatten');
+          this.drag = { kind: 'paint', id, x, z, before, changed, hs, amount };
+        } else {
+          const kind = this.surface as PaintKind;
+          const changed = this.layer.stroke(from.x, from.z, x, z, this.brush, kind, this.prefs.soft[kind]);
+          this.drag = { kind: 'paint', id, x, z, before, changed, hs: null, amount: 0 };
+          if (changed) this.scheduleStats();
+        }
       } else if (this.tool === 'line') {
-        this.drag = { kind: 'line', id, ax: x, az: z, bx: x, bz: z };
+        this.drag = { kind: 'line', id, ax: x, az: z, bx: x, bz: z, amount: this.heightAmount(e.altKey) };
+      } else if (this.tool === 'cone') {
+        const hit = this.hitCone(sx, sy);
+        if (hit >= 0) {
+          this.selCone = hit;
+          const c = this.def.cones[hit];
+          this.drag = { kind: 'cmove', id, index: hit, ox: c.x - x, oz: c.z - z, before: this.snap(), moved: false };
+        } else {
+          this.selCone = -1;
+          if (this.def.cones.length >= MAX_CONES) this.toast(`A garden can have at most ${MAX_CONES} cones`, true);
+          else this.drag = { kind: 'cnew', id, ax: x, az: z, bx: x, bz: z, sx, sy, row: false };
+        }
+        this.renderConeOpts();
       } else {
         const d = this.def;
         const handle = this.hitHandle(sx, sy);
@@ -1493,19 +1901,32 @@ export class GardenDesigner {
       const evs = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [];
       const list = evs.length ? evs : [e];
       const rc = this.canvas.getBoundingClientRect();
+      const flatten = this.prefs.hMode === 'flatten';
       for (const ev of list) {
         const x = toWX(this.view, ev.clientX - rc.left);
         const z = toWZ(this.view, ev.clientY - rc.top);
-        if (this.layer.stroke(d.x, d.z, x, z, this.brush, this.surface)) d.changed = true;
+        if (d.hs) {
+          if (this.layer.heightStroke(d.hs, d.x, d.z, x, z, this.prefs.hBrush, d.amount, flatten)) d.changed = true;
+        } else {
+          const kind = this.surface as PaintKind;
+          if (this.layer.stroke(d.x, d.z, x, z, this.brush, kind, this.prefs.soft[kind])) d.changed = true;
+        }
         d.x = x;
         d.z = z;
       }
-      if (d.changed) this.scheduleStats();
+      if (d.changed && !d.hs) this.scheduleStats();
     }
     this.setCursor(sx, sy);
     const x = this.cursor.x;
     const z = this.cursor.z;
     if (!d) {
+      if (this.tool === 'cone' && !this.spaceDown) {
+        const hc = this.hitCone(sx, sy);
+        if (hc !== this.hoverCone) {
+          this.hoverCone = hc;
+          this.updateCursorStyle();
+        }
+      }
       if (this.tool === 'puddle' && !this.spaceDown) {
         const hh = this.hitHandle(sx, sy);
         const hp = hh ? this.selPuddle : this.hitPuddle(x, z);
@@ -1543,6 +1964,29 @@ export class GardenDesigner {
         d.bx = x;
         d.bz = z;
         break;
+      case 'cnew': {
+        // a click places one cone; dragging further than a few pixels sets out a row
+        if (!d.row && Math.hypot(sx - d.sx, sy - d.sy) > 8) d.row = true;
+        let bx = x;
+        let bz = z;
+        if (e.shiftKey) {
+          const len = Math.hypot(x - d.ax, z - d.az);
+          const step = Math.PI / 12;
+          const a = Math.round(Math.atan2(z - d.az, x - d.ax) / step) * step;
+          bx = d.ax + Math.cos(a) * len;
+          bz = d.az + Math.sin(a) * len;
+        }
+        d.bx = bx;
+        d.bz = bz;
+        break;
+      }
+      case 'cmove': {
+        const c = def.cones[d.index];
+        if (!c) break;
+        def.cones[d.index] = clampCone({ x: x + d.ox, z: z + d.oz }, def.width, def.depth);
+        d.moved = true;
+        break;
+      }
       case 'pmove': {
         const p = def.puddles[d.index];
         if (!p) break;
@@ -1607,9 +2051,34 @@ export class GardenDesigner {
         case 'line':
           if (apply) {
             const before = this.snap();
-            if (this.layer.stroke(d.ax, d.az, d.bx, d.bz, this.brush, this.surface)) this.commit(before, true);
+            let changed: boolean;
+            if (this.surface === HEIGHT) {
+              const hs = this.layer.beginHeight();
+              changed = this.layer.heightStroke(hs, d.ax, d.az, d.bx, d.bz, this.prefs.hBrush, d.amount, this.prefs.hMode === 'flatten');
+            } else {
+              const kind = this.surface as PaintKind;
+              changed = this.layer.stroke(d.ax, d.az, d.bx, d.bz, this.brush, kind, this.prefs.soft[kind]);
+            }
+            if (changed) this.commit(before, true);
             this.lastPaint = { x: d.bx, z: d.bz };
           }
+          break;
+        case 'cnew':
+          if (apply) {
+            const spots = this.draftCones(d);
+            if (spots.length) {
+              const before = this.snap();
+              def.cones.push(...spots);
+              this.selCone = spots.length === 1 ? def.cones.length - 1 : -1;
+              this.commit(before, false);
+              if (d.row && def.cones.length >= MAX_CONES) this.toast(`That’s the maximum of ${MAX_CONES} cones`);
+            }
+          }
+          this.renderConeOpts();
+          break;
+        case 'cmove':
+          if (d.moved) this.commit(d.before, false);
+          this.renderConeOpts();
           break;
         case 'pnew':
           if (apply && def.puddles.length < MAX_PUDDLES) {
@@ -1651,6 +2120,7 @@ export class GardenDesigner {
     else if (this.spaceDown) cur = 'grab';
     else if (this.tool === 'brush') cur = 'none';
     else if (this.tool === 'line') cur = 'crosshair';
+    else if (this.tool === 'cone') cur = d?.kind === 'cmove' || this.hoverCone >= 0 ? 'move' : 'crosshair';
     else {
       const h = d?.kind === 'phandle' ? d.handle : this.hoverHandle;
       if (h === 'rot') cur = 'alias';
@@ -1681,6 +2151,15 @@ export class GardenDesigner {
     }
     const mod = e.ctrlKey || e.metaKey;
     const custom = !!this.def;
+    if (e.key === 'Alt') {
+      // Alt inverts the height brush (and must not focus the browser menu)
+      e.preventDefault();
+      if (!this.altDown) {
+        this.altDown = true;
+        this.requestDraw();
+      }
+      return;
+    }
     if (e.code === 'Space') {
       e.preventDefault();
       if (!this.spaceDown) {
@@ -1707,6 +2186,11 @@ export class GardenDesigner {
             this.renderPuddles();
             this.renderHint();
             this.requestDraw();
+          } else if (this.selCone >= 0) {
+            this.selCone = -1;
+            this.renderConeOpts();
+            this.renderHint();
+            this.requestDraw();
           } else this.close();
           break;
         case 'KeyZ':
@@ -1731,6 +2215,10 @@ export class GardenDesigner {
           if (!mod && custom) this.setTool('puddle');
           else handled = false;
           break;
+        case 'KeyC':
+          if (!mod && custom) this.setTool('cone');
+          else handled = false;
+          break;
         case 'KeyF':
           if (!mod && custom) this.fillGarden();
           else handled = false;
@@ -1752,16 +2240,20 @@ export class GardenDesigner {
         case 'Delete':
         case 'Backspace':
           if (this.selPuddle >= 0) this.deletePuddle(this.selPuddle);
+          else if (this.selCone >= 0) this.deleteCone(this.selCone);
           break;
         case 'ArrowLeft':
         case 'ArrowRight':
         case 'ArrowUp':
-        case 'ArrowDown':
-          if (this.selPuddle >= 0 && !mod) {
-            const s = e.shiftKey ? 1 : 0.1;
-            this.nudgePuddle(e.code === 'ArrowLeft' ? -s : e.code === 'ArrowRight' ? s : 0, e.code === 'ArrowUp' ? -s : e.code === 'ArrowDown' ? s : 0);
-          } else handled = false;
+        case 'ArrowDown': {
+          const s = e.shiftKey ? 1 : 0.1;
+          const dx = e.code === 'ArrowLeft' ? -s : e.code === 'ArrowRight' ? s : 0;
+          const dz = e.code === 'ArrowUp' ? -s : e.code === 'ArrowDown' ? s : 0;
+          if (this.selPuddle >= 0 && !mod) this.nudgePuddle(dx, dz);
+          else if (this.selCone >= 0 && !mod) this.nudgeCone(dx, dz);
+          else handled = false;
           break;
+        }
         case 'Digit0':
         case 'Numpad0':
           if (custom) this.fit();
@@ -1783,6 +2275,10 @@ export class GardenDesigner {
 
   /** Key-ups always reach the game (a driving key released while the designer is open must not stay held). */
   private readonly onKeyUp = (e: KeyboardEvent): void => {
+    if (e.key === 'Alt' && this.altDown) {
+      this.altDown = false;
+      if (this.isOpen) this.requestDraw();
+    }
     if (e.code === 'Space' && this.spaceDown) {
       this.spaceDown = false;
       if (this.isOpen) {
@@ -1997,9 +2493,11 @@ export class GardenDesigner {
     ctx.drawImage(this.boardCache, 0, 0);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    // puddles, lamps
+    // puddles, lamps, cones
     for (const p of def.puddles) drawPuddle(ctx, v, p);
     if (def.lamps === 'fence') drawLamps(ctx, v, fenceLampSpots(def.width, def.depth));
+    const coneTool = this.tool === 'cone';
+    drawCones(ctx, v, def.cones, coneTool ? this.selCone : -1, coneTool && !this.drag ? this.hoverCone : -1);
 
     const d = this.drag;
     if (this.tool === 'puddle') {
@@ -2016,10 +2514,20 @@ export class GardenDesigner {
       }
       if (d?.kind === 'pnew') drawPuddleDraft(ctx, v, this.draftPuddle(d), def.puddles.length < MAX_PUDDLES);
     }
-    const color = SURFACE_CSS[this.surface];
-    if (d?.kind === 'line') drawStripPreview(ctx, v, d.ax, d.az, d.bx, d.bz, this.brush, color);
-    else if ((this.tool === 'brush' || this.tool === 'line') && this.cursor.inside && !this.spaceDown && d?.kind !== 'pan') {
-      drawBrushCursor(ctx, v, this.cursor.x, this.cursor.z, this.brush, color);
+    if (d?.kind === 'cnew') drawConeDraft(ctx, v, this.draftCones(d), d.ax, d.az, d.bx, d.bz, MAX_CONES - def.cones.length);
+    const showCursor = (this.tool === 'brush' || this.tool === 'line') && this.cursor.inside && !this.spaceDown && d?.kind !== 'pan';
+    if (this.surface === HEIGHT) {
+      const flatten = this.prefs.hMode === 'flatten';
+      const amount = d?.kind === 'paint' || d?.kind === 'line' ? d.amount : this.heightAmount(this.altDown);
+      const color = flatten ? 'rgb(200,200,190)' : amount >= 0 ? 'rgb(255,196,92)' : 'rgb(110,170,255)';
+      if (d?.kind === 'line') drawStripPreview(ctx, v, d.ax, d.az, d.bx, d.bz, this.prefs.hBrush, color);
+      else if (showCursor) {
+        drawHeightCursor(ctx, v, this.cursor.x, this.cursor.z, this.prefs.hBrush, amount, flatten, heightAtCell(this.layer.grid, this.cursor.x, this.cursor.z));
+      }
+    } else {
+      const color = SURFACE_CSS[this.surface];
+      if (d?.kind === 'line') drawStripPreview(ctx, v, d.ax, d.az, d.bx, d.bz, this.brush, color);
+      else if (showCursor) drawBrushCursor(ctx, v, this.cursor.x, this.cursor.z, this.brush, color);
     }
     // keep the hint pill clear of the scale legend in the bottom-left corner
     const lw = Math.round(drawLegend(ctx, v));
