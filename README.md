@@ -56,7 +56,10 @@ knobs: **their driving** (Beginner … Ace: how much grip they dare to use, brak
 **their car** (70–130 % of yours: your current car setup scaled in top speed, power and grip). There is no score and
 no start or finish — it is a few friends racing for fun: they go round and round on a racing line through the gates,
 take jumps and slow down for mud, pass on the side with room, try not to bump into you (they do sometimes), and get
-themselves going again after a spin. If they get away, cut a corner; **T** lines everybody up behind you again.
+themselves going again after a spin. Stop in their way — on the line, crossways, in a gate — and they work out a way
+round you (backing up and turning if they must, skipping the gate if you block it); one car waits while another one
+is going round, and nobody jumps onto a car parked behind a jump. If they get away, cut a corner; **T** lines
+everybody up behind you again.
 Each opponent has its own colour and its own sound, and their tyres dig the ground like yours.
 
 ## Designing your own garden

@@ -13,6 +13,7 @@ import type { ControlInput } from '../core/types';
 import type { VehiclePhysics } from '../vehicle/VehiclePhysics';
 import { CAR_WIDTH } from '../track/trackGeom';
 import type { RacingLine } from './RacingLine';
+import { arcFree, arcHit, pathClearOfCars, planDetour, planInfo, planSlotFree, type ClearanceField, type DetourPath } from './Detour';
 
 /** where another car is relative to the line (filled by Opponents once per tick) */
 export interface CarOnLine {
@@ -24,12 +25,22 @@ export interface CarOnLine {
   v: number;
   x: number;
   z: number;
+  /** horizontal heading (unit vector) */
+  hx: number;
+  hz: number;
+  /** an opponent manoeuvring round a stopped car (wait behind it rather than go round it as well) */
+  busy: boolean;
 }
 
 /** surface grip the planner's accelerations are given for (pristine dirt patch, like the autopilot) */
 const MU_REF = 0.86;
 /** lateral distance (m) between car centres the driver wants when side by side / passing */
 const SIDE = CAR_WIDTH + 0.16;
+/** half-width and half-length (m) of a car's footprint (wheels, bumpers) */
+const HALF_W = 0.215;
+const HALF_L = 0.29;
+/** a car slower than this (m/s) counts as stopped: a detour goes round it */
+const SLOW = 1.2;
 
 export class OpponentDriver {
   /** 0 (beginner) .. 1 (ace) */
@@ -40,13 +51,19 @@ export class OpponentDriver {
   /** line index the car is at, laps driven (curiosity only) */
   idx = 0;
   laps = 0;
-  /** tests / tuning: last lap times (s), times put back on the line or righted, times it had to back out */
+  /** tests / tuning: last lap times (s), times put back on the line (stuck), times it had to back out blindly */
   readonly lapTimes: number[] = [];
   rescues = 0;
+  /** times righted after a roll (in place) */
+  rights = 0;
   reverses = 0;
   private lapT0 = -1;
   /** what the driver is doing (debug / tests) */
-  mode: 'race' | 'follow' | 'pass' | 'reverse' | 'rescue' = 'race';
+  mode: 'race' | 'follow' | 'pass' | 'reverse' | 'rescue' | 'detour' = 'race';
+  /** tests / tuning: detours planned, planner failures, slowest plan (ms) */
+  detours = 0;
+  planFailures = 0;
+  planMsMax = 0;
 
   private line: RacingLine | null = null;
   private profile = new Float32Array(0);
@@ -65,10 +82,29 @@ export class OpponentDriver {
   private attempts = 0;
   private attemptT0 = -1e9;
   private flippedT = 0;
+  /** time spent pushing hard without moving at all (s) */
+  private lockT = 0;
   private trafficT = 0;
   private followV = Infinity;
   /** time spent stuck behind a slow car (s) */
   private blockedT = 0;
+
+  // ---- detour round a stopped car (see Detour.ts) ----
+  private field: ClearanceField | null = null;
+  private path: DetourPath | null = null;
+  /** path point the car has reached; time without progress (s); time to the next check against the cars (s) */
+  private pIdx = 0;
+  private pStallT = 0;
+  private pCheckT = 0;
+  private pInteg = 0;
+  /** the detour goes round a car (aborted when that car has gone) */
+  private pForCar = false;
+  /** line index of a stopped car to go round (-1: none), set by traffic() */
+  private wantPast = -1;
+  private planCool = 0;
+  /** failed detours in a row (planner found nothing / the car did not get along it) */
+  private fails = 0;
+  private readonly boxes: CarOnLine[] = [];
   private readonly fwd = new THREE.Vector3();
   /** personal line: amplitude (m), waves per lap, phase */
   private readonly pers: [number, number, number];
@@ -96,8 +132,9 @@ export class OpponentDriver {
     return this.seed / 2147483647;
   }
 
-  setLine(line: RacingLine | null): void {
+  setLine(line: RacingLine | null, field: ClearanceField | null = null): void {
     this.line = line;
+    this.field = field;
     const n = line?.n ?? 0;
     this.profile = new Float32Array(n);
     this.mu = new Float32Array(n).fill(MU_REF);
@@ -120,12 +157,22 @@ export class OpponentDriver {
     this.offset = 0;
     this.offsetT = 0;
     this.integ = 0;
-    this.stuckT = this.reverseT = this.flippedT = 0;
+    this.stuckT = this.reverseT = this.flippedT = this.lockT = 0;
     this.attempts = 0;
     this.followV = Infinity;
     this.blockedT = 0;
+    this.path = null;
+    this.wantPast = -1;
+    this.planCool = 0;
+    this.fails = 0;
+    this.reverseT = 0;
     this.mode = 'race';
     this.lapT0 = -1;
+  }
+
+  /** manoeuvring round a stopped car (others wait behind rather than go round it as well) */
+  get busy(): boolean {
+    return this.path !== null || this.reverseT > 0;
   }
 
   /** the car's capabilities changed (settings): plan again */
@@ -282,9 +329,21 @@ export class OpponentDriver {
     const upY = 1 - 2 * (q.x * q.x + q.z * q.z);
     this.flippedT = upY < 0.3 ? this.flippedT + dt : 0;
     if (this.flippedT > 1.6) return this.putBack(i, out, rescue, p.x, p.z);
+    // caught on something (riding on another car, wedged): trying hard either way and not moving at all for long
+    const vGround = Math.hypot(s.velocity.x, s.velocity.z);
+    if (Math.abs(out.throttle) > 0.5 && vGround < 0.15) this.lockT += dt;
+    else if (vGround > 0.3) this.lockT = 0;
+    if (this.lockT > 5) return this.putBack(i, out, rescue);
 
     const speed = s.forwardSpeed;
     const v = Math.abs(speed);
+
+    // ---- on a planned detour round a stopped car ----
+    this.planCool -= dt;
+    if (this.path) {
+      if (this.followPath(car, me, others, dt, out)) return out;
+      if (this.fails >= 4) return this.putBack(i, out, rescue);
+    }
 
     // ---- traffic (30 Hz): pass on the side with room, else follow; keep apart when side by side ----
     this.trafficT -= dt;
@@ -292,14 +351,19 @@ export class OpponentDriver {
       this.trafficT = 1 / 30;
       this.traffic(me, others);
     }
+    // stuck behind a stopped car with no room beside it on the line: plan a way round it
+    if (this.wantPast >= 0 && this.planCool <= 0) {
+      if (this.startDetour(car, me, others, this.wantPast, true) && this.followPath(car, me, others, dt, out)) return out;
+      if (this.fails >= 4) return this.putBack(i, out, rescue);
+    }
     // personal line: a gentle wave around the racing line (bigger for beginners)
     const pAmp = (0.06 + 0.22 * (1 - this.skill)) * this.pers[0];
     const pOff = pAmp * Math.sin((L.s[i] / L.length) * Math.PI * 2 * this.pers[1] + this.pers[2]);
     let target = this.offsetT + pOff;
     const [rr, rl] = this.roomAhead(i, 1 + v * 0.4);
     target = clamp(target, -rl, rr);
-    // lateral moves are gradual (~1.2 m/s sideways)
-    const step = 1.2 * dt;
+    // lateral moves are gradual (at least ~1.2 m/s sideways, a gentle slope at speed)
+    const step = Math.max(1.2, 0.3 * v) * dt;
     this.offset += clamp(target - this.offset, -step, step);
     this.offset = clamp(this.offset, -L.left[i], L.right[i]);
 
@@ -343,6 +407,35 @@ export class OpponentDriver {
     // in the air: wheels straight, a little throttle keeps the nose level for the landing
     if (s.airborne) steer *= 0.2 * (1 - this.skill);
 
+    // ---- slow and turned across the line (after squeezing past a car, a spin): don't drive the arc into a tree or
+    // into a stopped car (pushing it, climbing onto it) ----
+    let guardV = Infinity;
+    if (this.field && !s.airborne && speed > -0.2 && v < 5) {
+      const wb = car.spec.wheelbase;
+      // how far ahead: obstacles a little further than cars (a car next to the line is passed close by on purpose)
+      const d = 0.35 + 0.35 * v;
+      const dCar = 0.3 + 0.2 * v;
+      const k = Math.tan(clamp(steer, -1, 1) * lim) / wb;
+      this.refreshBoxes(others);
+      const free = arcFree(this.field, p.x, p.z, me.hx, me.hz, k, d, this.boxes);
+      if (free < (arcHit.car >= 0 ? dCar : d)) {
+        const blockCar = arcHit.car >= 0 ? this.boxes[arcHit.car] : null;
+        // the tightest turn either way at a crawl (the servo's full range)
+        const kl = Math.tan(car.steerLimit(0.8)) / wb;
+        const dr = arcFree(this.field, p.x, p.z, me.hx, me.hz, kl, d, this.boxes);
+        const dl = arcFree(this.field, p.x, p.z, me.hx, me.hz, -kl, d, this.boxes);
+        if (dr >= d || dl >= d) {
+          steer = dr >= d && (dl < d || steer >= 0) ? 1 : -1;
+          guardV = 1;
+        } else {
+          guardV = 0;
+          // boxed in: a planned way out (backwards first; past the stopped car if that is what is in the way)
+          if (v < 0.4 && this.planCool <= 0 && this.startDetour(car, me, others, blockCar ? blockCar.idx : i, !!blockCar) && this.followPath(car, me, others, dt, out)) return out;
+          if (this.fails >= 4) return this.putBack(i, out, rescue);
+        }
+      }
+    }
+
     // ---- speed: the profile a little ahead (reaction), capped when following ----
     let vT = Infinity;
     const react = Math.max(2, Math.round((0.15 + 0.25 * (1 - this.skill)) * Math.max(v, 2) / ds));
@@ -351,6 +444,11 @@ export class OpponentDriver {
     const offLine = Math.abs(me.off - this.offset);
     if (offLine > 0.5) vT *= clamp(1.25 - offLine * 0.5, 0.45, 1);
     if (this.followV < vT) vT = this.followV;
+    if (guardV < vT) vT = guardV;
+    // turning back to the line much tighter than the line itself (after going round a car, pushed off it): not faster
+    // than that turn allows, or the arc widens into whatever is beside the line
+    const kAbs = Math.abs(kappa);
+    if (kAbs > 0.25) vT = Math.min(vT, Math.max(1.2, Math.sqrt((this.aLat * 1.2 * this.mu[i]) / MU_REF / kAbs)));
     let thr: number;
     const err = vT - v;
     if (err < -0.25) {
@@ -367,6 +465,8 @@ export class OpponentDriver {
     if (thr > 0 && slip > 1.2) thr *= 1 - 0.55 * this.skill * clamp((slip - 1.2) / 2, 0, 1);
     // a sliding tail: ease off; in the air: neutral-ish throttle
     if (thr > 0 && Math.abs(beta) > 0.3) thr *= 1 - 0.5 * (0.3 + 0.7 * this.skill) * clamp((Math.abs(beta) - 0.3) / 0.4, 0, 1);
+    // told to stand (behind a stopped car, boxed in): stand, don't creep
+    if (vT <= 0.01 && v < 0.5) thr = Math.min(thr, 0);
     if (s.airborne) thr = 0.3;
 
     // ---- stuck: back out, then try again; repeatedly stuck -> put back on the line ----
@@ -386,7 +486,10 @@ export class OpponentDriver {
         this.attempts = 0;
         this.attemptT0 = this.clock;
       }
-      if (++this.attempts > 2) return this.putBack(i, out, rescue);
+      if (++this.attempts > 3) return this.putBack(i, out, rescue);
+      // a planned way out (round the car in front, if that is what stops it); else back out blindly
+      const front = this.carInFront(me, others);
+      if (this.planCool <= 0 && this.startDetour(car, me, others, front ? front.idx : i, !!front) && this.followPath(car, me, others, dt, out)) return out;
       this.reverseT = 1.3;
       this.reverses++;
       this.reverseSteer = lat >= 0 ? -1 : 1;
@@ -406,27 +509,53 @@ export class OpponentDriver {
     const n = L.n;
     const ds0 = len / n;
     const v = Math.max(0, me.v);
-    // awareness: an ace looks further ahead and reacts earlier
-    const look = 1.2 + v * (0.35 + 0.45 * this.skill);
+    // awareness: an ace looks further ahead and reacts earlier; everybody sees a stopped car in time to stop
+    const look = Math.max(1.2 + v * (0.35 + 0.45 * this.skill), (v * v) / (2 * 0.6 * this.aBrake) + 2);
     let wantOff = 0;
     let follow = Infinity;
     let passing = false;
     let pushSide = 0;
     let blocker: CarOnLine | null = null;
+    let holding = false;
+    let waiting = false;
+    /** the nearest stopped car ahead near the line (jump caution), line index and distance */
+    let stopIdx = -1;
+    let stopDs = Infinity;
     for (const c of others) {
       let ds = c.s - me.s;
       if (ds > len / 2) ds -= len;
       else if (ds < -len / 2) ds += len;
       const dOff = c.off - this.offset;
-      if (ds > 0.3 && ds < look && Math.abs(dOff) < SIDE) {
+      if (c.v < SLOW && ds > 0.3 && ds < stopDs && Math.abs(c.off) < 1.2) {
+        stopDs = ds;
+        stopIdx = c.idx;
+      }
+      // the other car's footprint along / across the line (a car standing crossways takes more of the width)
+      const ct = Math.min(1, Math.abs(c.hx * L.tx[c.idx] + c.hz * L.tz[c.idx]));
+      const cs = Math.sqrt(1 - ct * ct);
+      const side = HALF_W + ct * HALF_W + cs * HALF_L + 0.14;
+      const lonHalf = ct * HALF_L + cs * HALF_W;
+      if (ds > 0.3 && ds < look && Math.abs(dOff) >= side && Math.abs(dOff) < side + 0.35 && v - c.v > -0.3 && !passing && pushSide === 0) {
+        // beside my line just clear of it (I moved over to pass it): hold this line until past it
+        wantOff = this.offsetT;
+        holding = true;
+      }
+      if (ds > 0.3 && ds < look && Math.abs(dOff) < side) {
         // a car ahead on (or near) my line
         const closing = v - c.v;
         if (closing > -0.3) {
           const [rr, rl] = this.roomAhead(me.idx, ds + 2.5);
-          const goRight = c.off + SIDE;
-          const goLeft = c.off - SIDE;
+          const goRight = c.off + side;
+          const goLeft = c.off - side;
           const okR = goRight <= rr;
           const okL = -goLeft <= rl;
+          // a car going round a stopped one (busy): wait behind it, out of its way
+          if (c.busy) {
+            const cap = Math.max(0, Math.min(c.v, 0) + (ds - (HALF_L + lonHalf + 1.1)) * 1.5);
+            if (cap < follow) follow = cap;
+            waiting = true;
+            continue;
+          }
           if (okR || okL) {
             // the side with room nearest to where I am (prefer the inside of the coming corner on a tie)
             const kAhead = L.k[(me.idx + Math.round(3 / ds0)) % n];
@@ -435,10 +564,13 @@ export class OpponentDriver {
             wantOff = right ? goRight : goLeft;
             passing = true;
           }
-          if (!passing || ds < 0.9) {
-            // no room (or too close to dive past): keep a gap
-            const gap = 0.75 + 0.25 * (1 - this.skill);
-            const cap = Math.max(0, c.v + (ds - gap) * 1.5);
+          if (!passing || ds < HALF_L + lonHalf + 0.3) {
+            // no room (or too close to dive past): keep a gap (more behind a stopped car: room to go round it), and
+            // brake in time for it
+            const gap = HALF_L + lonHalf + (c.v < SLOW ? 0.45 + 0.2 * (1 - this.skill) : 0.17 + 0.25 * (1 - this.skill));
+            const cv = Math.max(0, c.v);
+            const room = ds - gap;
+            const cap = room <= 0 ? Math.max(0, cv + room * 2) : Math.min(cv + room * 2.2, Math.sqrt(cv * cv + 2 * 0.6 * this.aBrake * room));
             if (cap < follow) {
               follow = cap;
               blocker = c;
@@ -450,26 +582,19 @@ export class OpponentDriver {
         pushSide += dOff >= 0 ? -(SIDE - Math.abs(dOff)) : SIDE - Math.abs(dOff);
       }
     }
-    // stuck behind a stopped / crawling car: after a moment (beginners hesitate longer) go round it on the side with
-    // the most room right there, slowly if it is tight
-    if (blocker && blocker.v < 1.2) this.blockedT += 1 / 30;
+    // stuck behind a stopped / crawling car with no room beside it on the line: after a moment (beginners hesitate
+    // longer) plan a way round it (drive() does, Detour.ts)
+    if (blocker && blocker.v < SLOW) this.blockedT += 1 / 30;
     else this.blockedT = Math.max(0, this.blockedT - 2 / 30);
-    if (blocker && this.blockedT > 0.7 + 1.3 * (1 - this.skill)) {
-      let rr = Infinity, rl = Infinity;
-      for (let k = -3; k <= 6; k++) {
-        const j = (((blocker.idx + k) % n) + n) % n;
-        rr = Math.min(rr, L.right[j]);
-        rl = Math.min(rl, L.left[j]);
-      }
-      const spaceR = rr - blocker.off, spaceL = rl + blocker.off;
-      const right = spaceR >= spaceL;
-      wantOff = right ? Math.min(rr, blocker.off + SIDE) : -Math.min(rl, SIDE - blocker.off);
-      passing = true;
-      const tight = (right ? spaceR : spaceL) < SIDE;
-      follow = tight ? 0.8 : Math.max(follow, 1.5);
-    }
+    this.wantPast = blocker && !waiting && blocker.v < SLOW && this.blockedT > 0.3 + 0.9 * (1 - this.skill) ? blocker.idx : -1;
     if (pushSide !== 0) wantOff = this.offset + pushSide;
-    this.offsetT = passing || pushSide !== 0 ? wantOff : this.offsetT * 0.92;
+    this.offsetT = passing || holding || pushSide !== 0 ? wantOff : this.offsetT * 0.92;
+    // a stopped car just beyond a crest (a jump): stay on the ground there, don't land on it
+    if (stopIdx >= 0 && stopDs < look + 6) {
+      const lim = this.crestLimit(me.idx, stopIdx);
+      if (lim < follow) follow = lim;
+    }
+    if (waiting) this.blockedT = 0;
     this.followV = follow;
     this.mode = follow < Infinity && !passing ? 'follow' : passing ? 'pass' : 'race';
   }
@@ -478,13 +603,291 @@ export class OpponentDriver {
    * Stuck: back on the line a little ahead. On its roof (`atX`, `atZ` given): righted where it lies, facing along
    * the line.
    */
+  /**
+   * Speed (m/s) to drive now so the car stays on the ground over the crests between line index `from` and `to`
+   * (braking for them in time); Infinity without crests.
+   */
+  private crestLimit(from: number, to: number): number {
+    const L = this.line!;
+    const n = L.n;
+    const ds = L.length / n;
+    const aB = 0.6 * this.aBrake;
+    let lim = Infinity;
+    for (let k = 1, j = (from + 1) % n; j !== to && k < n; k++, j = (j + 1) % n) {
+      const c = this.crest[j];
+      if (c > 0.05) {
+        const vc = Math.sqrt(9.81 / c) * 0.7;
+        const v = Math.sqrt(vc * vc + 2 * aB * k * ds);
+        if (v < lim) lim = v;
+      }
+    }
+    return lim;
+  }
+
+  /** the nearest car just in front of this one (touching or nearly), or null */
+  private carInFront(me: CarOnLine, others: CarOnLine[]): CarOnLine | null {
+    const len = this.line!.length;
+    let best: CarOnLine | null = null;
+    let bd = Infinity;
+    for (const c of others) {
+      let ds = c.s - me.s;
+      if (ds > len / 2) ds -= len;
+      else if (ds < -len / 2) ds += len;
+      const d = Math.hypot(c.x - me.x, c.z - me.z);
+      if (ds > -0.15 && d < 1.0 && d < bd) {
+        bd = d;
+        best = c;
+      }
+    }
+    return best;
+  }
+
+  /**
+   * Plan a detour from where the car is to the racing line past line index `pastIdx` (a stopped car there), keeping
+   * clear of the slow cars. True when there is one (then followed by followPath).
+   */
+  private startDetour(car: VehiclePhysics, me: CarOnLine, others: CarOnLine[], pastIdx: number, forCar: boolean): boolean {
+    const L = this.line!;
+    this.wantPast = -1;
+    if (!this.field) return false;
+    // another car planned a moment ago: try again shortly (no two searches in one frame)
+    if (!planSlotFree()) {
+      this.planCool = 0.05;
+      return false;
+    }
+    const n = L.n;
+    const ds = L.length / n;
+    if ((pastIdx - me.idx + n) % n > n / 2) pastIdx = me.idx;
+    this.refreshBoxes(others);
+    const q = car.state.quaternion;
+    const hx = -2 * (q.x * q.z + q.w * q.y), hz = -(1 - 2 * (q.x * q.x + q.y * q.y));
+    const hl = Math.hypot(hx, hz) || 1;
+    // the tightest turn it can make (a little margin for the servo and the tyres)
+    const kMax = (Math.tan(car.steerLimit(0)) / car.spec.wheelbase) * 0.8;
+    const p = car.state.position;
+    const t0 = performance.now();
+    let path: DetourPath | null = null;
+    for (const past of [1.4, 2.8]) {
+      const a = (pastIdx + Math.round(past / ds)) % n;
+      const b = (a + Math.round(1.5 / ds)) % n;
+      path = planDetour(this.field, L, p.x, p.z, hx / hl, hz / hl, a, b, kMax, this.boxes);
+      // (a search that ran out of time is not followed by another one at once: try again in a moment)
+      if (path || planInfo.timedOut) break;
+    }
+    const ms = performance.now() - t0;
+    if (ms > this.planMsMax) this.planMsMax = ms;
+    if (!path) {
+      this.planCool = 0.8;
+      this.planFailures++;
+      this.fails++;
+      return false;
+    }
+    this.path = path;
+    this.pIdx = 0;
+    this.pStallT = 0;
+    this.pCheckT = 0.25;
+    this.pInteg = 0;
+    this.pForCar = forCar;
+    this.detours++;
+    this.mode = 'detour';
+    return true;
+  }
+
+  /** the cars a detour keeps clear of: the slow ones (live objects, they keep their places updated) */
+  private refreshBoxes(others: CarOnLine[]): void {
+    this.boxes.length = 0;
+    for (const c of others) if (Math.abs(c.v) < 1.5) this.boxes.push(c);
+  }
+
+  /** last point of the stretch driven in one gear, from path point k */
+  private static segEnd(P: DetourPath, k: number): number {
+    const gear = P.dir[Math.min(k + 1, P.n - 1)];
+    let e = Math.min(k + 1, P.n - 1);
+    while (e + 1 < P.n && P.dir[e + 1] === gear) e++;
+    return e;
+  }
+
+  /** the detour is over (done, given up, or to be planned again): back to racing from where the car is */
+  private endPath(me: CarOnLine, how: 'done' | 'failed' | 'replan'): false {
+    const L = this.line!;
+    this.path = null;
+    this.mode = 'race';
+    if (how === 'done') {
+      this.fails = 0;
+      this.attempts = 0;
+    } else if (how === 'failed') {
+      this.fails++;
+      this.planCool = 0.3;
+    }
+    this.offset = clamp(me.off, -L.left[me.idx], L.right[me.idx]);
+    this.offsetT = 0;
+    this.blockedT = 0;
+    this.stuckT = 0;
+    this.integ = 0;
+    return false;
+  }
+
+  /**
+   * Drive along the planned detour: pure pursuit on its points, forwards or backwards as planned, slowly. False when
+   * the detour is over (finished, the stopped car drove off, or it failed): the caller drives normally.
+   */
+  private followPath(car: VehiclePhysics, me: CarOnLine, others: CarOnLine[], dt: number, out: ControlInput): boolean {
+    const P = this.path!;
+    const L = this.line!;
+    const s = car.state;
+    const p = s.position;
+    let e = OpponentDriver.segEnd(P, this.pIdx);
+    // progress: the nearest point of this gear's stretch (looking a little ahead)
+    let best = this.pIdx, bd = Infinity;
+    for (let k = this.pIdx; k <= Math.min(e, this.pIdx + 10); k++) {
+      const d = (P.x[k] - p.x) ** 2 + (P.z[k] - p.z) ** 2;
+      if (d < bd) {
+        bd = d;
+        best = k;
+      }
+    }
+    if (best > this.pIdx) {
+      this.pIdx = best;
+      this.pStallT = 0;
+    } else this.pStallT += dt;
+    // the end of the stretch reached (close to it, or past it in the direction of travel): next gear, or done
+    for (let guard = 0; guard < 4; guard++) {
+      const ex = P.x[e], ez = P.z[e];
+      const mx = P.x[e] - P.x[e - 1], mz = P.z[e] - P.z[e - 1];
+      const past = ((p.x - ex) * mx + (p.z - ez) * mz) / (Math.hypot(mx, mz) || 1);
+      const last = e >= P.n - 1;
+      if (Math.hypot(p.x - ex, p.z - ez) > (last ? 0.35 : 0.18) && past < 0 && !(last && P.dir[e] > 0 && e - this.pIdx <= 2)) break;
+      if (last) return this.endPath(me, 'done');
+      this.pIdx = e;
+      this.pStallT = 0;
+      e = OpponentDriver.segEnd(P, e);
+    }
+    const gear = P.dir[Math.min(this.pIdx + 1, P.n - 1)];
+    // pushed off it, or not getting along it: plan again (counts as a failure)
+    if (bd > 0.5 * 0.5 || this.pStallT > 2.2) {
+      this.endPath(me, 'failed');
+      return this.fails < 4 && this.startDetour(car, me, others, this.idxPast(me), this.pForCar) && this.followPath(car, me, others, dt, out);
+    }
+    // 4 times a second: has the stopped car gone (then race on), or has a car moved into the way (plan again)?
+    this.pCheckT -= dt;
+    if (this.pCheckT <= 0) {
+      this.pCheckT = 0.25;
+      this.refreshBoxes(others);
+      if (this.pForCar && gear > 0) {
+        // still a stopped car ahead of / beside me near the line? (else it drove off, or I am past it)
+        let near = false;
+        for (const c of this.boxes) {
+          let ds = c.s - me.s;
+          if (ds > L.length / 2) ds -= L.length;
+          else if (ds < -L.length / 2) ds += L.length;
+          if (ds > -0.8 && ds < 4 && Math.abs(c.off - me.off) < 1.5) near = true;
+        }
+        const f = me.hx * L.tx[me.idx] + me.hz * L.tz[me.idx];
+        if (!near && f > 0.8) return this.endPath(me, 'done');
+      }
+      if (!pathClearOfCars(P, this.pIdx, Math.min(P.n - 1, this.pIdx + 14), this.boxes)) {
+        this.endPath(me, 'replan');
+        return this.startDetour(car, me, others, this.idxPast(me), this.pForCar) && this.followPath(car, me, others, dt, out);
+      }
+    }
+
+    const sp = s.forwardSpeed;
+    // ---- steering: pure pursuit on the path (the same circle forwards and backwards) ----
+    const look = gear > 0 ? 0.3 + 0.1 * Math.abs(sp) : 0.3;
+    let t = this.pIdx;
+    let acc = 0;
+    while (t < e && acc < look) {
+      acc += Math.hypot(P.x[t + 1] - P.x[t], P.z[t + 1] - P.z[t]);
+      t++;
+    }
+    const fx = me.hx, fz = me.hz;
+    const dx = P.x[t] - p.x, dz = P.z[t] - p.z;
+    const lat = dx * -fz + dz * fx;
+    const lon = dx * fx + dz * fz;
+    const lim = Math.max(0.05, car.steerLimit(Math.abs(sp)));
+    let steer = Math.atan(((2 * lat) / Math.max(0.04, dx * dx + dz * dz)) * car.spec.wheelbase) / lim;
+    if (gear > 0 && lon < 0) steer = Math.sign(lat || 1);
+
+    // ---- speed: slow, easing into the gear changes; stop if a car is right in the way ----
+    let rem = 0;
+    for (let k = this.pIdx; k < e; k++) rem += Math.hypot(P.x[k + 1] - P.x[k], P.z[k + 1] - P.z[k]);
+    let vT = gear > 0 ? 1.1 + 1.2 * this.skill : 0.9;
+    if (e < P.n - 1) vT = Math.min(vT, Math.sqrt(2 * 1.2 * Math.max(0, rem - 0.05)) + 0.12);
+    // the bends just ahead: slow enough for the servo's range there (it shrinks with speed)
+    let kPath = 0;
+    for (let k = this.pIdx; k < Math.min(e, this.pIdx + 4); k++) {
+      let da = P.a[k + 1] - P.a[k];
+      da -= Math.round(da / (Math.PI * 2)) * Math.PI * 2;
+      const dk = Math.abs(da) / (Math.hypot(P.x[k + 1] - P.x[k], P.z[k + 1] - P.z[k]) || 1);
+      if (dk > kPath) kPath = dk;
+    }
+    if (kPath > 0.2) {
+      const need = Math.atan(kPath * car.spec.wheelbase * 1.1);
+      const max0 = car.steerLimit(0);
+      vT = Math.min(vT, need >= max0 ? 0.6 : Math.max(0.6, (max0 / need - 1) / Math.max(0.01, car.spec.steering.speedSensitivity)));
+    }
+    if (!pathClearOfCars(P, this.pIdx, Math.min(e, this.pIdx + 2), this.boxes)) vT = 0;
+    let thr: number;
+    if (gear > 0) {
+      if (sp < -0.3) thr = 0.6;
+      else {
+        const err = vT - sp;
+        if (err >= 0) {
+          this.pInteg = clamp(this.pInteg + err * dt * 0.8, 0, 0.5);
+          thr = clamp(0.22 + 0.4 * err + this.pInteg, 0, 0.8);
+        } else {
+          this.pInteg = Math.max(0, this.pInteg - dt);
+          thr = sp > 0.3 ? clamp(err * 0.8, -0.7, -0.06) : 0;
+        }
+      }
+    } else {
+      const vr = -sp;
+      if (sp > 0.3) thr = -0.7;
+      else {
+        const err = vT - vr;
+        if (err >= 0) {
+          this.pInteg = clamp(this.pInteg + err * dt * 1.2, 0, 0.6);
+          thr = -clamp(0.45 + 0.5 * err + this.pInteg, 0.06, 1);
+        } else {
+          this.pInteg = Math.max(0, this.pInteg - dt);
+          thr = vr > 0.8 && err < -0.3 ? 0.3 : -0.06;
+        }
+      }
+    }
+    if (vT === 0 && Math.abs(sp) < 0.3) thr = 0;
+    this.mode = 'detour';
+    out.throttle = thr;
+    out.steer = clamp(steer, -1, 1);
+    return true;
+  }
+
+  /** line index to rejoin past: the stopped car nearest ahead (within a few metres), else where the car is */
+  private idxPast(me: CarOnLine): number {
+    const L = this.line!;
+    const len = L.length;
+    let best = me.idx;
+    let bd = 4;
+    for (const c of this.boxes) {
+      let ds = c.s - me.s;
+      if (ds > len / 2) ds -= len;
+      else if (ds < -len / 2) ds += len;
+      if (ds > -0.5 && ds < bd) {
+        bd = ds;
+        best = c.idx;
+      }
+    }
+    return best;
+  }
+
   private putBack(i: number, out: ControlInput, rescue: (x: number, z: number, yaw: number) => void, atX?: number, atZ?: number): ControlInput {
     const L = this.line!;
     const j = atX === undefined ? (i + Math.round(1.0 / (L.length / L.n))) % L.n : i;
     rescue(atX ?? L.x[j], atZ ?? L.z[j], Math.atan2(-L.tx[j], -L.tz[j]));
-    this.rescues++;
+    if (atX === undefined) this.rescues++;
+    else this.rights++;
     this.mode = 'rescue';
-    this.stuckT = this.reverseT = this.flippedT = 0;
+    this.path = null;
+    this.stuckT = this.reverseT = this.flippedT = this.lockT = 0;
     this.attempts = 0;
     this.attemptT0 = this.clock;
     this.offset = this.offsetT = 0;

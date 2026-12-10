@@ -17,6 +17,7 @@ import { VehiclePhysics } from '../vehicle/VehiclePhysics';
 import { DEFAULT_SPEC } from '../vehicle/VehicleSpec';
 import { OpponentDriver, type CarOnLine } from './OpponentDriver';
 import { buildRacingLine, type RacingLine } from './RacingLine';
+import { ClearanceField, planClock } from './Detour';
 
 export const MAX_OPPONENTS = 5;
 
@@ -74,6 +75,7 @@ export class Opponents {
   carFactor = 1;
   private setup: OpponentCarSetup = { carTopSpeed: 55, carAccel: 0.85, carTurning: 0.9, carLock: 1 };
   private line: RacingLine | null = null;
+  private field: ClearanceField | null = null;
   private track: TrackDef | null = null;
   private readonly all: CarOnLine[] = [];
   private readonly sph: Float64Array[] = [];
@@ -81,7 +83,7 @@ export class Opponents {
   private warnedNoTrack = false;
   private readonly others: CarOnLine[] = [];
   private readonly soundArr: VehicleState[] = [];
-  private readonly playerOnLine: CarOnLine = { idx: 0, s: 0, off: 0, v: 0, x: 0, z: 0 };
+  private readonly playerOnLine: CarOnLine = { idx: 0, s: 0, off: 0, v: 0, x: 0, z: 0, hx: 0, hz: -1, busy: false };
   private playerIdx = 0;
 
   constructor(
@@ -158,7 +160,9 @@ export class Opponents {
   setTrack(t: TrackDef | null): void {
     this.track = t;
     this.line = t && t.gates.length >= 2 ? buildRacingLine(t) : null;
-    for (const o of this.list) o.driver.setLine(this.line);
+    // the garden's clearance field for the drivers' detour planner (static obstacles + fence)
+    this.field = this.line ? new ClearanceField() : null;
+    for (const o of this.list) o.driver.setLine(this.line, this.field);
     this.refresh();
   }
 
@@ -200,11 +204,15 @@ export class Opponents {
   step(dt: number): void {
     const act = this.active;
     if (!act.length) return;
+    planClock.t += dt;
     // where everybody is on the line (the player first)
     const all = this.all;
     all.length = 0;
     all.push(this.locate(this.player, -1, this.playerOnLine));
-    for (const o of act) all.push(this.locate(o.physics, o.driver.idx, o.onLine));
+    for (const o of act) {
+      all.push(this.locate(o.physics, o.driver.idx, o.onLine));
+      o.onLine.busy = o.driver.busy;
+    }
     for (let k = 0; k < act.length; k++) {
       const o = act[k];
       const others = this.others;
@@ -246,6 +254,12 @@ export class Opponents {
     out.v = v.x * L.tx[best] + v.z * L.tz[best];
     out.x = p.x;
     out.z = p.z;
+    // heading (car forward = -Z of the chassis), horizontal
+    const q = car.state.quaternion;
+    const hx = -2 * (q.x * q.z + q.w * q.y), hz = -(1 - 2 * (q.x * q.x + q.y * q.y));
+    const hl = Math.hypot(hx, hz) || 1;
+    out.hx = hx / hl;
+    out.hz = hz / hl;
     return out;
   }
 
@@ -410,12 +424,12 @@ export class Opponents {
     const model = new CarModel(DEFAULT_SPEC, { quality: this.quality, opponent: { hue: pal.hue, tint: pal.tint, name: `opponent-${pal.name}` } });
     this.scene.add(model.root);
     const driver = new OpponentDriver(k + 1, (x, z) => this.ground.sample(x, z, _surf).mu, (x, z) => this.ground.heightAt(x, z));
-    driver.setLine(this.line);
+    driver.setLine(this.line, this.field);
     const s = physics.state;
     const o: Opponent = {
       physics, model, driver, ctl: makeControlInput(),
       render: { ...s, position: s.position.clone(), quaternion: s.quaternion.clone() },
-      onLine: { idx: 0, s: 0, off: 0, v: 0, x: 0, z: 0 },
+      onLine: { idx: 0, s: 0, off: 0, v: 0, x: 0, z: 0, hx: 0, hz: -1, busy: false },
       base: { stallTorque: spec.drivetrain.stallTorque, grip: spec.tire.grip },
       rescue: (x, z, yaw) => this.rescue(o, x, z, yaw),
     };

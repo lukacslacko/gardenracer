@@ -87,8 +87,11 @@ Below: what is still open, roughly by priority. Area names refer to the module m
   parked away; how racing against them feels (bumping, overtaking, how far they get away) needs a human.
 - The racing line ignores surface grip: with few gates it happily cuts across the lawn (legal, like for the player).
   A grip term in RacingLine's relaxation would keep it on the dirt where that is faster.
-- Opponents never use the handbrake; they slow for a stopped car and go round it, but do not plan around a car that is
-  merely slow far ahead. Five cars on a 16 m oval are crowded (lots of contacts).
+- Opponents never use the handbrake. They go round a stopped car (planned detour, Detour.ts) but not round a car that
+  is merely slow (they follow it, or pass when the line has room). The detour planner sees the other cars where they
+  are now (no prediction): a car that drives into a detour makes them stop and plan again. If no way round exists at
+  all (a car parked in the only gap), a marshal puts them past it after a few tries. Five cars on a 16 m oval are
+  crowded (lots of contacts).
 - Opponents do not push grass blades aside (only the player's car feeds the grass shader); their tyres still flatten
   and wear the turf through the ground model.
 - No positions / gaps on the HUD (deliberately: no scoring). Names over the cars could help to tell them apart at a

@@ -30,7 +30,7 @@ garden. Tracks (`TrackStore`) and ground saves (`Persistence`) are stored per ga
 `src/designer/` and must not import three.js or `layout.ts` (pure modules like `gardenDef.ts` / `softness.ts` are
 fine); playing a garden reloads the page.
 
-### Opponents (`src/game/Opponents.ts`, `OpponentDriver.ts`, `RacingLine.ts`)
+### Opponents (`src/game/Opponents.ts`, `OpponentDriver.ts`, `RacingLine.ts`, `Detour.ts`)
 Up to 5 AI cars (Settings → Opponents: count, `aiSkill` 0..1, `aiCar` 0.7..1.3) race round the active track. Each is
 a full `VehiclePhysics` with its own `carId` (1..): its wheels use their own slots in the ground model
 (`WheelGroundContact.wheel = carId * 4 + i`, `simWheel` MAXW = 32), its `impact` / `bushContact` events carry `car`,
@@ -43,9 +43,24 @@ programs), and no real light (lens LEDs and tail glow only — the lights budget
 for low bending energy plus a little path length (`LINE_TUNE.shorten`), clear of obstacles and the fence, resampled
 every 0.25 m with curvature and free lateral room per point. `OpponentDriver`: speed profile from curvature, live
 surface grip (ruts, mud) and jump crests (lands before the next corner), braking pass; pure pursuit with a lateral
-offset; traffic (pass on the side with room, follow, go round a stopped car after a moment, make room side by side);
+offset; traffic (pass on the side with room — the other car's footprint across the line from its heading, so a car
+standing crossways takes more — hold the line while beside a car, follow / stop in time, make room side by side,
+wait behind a car that is going round a stopped one (`CarOnLine.busy`), no jumping onto a stopped car behind a crest);
 counter-steer and throttle care in slides, wheels straight in the air; stuck / roof recovery (rescue = righted in
-place or put back on the line). Skill sets grip use, braking, steering noise, corner misjudgement, wheelspin and
+place or put back on the line; also after 5 s of pushing hard without moving, e.g. riding on another car).
+**Going round a stopped car** (`Detour.ts`): when there is no room beside it on the line (or the car is stuck, or
+boxed in), `planDetour` runs a small hybrid A* over the car's own moves — arcs of its turning circle (tightest at 0.8
+of the servo's full range), forwards and backwards, 0.2 m steps, 0.1 m x 32-heading lattice — from where the car is
+to the racing line 1.4 m (else 2.8 m) past the stopped car, arriving along it. Footprint = 3 circles; obstacles from
+a `ClearanceField` of the garden (distance to obstacles / fence, 8 cm cells, built per track), the slow cars as boxes;
+gates are ignored (a blocked gate is skipped). A car that starts out touching something may move 1.2 m without
+getting closer (getting out). Heuristic: a grid Dijkstra from the goal round the obstacles. Limits: 6000 states /
+5 ms, and one search per 40 ms of game time for all the cars (`planClock`); typical 1–3 ms, worst ~7 ms. The
+driver follows the plan by pure pursuit at a crawl (slower in the tight bends: the servo range shrinks with speed),
+re-plans when a car moves into it or it gets off it, and drops it when the stopped car drives off. Below 5 m/s a
+guard projects the steering arc against the field and the stopped cars: tighter turn at a crawl, or stop and plan.
+Test (player parked at random spots / angles and in every gate, 1–2 opponents, all skills, both built-in tracks):
+352 of 352 got past without a marshal, mostly in 2–5 s. Skill sets grip use, braking, steering noise, corner misjudgement, wheelspin and
 awareness (each driver ± a little, and its own gentle deviation from the line). Calibrated on the Garden Loop (laps,
 player parked away): skill 1 ≈ 9.6 s, 0.8 ≈ 10.0, 0.6 ≈ 10.6, 0.2 ≈ 11.8; aiCar 0.8 / 1 / 1.2 ≈ 10.9 / 10.3 / 9.7 s.
 `Opponents.contacts()`: car against car (sphere sets of hull, cab, wing, bumpers, wheels), two-body impulses with a
