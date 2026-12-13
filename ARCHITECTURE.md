@@ -30,7 +30,7 @@ garden. Tracks (`TrackStore`) and ground saves (`Persistence`) are stored per ga
 `src/designer/` and must not import three.js or `layout.ts` (pure modules like `gardenDef.ts` / `softness.ts` are
 fine); playing a garden reloads the page.
 
-### Opponents (`src/game/Opponents.ts`, `OpponentDriver.ts`, `RacingLine.ts`, `Detour.ts`)
+### Opponents (`src/game/`)
 Up to 5 AI cars (Settings → Opponents: count, `aiSkill` 0..1, `aiCar` 0.7..1.3) race round the active track. Each is
 a full `VehiclePhysics` with its own `carId` (1..): its wheels use their own slots in the ground model
 (`WheelGroundContact.wheel = carId * 4 + i`, `simWheel` MAXW = 32), its `impact` / `bushContact` events carry `car`,
@@ -41,13 +41,26 @@ programs), and no real light (lens LEDs and tail glow only — the lights budget
 (`setTuning`) scaled by `aiCar` in motor speed, stall torque and tyre grip.
 `RacingLine.buildRacingLine(track)`: a closed line through every gate's passage (in the gate's direction), relaxed
 for low bending energy plus a little path length (`LINE_TUNE.shorten`), clear of obstacles and the fence, resampled
-every 0.25 m with curvature and free lateral room per point. `OpponentDriver`: speed profile from curvature, live
-surface grip (ruts, mud) and jump crests (lands before the next corner), braking pass; pure pursuit with a lateral
-offset; traffic (pass on the side with room — the other car's footprint across the line from its heading, so a car
-standing crossways takes more — hold the line while beside a car, follow / stop in time, make room side by side,
-wait behind a car that is going round a stopped one (`CarOnLine.busy`), no jumping onto a stopped car behind a crest);
-counter-steer and throttle care in slides, wheels straight in the air; stuck / roof recovery (rescue = righted in
-place or put back on the line; also after 5 s of pushing hard without moving, e.g. riding on another car).
+every 0.25 m with curvature and free lateral room per point. This reference stays fixed so the cars can compare
+positions even as the fast route changes.
+
+`TerrainLine` surveys 33 possible offsets at 15 cm spacing, out to 2.4 m either side where gates, bends and
+obstacles allow. Each sample scores both tyre tracks using the live grip, rolling resistance, wet softness, water
+depth and wear relative to the pristine surface. Dynamic programming picks a closed route, charging for lateral
+moves. The route can cross water when no better way exists. All drivers share one initial survey and refresh two
+cross-sections per tick. Each sweep updates the smoothed offsets, curvature, grip and jump measurements.
+
+`OpponentDriver` builds a speed profile for that route using its own grip budget, corner errors, jump limits and
+backwards braking pass. The profile keeps a positive minimum speed across crests with no run-out. Traffic and
+collision checks can still demand a full stop. Pure pursuit steers towards a point on the route with a slowly
+changing, seeded aim error. Drivers differ in reaction time, braking margin, slide correction and throttle control.
+The physics handles ruts and slides for every car.
+
+`Racecraft` updates at 30 Hz. It estimates where cars will overlap, compares both passing sides for surface cost,
+clearance and other traffic, and favours sticking to an open side. Drivers can brake later to pass or cover the
+inside when pressed. They leave space alongside, wait behind a manoeuvring car and slow for a stopped car beyond
+a crest. `OpponentDriver` keeps control of reversing and recovery.
+
 **Going round a stopped car** (`Detour.ts`): when there is no room beside it on the line (or the car is stuck, or
 boxed in), `planDetour` runs a small hybrid A* over the car's own moves — arcs of its turning circle (tightest at 0.8
 of the servo's full range), forwards and backwards, 0.2 m steps, 0.1 m x 32-heading lattice — from where the car is
@@ -59,10 +72,9 @@ getting closer (getting out). Heuristic: a grid Dijkstra from the goal round the
 driver follows the plan by pure pursuit at a crawl (slower in the tight bends: the servo range shrinks with speed),
 re-plans when a car moves into it or it gets off it, and drops it when the stopped car drives off. Below 5 m/s a
 guard projects the steering arc against the field and the stopped cars: tighter turn at a crawl, or stop and plan.
-Test (player parked at random spots / angles and in every gate, 1–2 opponents, all skills, both built-in tracks):
-352 of 352 got past without a marshal, mostly in 2–5 s. Skill sets grip use, braking, steering noise, corner misjudgement, wheelspin and
-awareness (each driver ± a little, and its own gentle deviation from the line). Calibrated on the Garden Loop (laps,
-player parked away): skill 1 ≈ 9.6 s, 0.8 ≈ 10.0, 0.6 ≈ 10.6, 0.2 ≈ 11.8; aiCar 0.8 / 1 / 1.2 ≈ 10.9 / 10.3 / 9.7 s.
+After repeated failed detours or five seconds pushing hard without moving, a marshal puts the car back on the line.
+A car on its roof is righted in place.
+
 `Opponents.contacts()`: car against car (sphere sets of hull, cab, wing, bumpers, wheels), two-body impulses with a
 separation bias, once per tick. `regroup()` (Game: after placing the player on T, track activation, init) lines them
 up on the line behind the start. Opponents' sounds: `AudioEngine.updateOpponents()` (a `CarSound` per car, equal-power
@@ -242,6 +254,10 @@ devicePixelRatio change (moving the window to another display) resizes the pipel
 ≥ 60 fps steady while driving with particles; init ≤ 3 s. Simulation (physics + ground) ≤ 3 ms/frame.
 
 ## Testing & debugging
+
+`npm run test:opponents` runs the drivers, vehicle physics, contacts, ground, puddle model and lap timer in
+Node. Vite loads the TypeScript with a fresh layout per garden. Only the car visuals are stubbed. Scenarios cover
+dry and flooded routes, mixed surfaces, repeated gravel laps, passing and defending, a parked player and a full grid.
 
 `node scripts/shot.mjs` starts a private Vite server and headless Chrome (real GPU via the platform's ANGLE backend:
 Metal on macOS, Direct3D 11 on Windows — `scripts/chrome.mjs`; override with `CHROME_PATH` / `ANGLE`), loads the game,

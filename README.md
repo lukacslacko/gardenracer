@@ -53,14 +53,15 @@ The controller rumbles on impacts and hard landings; Settings → **Controller v
 
 Settings → **Opponents**: up to five AI cars race round the active track with you (pick or make one with **M**). Two
 knobs: **their driving** (Beginner … Ace: how much grip they dare to use, braking, line, mistakes, racecraft) and
-**their car** (70–130 % of yours: your current car setup scaled in top speed, power and grip). There is no score and
-no start or finish — it is a few friends racing for fun: they go round and round on a racing line through the gates,
-take jumps and slow down for mud, pass on the side with room, try not to bump into you (they do sometimes), and get
-themselves going again after a spin. Stop in their way — on the line, crossways, in a gate — and they work out a way
-round you (backing up and turning if they must, skipping the gate if you block it); one car waits while another one
-is going round, and nobody jumps onto a car parked behind a jump. If they get away, cut a corner; **T** lines
-everybody up behind you again.
-Each opponent has its own colour and its own sound, and their tyres dig the ground like yours.
+**their car** (70–130 % of yours: your current car setup scaled in top speed, power and grip). There is no scoring or finish. **T** lines everybody up behind you again.
+
+Drivers compare the grip, drag, water and ruts under both tyre tracks. They can take a longer way round a puddle
+or keep moving through it when a gate leaves no dry route. Each driver varies their aim and takes time to correct a
+slide, even at Ace. All cars use the same ground and tyre physics.
+
+In traffic, opponents look for room to pass, cover the inside of a bend and leave space for a car alongside.
+They can still bump into you. If you stop across a gate, they can back up and take a detour, skipping the blocked
+gate if necessary. Each opponent has its own colour and sound.
 
 ## Designing your own garden
 

@@ -10,13 +10,15 @@
 import * as THREE from 'three';
 import type { QualitySettings } from '../core/config';
 import { bus } from '../core/events';
-import { makeControlInput, makeSurfaceSample, type ControlInput, type TrackDef, type VehicleState } from '../core/types';
+import { makeControlInput, type ControlInput, type TrackDef, type VehicleState } from '../core/types';
 import type { GroundSim } from '../ground/GroundSim';
 import { CarModel } from '../vehicle/CarModel';
 import { VehiclePhysics } from '../vehicle/VehiclePhysics';
 import { DEFAULT_SPEC } from '../vehicle/VehicleSpec';
-import { OpponentDriver, type CarOnLine } from './OpponentDriver';
+import { OpponentDriver } from './OpponentDriver';
 import { buildRacingLine, type RacingLine } from './RacingLine';
+import type { CarOnLine } from './Racecraft';
+import { TerrainLine } from './TerrainLine';
 import { ClearanceField, planClock } from './Detour';
 
 export const MAX_OPPONENTS = 5;
@@ -75,6 +77,7 @@ export class Opponents {
   carFactor = 1;
   private setup: OpponentCarSetup = { carTopSpeed: 55, carAccel: 0.85, carTurning: 0.9, carLock: 1 };
   private line: RacingLine | null = null;
+  private terrain: TerrainLine | null = null;
   private field: ClearanceField | null = null;
   private track: TrackDef | null = null;
   private readonly all: CarOnLine[] = [];
@@ -83,7 +86,7 @@ export class Opponents {
   private warnedNoTrack = false;
   private readonly others: CarOnLine[] = [];
   private readonly soundArr: VehicleState[] = [];
-  private readonly playerOnLine: CarOnLine = { idx: 0, s: 0, off: 0, v: 0, x: 0, z: 0, hx: 0, hz: -1, busy: false };
+  private readonly playerOnLine: CarOnLine = { idx: 0, s: 0, off: 0, lateral: 0, v: 0, x: 0, z: 0, hx: 0, hz: -1, busy: false };
   private playerIdx = 0;
 
   constructor(
@@ -141,6 +144,7 @@ export class Opponents {
     this.skill = Math.max(0, Math.min(1, skill));
     this.carFactor = Math.max(0.5, Math.min(1.5, carFactor));
     this.setup = { ...setup };
+    if (this.line && !this.terrain && n > 0) this.terrain = new TerrainLine(this.line, this.ground);
     while (this.list.length < n) this.create(this.list.length);
     this.count = n;
     for (let i = 0; i < this.list.length; i++) this.tune(this.list[i]);
@@ -162,7 +166,8 @@ export class Opponents {
     this.line = t && t.gates.length >= 2 ? buildRacingLine(t) : null;
     // the garden's clearance field for the drivers' detour planner (static obstacles + fence)
     this.field = this.line ? new ClearanceField() : null;
-    for (const o of this.list) o.driver.setLine(this.line, this.field);
+    this.terrain = this.line && this.list.length ? new TerrainLine(this.line, this.ground) : null;
+    for (const o of this.list) o.driver.setLine(this.terrain, this.field);
     this.refresh();
   }
 
@@ -205,6 +210,7 @@ export class Opponents {
     const act = this.active;
     if (!act.length) return;
     planClock.t += dt;
+    this.terrain!.update();
     // where everybody is on the line (the player first)
     const all = this.all;
     all.length = 0;
@@ -249,8 +255,10 @@ export class Opponents {
     if (hint < 0) this.playerIdx = best;
     const v = car.state.velocity;
     out.idx = best;
-    out.s = L.s[best];
+    // Resolve gaps below the 25 cm line spacing for side-by-side driving.
+    out.s = L.s[best] + (p.x - L.x[best]) * L.tx[best] + (p.z - L.z[best]) * L.tz[best];
     out.off = (p.x - L.x[best]) * -L.tz[best] + (p.z - L.z[best]) * L.tx[best];
+    out.lateral = v.z * L.tx[best] - v.x * L.tz[best];
     out.v = v.x * L.tx[best] + v.z * L.tz[best];
     out.x = p.x;
     out.z = p.z;
@@ -423,13 +431,13 @@ export class Opponents {
     const pal = PALETTE[k % PALETTE.length];
     const model = new CarModel(DEFAULT_SPEC, { quality: this.quality, opponent: { hue: pal.hue, tint: pal.tint, name: `opponent-${pal.name}` } });
     this.scene.add(model.root);
-    const driver = new OpponentDriver(k + 1, (x, z) => this.ground.sample(x, z, _surf).mu, (x, z) => this.ground.heightAt(x, z));
-    driver.setLine(this.line, this.field);
+    const driver = new OpponentDriver(k + 1);
+    driver.setLine(this.terrain, this.field);
     const s = physics.state;
     const o: Opponent = {
       physics, model, driver, ctl: makeControlInput(),
       render: { ...s, position: s.position.clone(), quaternion: s.quaternion.clone() },
-      onLine: { idx: 0, s: 0, off: 0, v: 0, x: 0, z: 0, hx: 0, hz: -1, busy: false },
+      onLine: { idx: 0, s: 0, off: 0, lateral: 0, v: 0, x: 0, z: 0, hx: 0, hz: -1, busy: false },
       base: { stallTorque: spec.drivetrain.stallTorque, grip: spec.tire.grip },
       rescue: (x, z, yaw) => this.rescue(o, x, z, yaw),
     };
@@ -466,4 +474,3 @@ export class Opponents {
 }
 
 const _v = new THREE.Vector3();
-const _surf = makeSurfaceSample();

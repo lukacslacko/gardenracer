@@ -83,15 +83,12 @@ Below: what is still open, roughly by priority. Area names refer to the module m
 
 ## Opponents (added after the designer round)
 
-- **Play-test the feel**: skills and the car factor are calibrated by lap times on the Garden Loop with the player
-  parked away; how racing against them feels (bumping, overtaking, how far they get away) needs a human.
-- The racing line ignores surface grip: with few gates it happily cuts across the lawn (legal, like for the player).
-  A grip term in RacingLine's relaxation would keep it on the dirt where that is faster.
-- Opponents never use the handbrake. They go round a stopped car (planned detour, Detour.ts) but not round a car that
-  is merely slow (they follow it, or pass when the line has room). The detour planner sees the other cars where they
-  are now (no prediction): a car that drives into a detour makes them stop and plan again. If no way round exists at
-  all (a car parked in the only gap), a marshal puts them past it after a few tries. Five cars on a 16 m oval are
-  crowded (lots of contacts).
+- **Play-test the feel** of overtaking, contacts, skill and car settings. `npm run test:opponents` checks
+  simulated races. A human driver may find different opportunities to challenge them.
+- The terrain planner searches up to 2.4 m either side of the reference line. It can still cross water on very
+  wide puddles and tight bends. The short traffic forecast can miss a sudden turn or a car crossing the track.
+- Opponents never use the handbrake. The low-speed detour planner treats cars as stationary during each search
+  and replans when one moves into its way. A marshal can intervene after repeated failed attempts.
 - Opponents do not push grass blades aside (only the player's car feeds the grass shader); their tyres still flatten
   and wear the turf through the ground model.
 - No positions / gaps on the HUD (deliberately: no scoring). Names over the cars could help to tell them apart at a
