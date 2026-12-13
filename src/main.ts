@@ -1,3 +1,4 @@
+import { circuitById, circuitGarden } from './world/circuits';
 import { configureWorld } from './core/config';
 import { parseParams } from './core/params';
 import { DEFAULT_GARDEN_ID, GardenStore, newGardenDef, setActiveGarden, type GardenDef } from './world/gardenDef';
@@ -8,7 +9,10 @@ import { DEFAULT_GARDEN_ID, GardenStore, newGardenDef, setActiveGarden, type Gar
 const q = new URLSearchParams(location.search);
 const urlGarden = q.get('garden');
 const gardenId = urlGarden ?? GardenStore.activeId;
-let garden: GardenDef | null = gardenId && gardenId !== DEFAULT_GARDEN_ID ? GardenStore.get(gardenId) : null;
+const circuit = circuitById(gardenId);
+let garden: GardenDef | null = null;
+if (circuit) garden = circuitGarden(circuit);
+else if (gardenId && gardenId !== DEFAULT_GARDEN_ID) garden = GardenStore.get(gardenId);
 const demo = /^(\d+(?:\.\d+)?)x(\d+(?:\.\d+)?)$/.exec(q.get('demoGarden') ?? '');
 if (demo) {
   garden = newGardenDef('Demo garden', parseFloat(demo[1]), parseFloat(demo[2]));

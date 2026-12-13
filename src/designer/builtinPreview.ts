@@ -2,6 +2,11 @@
 // the authored layout (src/world/layout.ts) — deliberately not imported: the designer must not depend on the game's
 // layout module (it is built from the garden chosen at page load).
 
+import type { TrackDef } from '../core/types';
+import type { CircuitDesign } from '../world/circuits';
+import type { Grid } from './paintOps';
+import { renderThumb } from './surfaces';
+
 const TREES: Array<[number, number, number, string]> = [
   // x, z, canopy radius, colour
   [-9, -4.5, 3.4, '#3f6b2c'],
@@ -81,3 +86,62 @@ export const BACK_GARDEN_INFO = {
     ['Bushes & rocks', '8 bushes, 3 rocks'],
   ] as Array<[string, string]>,
 };
+
+/** Render the actual painted surface and forward gates, even while a different garden is loaded. */
+export function circuitPreview(c: CircuitDesign, grid: Grid, track: TrackDef): HTMLCanvasElement {
+  const scale = 30;
+  const cv = renderThumb(grid, [c.pool], c.width * scale, c.depth * scale);
+  const ctx = cv.getContext('2d')!;
+  ctx.translate(cv.width / 2, cv.height / 2);
+  ctx.scale(scale, scale);
+  function dot(x: number, z: number, radius: number, fill: string) {
+    ctx.fillStyle = fill;
+    ctx.beginPath();
+    ctx.arc(x, z, radius, 0, 2 * Math.PI);
+    ctx.fill();
+  }
+  for (const [x, z, r] of c.rocks) {
+    dot(x + 0.06, z + 0.08, r, '#443d34');
+    dot(x, z, r, '#bcb5a4');
+  }
+  for (const [x, z, r] of c.bushes) {
+    dot(x, z, r, '#344b24');
+    dot(x - 0.05, z - 0.07, 0.85 * r, '#71933d');
+  }
+  c.trees.forEach(([x, z], i) => {
+    dot(x + 0.14, z + 0.2, 1.08, '#16231480');
+    dot(x, z, 1.02, '#254322');
+    for (let j = 0; j < 7; j++) {
+      const a = j * Math.PI * 2 / 7;
+      dot(x - 0.05 + 0.56 * Math.cos(a), z - 0.1 + 0.56 * Math.sin(a), 0.46, ['#528831', '#85ac50', '#649735', '#32673e'][i]);
+    }
+    dot(x - 0.14, z - 0.18, 0.58, '#efffa529');
+  });
+  track.gates.forEach(({ a, b }, i) => {
+    ctx.save();
+    ctx.translate((a.x + b.x) / 2, (a.z + b.z) / 2);
+    ctx.rotate(Math.atan2(b.z - a.z, b.x - a.x) + Math.PI / 2);
+    const r = Math.hypot(b.z - a.z, b.x - a.x) / 2;
+    if (i === 0) {
+      const size = r / 8;
+      for (let j = -8; j < 8; j++) for (let k = 0; k < 2; k++) {
+        ctx.fillStyle = (j + k) % 2 ? '#232720' : '#fff';
+        ctx.fillRect((k - 1) * size, j * size, size, size);
+      }
+    } else {
+      ctx.fillStyle = '#fff7dbd0';
+      ctx.fillRect(-0.04, -r, 0.08, 2 * r);
+    }
+    for (const y of [r, -r]) dot(0, y, 0.105, i === 0 ? '#ffcc43' : '#fff');
+    ctx.beginPath();
+    ctx.moveTo(0.3, -0.21);
+    ctx.lineTo(0.68, 0);
+    ctx.lineTo(0.3, 0.21);
+    ctx.strokeStyle = '#432a1d';
+    ctx.lineWidth = 0.11;
+    ctx.stroke();
+    ctx.restore();
+  });
+  cv.setAttribute('aria-label', c.name + ' forward route');
+  return cv;
+}

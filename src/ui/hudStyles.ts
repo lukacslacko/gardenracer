@@ -268,6 +268,8 @@ export const HUD_CSS = /* css */ `
 .gr-set-row .gr-set-l small { font-size: 12px; font-weight: 500; color: var(--gr-dim); }
 .gr-seg { display: inline-flex; padding: 3px; border-radius: 11px; background: rgba(0,0,0,.3); border: 1px solid rgba(255,255,255,.08); }
 .gr-seg button { border: 0; background: transparent; color: var(--gr-dim); font: 700 12.5px/1 var(--gr-font); padding: 8px 11px; border-radius: 8px; cursor: pointer; }
+.gr-carset .gr-seg { flex-wrap: wrap; }
+.gr-carset .gr-seg button { padding-inline: 8px; white-space: nowrap; }
 .gr-seg button:hover { color: var(--gr-text); }
 .gr-seg button.gr-on { background: var(--gr-accent); color: var(--gr-accent-ink); }
 .gr-switch { position: relative; width: 46px; height: 27px; border-radius: 999px; border: 0; background: rgba(255,255,255,.16); cursor: pointer; transition: background .2s; flex: none; }

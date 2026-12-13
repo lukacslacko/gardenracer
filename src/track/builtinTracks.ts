@@ -7,7 +7,8 @@
 // the line the car actually drives, close to the crest (a narrow mound: 20 cm off-centre already means ~15 deg of
 // cross-slope under the wheels).
 import type { GateEndpoint, TrackDef } from '../core/types';
-import { DEFAULT_TRACK, IS_CUSTOM_GARDEN, OBSTACLE_BY_ID } from '../world/layout';
+import { circuitById, circuitTracks } from '../world/circuits';
+import { DEFAULT_TRACK, GARDEN_ID, IS_CUSTOM_GARDEN, OBSTACLE_BY_ID } from '../world/layout';
 import type { TrackGate } from './trackGeom';
 
 const ob = (id: string): GateEndpoint => {
@@ -60,7 +61,8 @@ export const DIRT_OVAL: TrackDef = {
   ],
 };
 
-export const BUILTIN_TRACKS: TrackDef[] = IS_CUSTOM_GARDEN ? [] : [GARDEN_LOOP, DIRT_OVAL];
+const circuit = circuitById(GARDEN_ID);
+export const BUILTIN_TRACKS: TrackDef[] = circuit ? circuitTracks(circuit) : IS_CUSTOM_GARDEN ? [] : [GARDEN_LOOP, DIRT_OVAL];
 
 /** The previous shipped Garden Loop (rock 2 / bush 4, birch / shed, lamp 6 / bush 3). */
 const GARDEN_LOOP_V2: TrackDef = {

@@ -63,6 +63,7 @@ export const CAR_PRESETS: ReadonlyArray<{ name: string; setup: CarSetup }> = [
   { name: 'Relaxed', setup: { carTopSpeed: 35, carAccel: 0.55, carTurning: 0.65, carLock: 0.85 } },
   { name: 'Sport', setup: { carTopSpeed: 55, carAccel: 0.85, carTurning: 0.9, carLock: 1 } },
   { name: 'Full', setup: { carTopSpeed: 75, carAccel: 1, carTurning: 1, carLock: 1 } },
+  { name: '20 km/h', setup: { carTopSpeed: 20, carAccel: 0.5, carTurning: 1, carLock: 1 } },
 ];
 
 const KEY = 'gardenracer.settings.v1';

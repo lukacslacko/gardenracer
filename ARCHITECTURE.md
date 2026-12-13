@@ -30,6 +30,13 @@ garden. Tracks (`TrackStore`) and ground saves (`Persistence`) are stored per ga
 `src/designer/` and must not import three.js or `layout.ts` (pure modules like `gardenDef.ts` / `softness.ts` are
 fine); playing a garden reloads the page.
 
+`src/world/circuits.ts` defines the two Orchard gardens. They use the painted grid path (`IS_CUSTOM_GARDEN`)
+and have their own storage keys. They are generated on demand and never written to the list of player gardens.
+Tangent arcs and connecting straights define the dirt, gravel, ridges and gate positions. Both directions share
+the start line. The reverse track reverses the remaining gate order and flips every crossing direction.
+`layout.ts` adds fixed scenery by garden ID. The designer previews the same design without loading the game.
+Run `npm run test:circuits` to validate both track pairs and simulate three keyboard laps each way on Orchard Short.
+
 ### Opponents (`src/game/`)
 Up to 5 AI cars (Settings → Opponents: count, `aiSkill` 0..1, `aiCar` 0.7..1.3) race round the active track. Each is
 a full `VehiclePhysics` with its own `carId` (1..): its wheels use their own slots in the ground model

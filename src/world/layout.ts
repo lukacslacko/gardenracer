@@ -6,6 +6,7 @@
 //   NE corner: shed                        SW corner: gravel sitting area
 //   centre-west: bare dirt patch with a jump and a puddle   elsewhere: lawn
 
+import { circuitById } from './circuits';
 import { WORLD } from '../core/config';
 import { clamp, distToSegment, fbm2, noise2, saturate, smoothstep } from '../core/math';
 import type { ObstacleKind, TrackDef } from '../core/types';
@@ -19,10 +20,8 @@ import {
 } from './softness';
 
 // ---- which garden ------------------------------------------------------------------------------------------
-// The authored back garden below, or a player-made custom garden (gardenDef.ts; chosen by main.ts before this
-// module loads, together with the world size). Custom gardens have no fixed obstacles: a fenced, painted rectangle
-// (surfaces with their softness, painted ground height) with optional puddles, optional lamp posts along the fence
-// and traffic cones (light dynamic props, see CONES).
+// main.ts chooses the garden and world size before this module loads. The built-in circuits and
+// player-made gardens both use painted grids. Only the built-in circuits add fixed infield scenery.
 const CUSTOM: GardenDef | null = activeGarden();
 export const IS_CUSTOM_GARDEN = CUSTOM !== null;
 export const GARDEN_ID = CUSTOM ? CUSTOM.id : 'default';
@@ -158,6 +157,17 @@ function fenceLamps(def: GardenDef): Obstacle[] {
 
 /** Fixed obstacles: the car, particles and cameras collide with these. */
 export const OBSTACLES: Obstacle[] = CUSTOM ? fenceLamps(CUSTOM) : AUTHORED_OBSTACLES;
+const circuit = circuitById(GARDEN_ID);
+if (circuit) {
+  // Use the same trunks, collision shapes and foliage as the back garden.
+  const species = ['apple', 'birch', 'maple', 'spruce'];
+  circuit.trees.forEach(([x, z], i) => {
+    const model = AUTHORED_OBSTACLES.find(o => o.id === species[i])!;
+    OBSTACLES.push({ ...model, x, z, canopyRadius: Math.min(model.canopyRadius!, 1.8) });
+  });
+  circuit.bushes.forEach(([x, z, r], i) => OBSTACLES.push(bush(i + 1, x, z, r, r * 1.38)));
+  circuit.rocks.forEach(([x, z, r], i) => OBSTACLES.push(rock(i + 1, x, z, r, r * 0.8)));
+}
 
 /** A traffic cone's home: where it stands upright (it can be knocked over; see world/Cones.ts). */
 export interface ConeSpot {

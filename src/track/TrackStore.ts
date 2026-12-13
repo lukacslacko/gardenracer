@@ -1,16 +1,18 @@
 // Track persistence (localStorage): CRUD, built-in tracks, duplicate/rename, JSON import/export, and per-track
 // lap records (best lap, splits, compact best-lap ghost). Owner: track agent.
 import type { TrackDef } from '../core/types';
-import { GARDEN_ID, IS_CUSTOM_GARDEN } from '../world/layout';
+import { DEFAULT_GARDEN_ID } from '../world/gardenDef';
+import { GARDEN_ID } from '../world/layout';
 import { BUILTIN_TRACKS, LEGACY_BUILTINS } from './builtinTracks';
 import { clearRecord, getRecord, onRecordsChanged, setRecord, type LapRecord } from './records';
 import { cloneTrack, refreshAutoDirs, resolveEndpoint, sanitizeTrack, trackSignature, type TrackGate } from './trackGeom';
 
 // each garden has its own tracks (gates are anchored to its obstacles / fence); the authored garden keeps the
 // original keys so existing tracks survive
-const GSUFFIX = IS_CUSTOM_GARDEN ? `.${GARDEN_ID}` : '';
-const KEY = `gardenracer.tracks.v1${GSUFFIX}`;
-const ACTIVE_KEY = `gardenracer.activeTrack.v1${GSUFFIX}`;
+const suffix = (id: string) => id === DEFAULT_GARDEN_ID ? '' : '.' + id;
+const KEY = 'gardenracer.tracks.v1' + suffix(GARDEN_ID);
+const activeKey = (id: string) => 'gardenracer.activeTrack.v1' + suffix(id);
+const ACTIVE_KEY = activeKey(GARDEN_ID);
 
 export type { LapRecord, GhostData } from './records';
 export type TrackListener = () => void;
@@ -75,6 +77,11 @@ export class TrackStore {
     this.tracks = [...builtins, ...this.tracks.filter((t) => !BUILTIN_TRACKS.some((b) => b.id === t.id))];
     for (const t of this.tracks) prepare(t);
     onRecordsChanged(() => this.emit());
+  }
+
+  /** The designer can choose a direction before the selected garden loads. */
+  static selectForGarden(gardenId: string, trackId: string): void {
+    store.set(activeKey(gardenId), trackId);
   }
 
   // ---- queries -----------------------------------------------------------------------------------

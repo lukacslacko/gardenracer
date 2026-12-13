@@ -244,7 +244,10 @@ export class Game {
     // garden designer (G): paint your own obstacle-free garden; playing one reloads the page with it
     this.designer = new GardenDesigner(container);
     this.designer.onOpenChange = () => this.syncInputEnabled();
-    this.designer.onPlay = (_id, editTrack) => this.reloadWithGarden(editTrack);
+    this.designer.onPlay = (gardenId, editTrack, trackId) => {
+      if (trackId) TrackStore.selectForGarden(gardenId, trackId);
+      this.reloadWithGarden(editTrack);
+    };
     const activeId = this.trackStore.activeId;
     this.setTrack(activeId ? this.trackStore.get(activeId) : null);
 

@@ -16,7 +16,7 @@ npm run dev          # then open http://127.0.0.1:5173
 
 Production build: `npm run build` (output in `dist/`), serve it with `npx vite preview`.
 
-**Car setup** (Settings → Car setup): presets Easy / Relaxed / Sport / Full plus sliders for top speed
+**Car setup** (Settings → Car setup): presets Easy / Relaxed / Sport / Full / 20 km/h plus sliders for top speed
 (10–75 km/h), acceleration, turning speed and steering lock — "Easy" gives a slow, forgiving car.
 
 Sound and the next-gate pointer start off. Turn either on in **Settings**, or press **K** to toggle sound.
@@ -63,9 +63,20 @@ In traffic, opponents look for room to pass, cover the inside of a bend and leav
 If you slide across their path, they aim for the gap they expect to find when they reach you. They can still bump into you. If you stop across a gate, they can back up and take a detour, skipping the blocked
 gate if necessary. Each opponent has its own colour and sound.
 
+## Built-in gardens
+
+Press **G** to choose a garden. The **Back garden** has two tracks, Garden Loop and Dirt Patch Oval.
+In either of the other gardens, choose **Race forward** or **Race reverse**. Both directions use the same
+start line and 15 gates, with separate lap records. Press **M** to change tracks while playing.
+
+- **Orchard Circuit** (32 × 24 m) has gravel inside the bends, a tight hairpin and three raised crossings.
+- **Orchard Short** (26 × 20 m) has a 2.2 m dirt lane, a gentler chicane, lower ridges and a minimum bend radius
+  of 3 m. For keyboard driving, select **Settings → Car setup → 20 km/h**. This sets acceleration to 50%,
+  turning speed to 100% and steering lock to 100%. Switching gardens keeps your current car setup.
+
 ## Designing your own garden
 
-Press **G** (or Pause → Garden designer). Pick the built-in back garden, or create your own: choose a size from
+Press **G** (or Pause → Garden designer) and choose **New garden**. Pick a size from
 8 × 6 m up to 50 × 40 m, paint lawn, dirt and gravel with a brush or straight-line tool, drop up to six puddles,
 choose lamp posts along the fence (for night riding) or none, and set the ground bumpiness. Templates (oval, figure
 eight, dirt yard, gravel pit, rally, motocross…) give a quick start. **Design track** saves the garden and opens the
@@ -107,7 +118,6 @@ G), then click two points: they snap to trees, lamps, bushes, rocks, the shed or
 "between the fence and the oak" or "between two lamps". Gates are driven in order; gate 0 is start/finish. Arrows
 show the crossing direction (double-click a gate to flip it). Reorder, delete, undo, rename, import/export JSON, then
 "Race this track" — the car is put on the start line, and lap times, splits, deltas and a best-lap ghost follow.
-Two built-in tracks are included (Garden Loop, Dirt Patch Oval).
 
 ## Project layout
 

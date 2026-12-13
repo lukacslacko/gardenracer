@@ -9,6 +9,7 @@
     "typecheck": "tsc --noEmit",
     "preview": "vite preview",
     "shot": "node scripts/shot.mjs",
+    "test:circuits": "node scripts/circuits-test.mjs",
     "test:opponents": "node scripts/opponents-test.mjs"
   },
   "dependencies": {

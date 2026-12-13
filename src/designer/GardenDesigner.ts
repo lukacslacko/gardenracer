@@ -13,6 +13,7 @@
 // line from the last stroke; height: Alt inverts raise / lower), cones: click to place, drag for a row, drag a cone to
 // move it; Space-drag / right-drag / middle-drag pan, wheel zoom.
 // Both Play and Design track save before changing the active garden.
+import { CIRCUITS, circuitById, circuitGarden, circuitTracks } from '../world/circuits';
 import { downloadJSON } from '../core/download';
 import {
   clampCone, clampSize, decodeHeights, decodePaint, decodeSoft, DEFAULT_GARDEN_ID, encodeHeights, encodePaint,
@@ -20,7 +21,7 @@ import {
   type GardenDef, type PaintKind, type PuddleDef,
 } from '../world/gardenDef';
 import { softnessBlurb, softnessWord } from '../world/softness';
-import { BACK_GARDEN_INFO, backGardenSvg } from './builtinPreview';
+import { BACK_GARDEN_INFO, backGardenSvg, circuitPreview } from './builtinPreview';
 import {
   badge, conePickRadius, drawBoardShadow, drawBrushCursor, drawConeDraft, drawCones, drawFence, drawGrid,
   drawHeightCursor, drawLamps, drawLegend, drawPuddle, drawPuddleDraft, drawPuddleSelection, drawStripPreview,
@@ -153,8 +154,8 @@ export class GardenDesigner {
   isOpen = false;
   /** called when the designer opens / closes (Game disables driving input while open) */
   onOpenChange: ((open: boolean) => void) | null = null;
-  /** the player wants to play a garden ('default' or a custom id); GardenStore.activeId is already set and saved */
-  onPlay: ((gardenId: string, editTrack: boolean) => void) | null = null;
+  /** the player wants to play a built-in or saved garden; GardenStore.activeId is already set and saved */
+  onPlay: ((gardenId: string, editTrack: boolean, trackId?: string) => void) | null = null;
   /** optional KeyboardEvent.code that also closes the designer while open (e.g. the key the game opens it with) */
   toggleKey: string | null = null;
 
@@ -269,8 +270,9 @@ export class GardenDesigner {
     const has = (id: string | null) => !!id && customs.some((g) => g.id === id);
     const active = GardenStore.activeId;
     let id: string = DEFAULT_GARDEN_ID;
-    if (this.def && has(this.def.id)) id = this.def.id;
-    else if (has(active)) id = active;
+    if (circuitById(this.selId)) id = this.selId;
+    else if (this.def && has(this.def.id)) id = this.def.id;
+    else if (circuitById(active) || has(active)) id = active;
     else if (has(this.prefs.lastId)) id = this.prefs.lastId!;
     else if (customs.length) id = customs[customs.length - 1].id;
     this.isOpen = true;
@@ -329,7 +331,7 @@ export class GardenDesigner {
     if (this.drag) this.endDrag(true);
     this.commitSliderDrags();
     this.flushSave();
-    const src = id === DEFAULT_GARDEN_ID ? null : GardenStore.get(id);
+    const src = id === DEFAULT_GARDEN_ID || circuitById(id) ? null : GardenStore.get(id);
     this.selPuddle = -1;
     this.hoverPuddle = -1;
     this.selCone = -1;
@@ -337,7 +339,7 @@ export class GardenDesigner {
     this.lastPaint = null;
     if (!src) {
       this.def = null;
-      this.selId = DEFAULT_GARDEN_ID;
+      this.selId = circuitById(id)?.id ?? DEFAULT_GARDEN_ID;
     } else {
       this.def = {
         ...src, puddles: src.puddles.map((p) => clampPuddle(p, src.width, src.depth)),
@@ -611,7 +613,7 @@ export class GardenDesigner {
         this.renameFromInput();
         this.nameInput.blur();
       } else if (e.key === 'Escape') {
-        this.nameInput.value = this.def?.name ?? BACK_GARDEN_INFO.name;
+        this.nameInput.value = this.def?.name ?? circuitById(this.selId)?.name ?? BACK_GARDEN_INFO.name;
       }
     });
     this.modalBg.addEventListener('pointerdown', (e) => {
@@ -631,7 +633,7 @@ export class GardenDesigner {
     });
     this.listEl.addEventListener('dblclick', (e) => {
       const row = (e.target as HTMLElement).closest<HTMLElement>('[data-garden]');
-      if (row && row.dataset.garden !== DEFAULT_GARDEN_ID && (e.target as HTMLElement).closest('.gd-gname')) this.startRename(row.dataset.garden!);
+      if (row && row.dataset.garden !== DEFAULT_GARDEN_ID && !circuitById(row.dataset.garden!) && (e.target as HTMLElement).closest('.gd-gname')) this.startRename(row.dataset.garden!);
     });
 
     // size
@@ -717,8 +719,15 @@ export class GardenDesigner {
       case 'export': {
         if (this.drag) this.endDrag(true);
         this.commitSliderDrags();
-        const garden = gardenFile(this.editingDef);
+        const circuit = circuitById(this.selId);
+        const garden = gardenFile(circuit ? circuitGarden(circuit) : this.editingDef);
         downloadJSON(garden.name + '.garden', garden);
+        break;
+      }
+      case 'forward':
+      case 'reverse': {
+        const circuit = circuitById(this.selId);
+        if (circuit) this.play(false, circuitTracks(circuit)[act === 'forward' ? 0 : 1].id);
         break;
       }
       case 'track':
@@ -788,7 +797,7 @@ export class GardenDesigner {
     this.sideCustom.style.display = custom ? '' : 'none';
     this.sideBuiltin.style.display = custom ? 'none' : '';
     this.nameInput.disabled = !custom;
-    this.nameInput.value = this.def?.name ?? BACK_GARDEN_INFO.name;
+    this.nameInput.value = this.def?.name ?? circuitById(this.selId)?.name ?? BACK_GARDEN_INFO.name;
     this.nameInput.title = custom ? 'Rename this garden' : 'The built-in garden cannot be renamed';
     if (!custom) this.renderCard();
     this.renderList();
@@ -811,6 +820,9 @@ export class GardenDesigner {
         ${actions}</div>`;
     const live = (id: string) => (id === active ? '<span class="gd-tag live" title="The game is running this garden">PLAYING</span>' : '');
     rows.push(row(DEFAULT_GARDEN_ID, BACK_GARDEN_INFO.name, `28 × 20 m`, `${live(DEFAULT_GARDEN_ID)}<span class="gd-tag builtin">BUILT-IN</span>`, ''));
+    for (const c of CIRCUITS) {
+      rows.push(row(c.id, c.name, `${c.width} × ${c.depth} m`, `${live(c.id)}<span class="gd-tag builtin">BUILT-IN</span>`, ''));
+    }
     for (const g of customs) {
       const name = g.id === this.def?.id ? this.def.name : g.name;
       const w = g.id === this.def?.id ? this.def.width : g.width;
@@ -832,7 +844,8 @@ export class GardenDesigner {
       const id = el.dataset.thumb!;
       if (id === DEFAULT_GARDEN_ID) el.innerHTML = backGardenSvg('gdl');
       else {
-        const g = customs.find((x) => x.id === id);
+        const circuit = circuitById(id);
+        const g = circuit ? circuitGarden(circuit) : customs.find((x) => x.id === id);
         if (g) el.appendChild(this.thumbFor(g));
       }
     });
@@ -883,16 +896,43 @@ export class GardenDesigner {
       else chips.push(`<span class="gd-chip good" title="Every change is saved automatically">${ICONS.check}Saved</span>`);
       if (playing) chips.push(`<span class="gd-chip active" title="Press Play to reload the game with your latest changes"><span class="gd-dot"></span>Playing now</span>`);
     } else {
-      chips.push(`<span class="gd-chip">28 × 20 m</span><span class="gd-chip">Built-in · read only</span>`);
+      const c = circuitById(this.selId);
+      chips.push(`<span class="gd-chip">${c?.width ?? 28} × ${c?.depth ?? 20} m</span><span class="gd-chip">Built-in · read only</span>`);
       if (playing) chips.push(`<span class="gd-chip active"><span class="gd-dot"></span>Playing now</span>`);
     }
     this.chipsEl.innerHTML = chips.join('');
-    const label = d ? (playing ? 'Play with changes' : 'Play this garden') : 'Play the back garden';
+    let label = this.selId === DEFAULT_GARDEN_ID ? 'Play the back garden' : 'Play this garden';
+    if (d && playing) label = 'Play with changes';
     this.playBtn.innerHTML = `${ICONS.play}<span>${label}</span>`;
     this.playBtn.title = 'Save and play this garden (the game reloads)';
   }
 
   private renderCard(): void {
+    const circuit = circuitById(this.selId);
+    if (circuit) {
+      const garden = circuitGarden(circuit);
+      const [forward] = circuitTracks(circuit);
+      this.cardEl.innerHTML = `<div class="gd-card-in">
+        <div class="gd-card-pic"></div>
+        <h2>${esc(circuit.name)} <span class="gd-tag builtin">BUILT-IN</span></h2>
+        <div class="gd-row">
+          <button class="gd-btn primary" data-act="forward">${ICONS.play}<span>Race forward</span></button>
+          <button class="gd-btn" data-act="reverse">Race reverse</button>
+        </div></div>`;
+      this.cardEl.querySelector('.gd-card-pic')!.appendChild(circuitPreview(circuit, this.gridFor(garden), forward));
+      this.sideBuiltin.innerHTML = `<div class="gd-sec">
+        <div class="gd-sec-h">Circuit</div>
+        <div class="gd-area"><b>${garden.width} × ${garden.depth} m</b><span>${fmtArea(garden.width * garden.depth)}</span></div>
+        <div class="gd-feat">
+          <div>Gates</div><div>${forward.gates.length}</div>
+          <div>Dirt width</div><div>${fmtM(2 * circuit.halfWidth)} m</div>
+          <div>Ridges</div><div>${circuit.ridges.length}</div>
+        </div>
+        <div class="gd-note">Arrows show the forward route. Press M to switch tracks while playing.</div>
+        ${circuit.id === 'orchard-short' ? '<div class="gd-note"><span>For keyboard driving, choose <b>20 km/h</b> in Settings → Car setup.</span></div>' : ''}
+      </div>`;
+      return;
+    }
     const f = BACK_GARDEN_INFO;
     const playing = GardenStore.activeId === DEFAULT_GARDEN_ID;
     this.cardEl.innerHTML = `<div class="gd-card-in">
@@ -1688,7 +1728,7 @@ export class GardenDesigner {
     this.toast('Garden deleted');
   }
 
-  private play(editTrack: boolean): void {
+  private play(editTrack: boolean, trackId?: string): void {
     if (this.drag) this.endDrag(true);
     this.commitSliderDrags();
     if (this.def && this.saveState !== 'saved') {
@@ -1696,7 +1736,7 @@ export class GardenDesigner {
       this.flushSave();
     }
     if (this.def && this.saveState !== 'saved') return;
-    const id = this.def ? this.def.id : DEFAULT_GARDEN_ID;
+    const id = this.selId;
     GardenStore.activeId = id;
     if (GardenStore.activeId !== id) {
       this.toast('Could not switch gardens. Check browser storage.', true);
@@ -1704,7 +1744,7 @@ export class GardenDesigner {
     }
     this.renderList();
     this.renderChips();
-    if (this.onPlay) this.onPlay(id, editTrack);
+    if (this.onPlay) this.onPlay(id, editTrack, trackId);
     else this.toast('Saved — reload the game to play this garden');
   }
 

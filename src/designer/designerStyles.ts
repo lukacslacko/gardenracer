@@ -197,6 +197,8 @@ export const DESIGNER_CSS = /* css */ `
   box-shadow: 0 24px 60px rgba(0,0,0,0.5); padding: 18px; display: flex; flex-direction: column; gap: 14px;
 }
 .gd-card-pic { border-radius: 10px; overflow: hidden; background: #1a1612; }
+.gd-card-pic canvas { width: 100%; max-height: min(58vh, 480px); object-fit: contain; display: block; }
+.gd-card-pic:has(canvas) { flex-shrink: 0; }
 .gd-card-pic svg { display: block; width: 100%; height: auto; max-height: calc(100vh - 56px - 48px - 36px - 200px); }
 .gd-card h2 { margin: 0; font-size: 19px; letter-spacing: -0.01em; display: flex; align-items: center; gap: 10px; }
 .gd-card p { margin: 0; color: var(--gd-muted); font-size: 13px; line-height: 1.5; }
@@ -262,6 +264,7 @@ export const DESIGNER_CSS = /* css */ `
 .gd-bumpv { font-variant-numeric: tabular-nums; color: var(--gd-text); font-weight: 650; font-size: 12px; letter-spacing: 0; text-transform: none; }
 .gd-keys { display: grid; grid-template-columns: auto 1fr; gap: 5px 10px; align-items: center; font-size: 11.5px; color: var(--gd-muted); }
 .gd-keys span:nth-child(odd) { display: flex; gap: 3px; justify-content: flex-end; }
+.gd-area + .gd-feat { margin-top: 8px; }
 .gd-feat { display: grid; grid-template-columns: 110px 1fr; gap: 6px 10px; font-size: 12px; }
 .gd-feat div:nth-child(odd) { color: var(--gd-text); font-weight: 600; }
 .gd-feat div:nth-child(even) { color: var(--gd-muted); }
