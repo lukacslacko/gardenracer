@@ -12,10 +12,11 @@
 // cone · arrows nudge it · N new garden · Esc cancel / deselect / close. Mouse: drag to paint (Shift-click = straight
 // line from the last stroke; height: Alt inverts raise / lower), cones: click to place, drag for a row, drag a cone to
 // move it; Space-drag / right-drag / middle-drag pan, wheel zoom.
-// Edits autosave (debounced) to GardenStore; "Play" saves, sets GardenStore.activeId and calls onPlay(id).
+// Both Play and Design track save before changing the active garden.
+import { downloadJSON } from '../core/download';
 import {
   clampCone, clampSize, decodeHeights, decodePaint, decodeSoft, DEFAULT_GARDEN_ID, encodeHeights, encodePaint,
-  encodeSoft, GARDEN_LIMITS, GardenStore, PAINT, resizeGrid, resizePaint, SOFT_MAX, SOFT_NORMAL, type ConeDef,
+  encodeSoft, gardenFile, GARDEN_LIMITS, GardenStore, PAINT, resizeGrid, resizePaint, SOFT_MAX, SOFT_NORMAL, type ConeDef,
   type GardenDef, type PaintKind, type PuddleDef,
 } from '../world/gardenDef';
 import { softnessBlurb, softnessWord } from '../world/softness';
@@ -153,7 +154,7 @@ export class GardenDesigner {
   /** called when the designer opens / closes (Game disables driving input while open) */
   onOpenChange: ((open: boolean) => void) | null = null;
   /** the player wants to play a garden ('default' or a custom id); GardenStore.activeId is already set and saved */
-  onPlay: ((gardenId: string) => void) | null = null;
+  onPlay: ((gardenId: string, editTrack: boolean) => void) | null = null;
   /** optional KeyboardEvent.code that also closes the designer while open (e.g. the key the game opens it with) */
   toggleKey: string | null = null;
 
@@ -459,6 +460,7 @@ export class GardenDesigner {
         <div class="gd-brand">${ICONS.brand}<span>Garden designer</span></div>
         <input class="gd-name" spellcheck="false" maxlength="48" aria-label="Garden name" />
         <div class="gd-chips"></div>
+        <button class="gd-btn" data-act="track" title="Save and open the track editor">Design track</button>
         <button class="gd-btn primary" data-act="play" title="Save and play this garden (the game reloads)">${ICONS.play}<span>Play this garden</span></button>
         <button class="gd-btn ghost" data-act="close" title="Close (Esc)">${ICONS.close}<span class="gd-kbd">Esc</span></button>
       </div>
@@ -712,8 +714,16 @@ export class GardenDesigner {
       case 'close':
         this.close();
         break;
+      case 'export': {
+        if (this.drag) this.endDrag(true);
+        this.commitSliderDrags();
+        const garden = gardenFile(this.editingDef);
+        downloadJSON(garden.name + '.garden', garden);
+        break;
+      }
+      case 'track':
       case 'play':
-        this.play();
+        this.play(act === 'track');
         break;
       case 'undo':
         this.undo();
@@ -856,6 +866,7 @@ export class GardenDesigner {
     const custom = !!this.def;
     this.leftFoot.innerHTML = `
       <button class="gd-btn wide" data-act="new">${ICONS.newg}<span>New garden</span><span class="gd-kbd">N</span></button>
+      <button class="gd-btn wide" data-act="export">Export garden</button>
       <button class="gd-btn" data-act="dup" ${custom ? '' : 'disabled'} title="Make a copy of this garden">${ICONS.copy}<span>Duplicate</span></button>
       <button class="gd-btn danger" data-act="del" ${custom ? '' : 'disabled'} title="Delete this garden">${ICONS.trash}<span>Delete</span></button>`;
   }
@@ -1677,18 +1688,23 @@ export class GardenDesigner {
     this.toast('Garden deleted');
   }
 
-  private play(): void {
+  private play(editTrack: boolean): void {
     if (this.drag) this.endDrag(true);
     this.commitSliderDrags();
     if (this.def && this.saveState !== 'saved') {
       this.saveState = 'pending';
       this.flushSave();
     }
+    if (this.def && this.saveState !== 'saved') return;
     const id = this.def ? this.def.id : DEFAULT_GARDEN_ID;
     GardenStore.activeId = id;
+    if (GardenStore.activeId !== id) {
+      this.toast('Could not switch gardens. Check browser storage.', true);
+      return;
+    }
     this.renderList();
     this.renderChips();
-    if (this.onPlay) this.onPlay(id);
+    if (this.onPlay) this.onPlay(id, editTrack);
     else this.toast('Saved — reload the game to play this garden');
   }
 

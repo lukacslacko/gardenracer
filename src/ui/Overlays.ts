@@ -155,6 +155,14 @@ export class Overlays {
       this.host.action('pause');
       this.host.action('garden');
     }, menu);
+    const files = h('div', 'gr-race-files', undefined, menu);
+    button('gr-btn', `${ICONS.download}Export race <kbd>Last 3 min</kbd>`, () => this.host.action('exportRace'), files,
+      'Download the garden, track and driving data as JSON');
+    const viewer = h('a', 'gr-btn', 'Viewer ↗', files);
+    viewer.href = './replay.html';
+    viewer.target = '_blank';
+    viewer.rel = 'noopener';
+    viewer.title = 'Open a saved race in a new tab';
     button('gr-btn', `${ICONS.settings}Settings`, () => this.openSettings(), menu);
     button('gr-btn', `${ICONS.keyboard}Controls<kbd>H</kbd>`, () => this.openHelp(false), menu);
 

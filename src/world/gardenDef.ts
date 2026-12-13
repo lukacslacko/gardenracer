@@ -297,6 +297,14 @@ function newId(): string {
   return `garden-${Date.now().toString(36)}-${r}`;
 }
 
+/** The authored garden is identified by its stable id. Custom designs carry all encoded grids. */
+export function gardenFile(def: GardenDef | null) {
+  return {
+    format: 'gardenracer-garden',
+    ...(def ?? { version: 1, id: DEFAULT_GARDEN_ID, name: 'Back garden', builtin: true, width: 28, depth: 20 }),
+  };
+}
+
 /** A fresh custom garden: a lawn with a dirt oval in the middle (a sensible obstacle-free playground). */
 export function newGardenDef(name = 'My garden', width = 24, depth = 16): GardenDef {
   const sz = clampSize(width, depth);

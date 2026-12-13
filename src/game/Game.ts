@@ -3,9 +3,10 @@
 // change minimal and mention it in their report.
 import * as THREE from 'three';
 import { QUALITY_PRESETS, TICK_DT, type QualityLevel, type QualitySettings } from '../core/config';
+import { downloadJSON } from '../core/download';
 import { bus } from '../core/events';
 import { parseParams, type GameParams } from '../core/params';
-import { makeControlInput, makeSurfaceSample, type TrackDef, type VehicleState } from '../core/types';
+import { makeControlInput, makeSurfaceSample, type ControlInput, type TrackDef, type VehicleState } from '../core/types';
 import { AudioEngine } from '../audio/AudioEngine';
 import { Particles } from '../fx/Particles';
 import { Grass } from '../ground/Grass';
@@ -15,6 +16,7 @@ import { TerrainRenderer } from '../ground/TerrainRenderer';
 import { GroundPersistence } from '../persist/Persistence';
 import { Lighting } from '../render/Lighting';
 import { RenderPipeline } from '../render/RenderPipeline';
+import { GroundMap } from '../track/GroundMap';
 import { GateMarkers } from '../track/GateMarkers';
 import { LapTimer } from '../track/LapTimer';
 import { TrackEditor } from '../track/TrackEditor';
@@ -22,15 +24,16 @@ import { TrackStore } from '../track/TrackStore';
 import { GardenDesigner } from '../designer/GardenDesigner';
 import { startPose } from '../track/trackGeom';
 import { Hud, type HudData } from '../ui/Hud';
-import { settings, settingsMeta } from '../ui/settings';
+import { saveSettings, settings, settingsMeta } from '../ui/settings';
 import { CarModel } from '../vehicle/CarModel';
 import { VehiclePhysics } from '../vehicle/VehiclePhysics';
 import { DEFAULT_SPEC } from '../vehicle/VehicleSpec';
 import { Cones } from '../world/Cones';
 import { Garden } from '../world/Garden';
-import { PUDDLES, SPAWN } from '../world/layout';
+import { MAP_OBSTACLES, PUDDLES, SPAWN } from '../world/layout';
 import { Autopilot } from './Autopilot';
 import { Opponents } from './Opponents';
+import { RaceRecorder } from './RaceRecorder';
 import { CameraRig } from './CameraRig';
 import { ProgramWatch, requestAllShadows, SceneExposure } from './gpuWarmup';
 import { Input, type GameAction } from './Input';
@@ -99,6 +102,7 @@ export class Game {
   /** render-interpolated vehicle state (pose lerped between ticks; wheels shared with physics.state) */
   renderState!: VehicleState;
 
+  private readonly recorder = new RaceRecorder();
   private acc = 0;
   private lampsVisible = true;
   private carLightsVisible = true;
@@ -207,7 +211,7 @@ export class Game {
     this.hud.qualityLevel = q.level;
     this.input.vehicle = this.physics.state;
     this.audio = new AudioEngine();
-    if (this.params.test) this.audio.setMuted(true);
+    this.audio.setMuted(this.params.test || !settings.sound);
 
     this.trackStore = new TrackStore();
     this.lapTimer = new LapTimer();
@@ -240,7 +244,7 @@ export class Game {
     // garden designer (G): paint your own obstacle-free garden; playing one reloads the page with it
     this.designer = new GardenDesigner(container);
     this.designer.onOpenChange = () => this.syncInputEnabled();
-    this.designer.onPlay = () => this.reloadWithGarden();
+    this.designer.onPlay = (_id, editTrack) => this.reloadWithGarden(editTrack);
     const activeId = this.trackStore.activeId;
     this.setTrack(activeId ? this.trackStore.get(activeId) : null);
 
@@ -291,7 +295,20 @@ export class Game {
     window.addEventListener('pointerdown', unlock);
 
     if (this.params.warp > 0) this.simulate(this.params.warp);
-    if (this.params.editor) this.editor.open();
+    if (this.params.editor) {
+      this.editor.open();
+      // A designer handoff is a one-time request. Ordinary reloads should start the game.
+      const url = new URL(location.href);
+      if (url.searchParams.get('editor') === 'design') {
+        if (!this.editor.editingTrack) this.editor.newTrack();
+        url.searchParams.delete('editor');
+        try {
+          history.replaceState(history.state, '', url);
+        } catch {
+          // Some browsers prevent an offline file from changing its query string.
+        }
+      }
+    }
     if (!this.params.nosave) this.persistence.startAutoSave(20);
 
     // settle camera
@@ -322,11 +339,12 @@ export class Game {
       const c = this.input.control;
       if (Math.abs(c.throttle) > 0.1 || Math.abs(c.steer) > 0.3) this.autopilot.setMode('off');
     }
+    let ctl: ControlInput | null = null;
     if (this.marshalT > 0) {
       // the marshal is putting the car back on its wheels: it stays where it is while the lap clock runs on
       this.marshalT -= TICK_DT;
     } else {
-      const ctl = this.autopilot.mode !== 'off' ? this.autopilot.drive(this.physics.state, this.apControl, TICK_DT) : this.input.control;
+      ctl = this.autopilot.mode !== 'off' ? this.autopilot.drive(this.physics.state, this.apControl, TICK_DT) : this.input.control;
       this.physics.step(TICK_DT, ctl);
     }
     this.opponents.step(TICK_DT);
@@ -335,6 +353,7 @@ export class Game {
     this.ground.tick(TICK_DT);
     this.lapTimer.tick(TICK_DT, this.physics.prevPosition, this.physics.state.position, this.physics.state.quaternion);
     this.time += TICK_DT;
+    this.recorder.tick(this, ctl);
     // stall detector (see canRight)
     const p = this.physics.state.position;
     const dx = p.x - this.stallX, dz = p.z - this.stallZ;
@@ -536,7 +555,7 @@ export class Game {
   }
 
   /** Reload the page so the garden chosen in the designer (GardenStore.activeId) is built (drops URL overrides). */
-  private reloadWithGarden(): void {
+  private reloadWithGarden(editTrack: boolean): void {
     try {
       void this.persistence.save();
     } catch {
@@ -545,6 +564,8 @@ export class Game {
     const u = new URL(location.href);
     u.searchParams.delete('garden');
     u.searchParams.delete('demoGarden');
+    if (editTrack) u.searchParams.set('editor', 'design');
+    else u.searchParams.delete('editor');
     if (u.toString() === location.href) location.reload();
     else location.href = u.toString();
   }
@@ -743,7 +764,22 @@ export class Game {
         break;
       case 'mute':
         this.audio.setMuted(!this.audio.muted);
+        if (!this.audio.muted) this.audio.unlock();
+        if (!this.params.test) {
+          settings.sound = !this.audio.muted;
+          saveSettings();
+        }
         break;
+      case 'exportRace': {
+        if (!this.recorder.hasSamples) this.recorder.tick(this, this.input.control);
+        const data = this.recorder.export(this);
+        const map = new GroundMap(this.ground, 5);
+        map.buildNow();
+        downloadJSON((data.track?.name || data.garden.name) + '.race', {
+          ...data, groundAtExport: map.canvas.toDataURL('image/jpeg', 0.9), obstacles: MAP_OBSTACLES,
+        });
+        break;
+      }
       case 'resetGarden':
         this.ground.reset();
         void this.persistence.clear();
@@ -830,6 +866,7 @@ export class Game {
   }
 
   setTrack(t: TrackDef | null): void {
+    this.recorder.setTrack(t);
     this.lapTimer.setTrack(t);
     this.gateMarkers.setTrack(t);
     this.trackStore.activeId = t?.id ?? null;

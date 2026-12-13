@@ -11,6 +11,7 @@
 // live; Game disables driving input through onOpenChange. Edits are saved immediately; edits of the active track are
 // pushed to the game at once via onTrackChanged (LapTimer + GateMarkers rebuild, the running lap restarts).
 // Programmatic hooks for tests/tools: open/close/toggle, selectTrack(id), addGateAt(ax,az,bx,bz), activate().
+import { downloadJSON } from '../core/download';
 import { WORLD } from '../core/config';
 import { bus } from '../core/events';
 import type { GateEndpoint, TrackDef } from '../core/types';
@@ -258,6 +259,15 @@ export class TrackEditor {
       if (this.toastTimer <= 0) this.toastEl.classList.remove('show');
     }
     this.draw();
+  }
+
+  /** Start drawing the first gate, reusing the same draft handling as the New button. */
+  newTrack(): void {
+    const n = this.store.create('My track');
+    this.loadTrack(n.id);
+    this.draftId = n.id;
+    this.setTool('add');
+    this.toast('Draw the start/finish line between two points');
   }
 
   /** Track currently shown in the planner (working copy). */
@@ -779,14 +789,9 @@ export class TrackEditor {
       case 'autodir':
         this.autoDirections();
         break;
-      case 'new': {
-        const n = this.store.create('My track');
-        this.loadTrack(n.id);
-        this.draftId = n.id;
-        this.setTool('add');
-        this.toast('New track — draw the start/finish line between two objects');
+      case 'new':
+        this.newTrack();
         break;
-      }
       case 'dup':
         if (t) {
           const d = this.store.duplicate(t.id);
@@ -839,6 +844,9 @@ export class TrackEditor {
         break;
       case 'modal-ok':
         this.modalOk();
+        break;
+      case 'modal-download':
+        if (t) downloadJSON(t.name + '.track', this.store.exportJSON(t.id));
         break;
       case 'modal-copy':
         this.copyExport();
@@ -932,7 +940,7 @@ export class TrackEditor {
         ? `<button class="tp-btn sm" data-act="restore" ${t && this.store.isModifiedBuiltin(t.id) ? '' : 'disabled'} title="Put the built-in gates back">Restore</button>`
         : `<button class="tp-btn sm danger" data-act="del" ${t ? '' : 'disabled'} title="Delete this track">Delete</button>`}
       <button class="tp-btn sm" data-act="import" title="Paste a track as JSON">Import</button>
-      <button class="tp-btn sm" data-act="export" ${t ? '' : 'disabled'} title="Copy this track as JSON">Export</button>`;
+      <button class="tp-btn sm" data-act="export" ${t ? '' : 'disabled'} title="Download or copy this track as JSON">Export</button>`;
   }
 
   private renderGateList(): void {
@@ -1044,10 +1052,11 @@ export class TrackEditor {
 
   private openExport(id: string): void {
     const json = this.store.exportJSON(id);
-    this.openModal('export', `<h3>Export track</h3><p>Copy this text to share the track or keep a backup. Paste it into <b>Import</b> to load it.</p>
+    this.openModal('export', `<h3>Export track</h3><p>Paste this JSON into <b>Import</b> to load the track.</p>
       <textarea readonly spellcheck="false">${esc(json)}</textarea>
       <div class="tp-row"><span class="tp-err"></span><button class="tp-btn" data-act="modal-close">Close</button>
-      <button class="tp-btn primary" data-act="modal-copy">Copy to clipboard</button></div>`);
+      <button class="tp-btn" data-act="modal-copy">Copy to clipboard</button>
+      <button class="tp-btn primary" data-act="modal-download">Download JSON</button></div>`);
     const ta = this.modalEl.querySelector('textarea')!;
     ta.focus();
     ta.select();

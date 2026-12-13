@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Race viewer · Garden Racer</title>
+<style>
+  :root { color-scheme:dark; font:15px system-ui,sans-serif; background:#121a18; color:#f1f6f2; accent-color:#bbed78 }
+  body { max-width:1080px; margin:auto; padding:18px }
+  header,nav { display:flex; align-items:center; gap:12px; flex-wrap:wrap }
+  h1 { font-size:19px; margin:0 auto 0 0 }
+  button,select,::file-selector-button { font:inherit; font-weight:600; padding:7px 12px; border-radius:7px; background:#35443e; border:1px solid #53635b; color:inherit; cursor:pointer }
+  button { min-width:78px; background:#bbed78; color:#142412 }
+  p,small,th { color:#bdcbc3 }
+  canvas { display:block; width:100%; height:clamp(220px,53vh,680px); margin:12px 0; border-radius:10px; background:#0c110f }
+  input[type=range] { flex:1; min-width:120px; cursor:pointer }
+  nav,table { font-variant-numeric:tabular-nums }
+  div { overflow:auto }
+  table { width:100%; text-align:right; border-collapse:collapse; margin:12px 0; white-space:nowrap }
+  th,td { padding:5px 9px; border-bottom:1px solid #35443e }
+  th { font-size:13px; font-weight:500 }
+  th:first-child,td:first-child { text-align:left; border-left:5px solid transparent }
+</style>
+<header><h1>Race viewer</h1><input type="file" id="file" accept=".json" aria-label="Open race recording"></header>
+<p id="info" role="status">Open a .race.json file saved from Pause → Export race. The file stays on this device.</p>
+<main hidden>
+  <canvas aria-label="Top-down replay"></canvas>
+  <nav>
+    <button id="play">Play</button>
+    <select id="rate" aria-label="Playback speed"><option>0.25×</option><option>0.5×</option><option selected>1×</option><option>2×</option></select>
+    <input type="range" id="seek" min="0" step="1" value="0" aria-label="Frame">
+    <output id="time"></output>
+  </nav>
+  <div><table>
+    <thead><tr><th>Car</th><th>Mode</th><th>km/h</th><th>Target km/h</th><th>Throttle</th><th>Steer</th><th>Grip</th><th>Water mm</th></tr></thead>
+    <tbody></tbody>
+  </table></div>
+  <small>The map shows ground at export time and cones at their starting positions. Negative throttle indicates braking or reverse.</small>
+</main>
+<script>
+'use strict';
+const el = id => document.getElementById(id);
+const main = document.querySelector('main'), canvas = document.querySelector('canvas'), ctx = canvas.getContext('2d');
+const seek = el('seek'), play = el('play'), info = el('info'), rows = document.querySelector('tbody');
+const colours = ['#4eabff','#ff524a','#52ed80','#ffe13e','#ca85ff','#39f5ee'];
+let race, col, map, animation, last, frame;
+function pause() {
+  cancelAnimationFrame(animation);
+  animation = 0;
+  play.textContent = 'Play';
+}
+el('file').onchange = async e => {
+  const file = e.target.files[0];
+  if (!file) return;
+  pause();
+  main.hidden = true;
+  try {
+    const data = JSON.parse(await file.text());
+    if (data.format !== 'gardenracer-race' || data.version !== 1 || !data.frames.length ||
+        !(data.garden.width > 0 && data.garden.depth > 0) || !data.frames.every(f => f.cars.length && f.cars.every(c => c.length === data.columns.length))) throw Error();
+    const image = new Image();
+    if (!/^data:image\/(jpeg|png);base64,/.test(data.groundAtExport)) throw Error();
+    image.src = data.groundAtExport;
+    await image.decode();
+    map = image;
+    race = data;
+    col = Object.fromEntries(data.columns.map((name,i) => [name,i]));
+    info.textContent = [data.garden.name, data.track?.name || 'Free drive'].join(' · ');
+    seek.max = data.frames.length - 1;
+    seek.value = 0;
+    main.hidden = false;
+    resize();
+  } catch {
+    main.hidden = true;
+    info.textContent = 'Could not read a race recording. Choose a .race.json file with driving data.';
+  }
+};
+function resize() {
+  if (main.hidden) return;
+  canvas.width = canvas.clientWidth * devicePixelRatio;
+  canvas.height = canvas.clientHeight * devicePixelRatio;
+  draw();
+}
+window.onresize = resize;
+function draw() {
+  const { width:w, depth:h } = race.garden;
+  const n = Number(seek.value), f = race.frames[n];
+  const scale = Math.min(canvas.width / w, canvas.height / h);
+  ctx.resetTransform();
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  ctx.translate(canvas.width/2, canvas.height/2);
+  ctx.scale(scale,scale);
+  ctx.drawImage(map,-w/2,-h/2,w,h);
+  for (const o of race.obstacles || []) {
+    ctx.save();
+    ctx.translate(o.x,o.z);
+    ctx.rotate(-(o.rotY || 0));
+    ctx.fillStyle = o.kind === 'cone' ? '#ff8a44' : '#182519ce';
+    ctx.beginPath();
+    if (o.shape === 'box') ctx.rect(-o.halfX,-o.halfZ,2*o.halfX,2*o.halfZ);
+    else ctx.arc(0,0,Math.max(0.09,o.radius),0,Math.PI*2);
+    ctx.fill();
+    ctx.restore();
+  }
+  race.track?.gates.forEach(({a,b},i) => {
+    ctx.strokeStyle = i === f.nextGate ? '#ceff7a' : '#ffffffaa';
+    ctx.lineWidth = i === 0 ? 0.11 : 0.06;
+    ctx.beginPath(); ctx.moveTo(a.x,a.z); ctx.lineTo(b.x,b.z); ctx.stroke();
+  });
+  rows.replaceChildren();
+  f.cars.forEach((c,i) => {
+    ctx.beginPath();
+    ctx.strokeStyle = colours[i];
+    ctx.lineWidth = 0.07;
+    let prev;
+    for (let j = Math.max(0,n-race.sampleRateHz); j <= n; j++) {
+      const p = race.frames[j].cars[i];
+      if (!p) { prev = null; continue; }
+      if (!prev || Math.hypot(p[col.x]-prev[col.x],p[col.z]-prev[col.z]) > 1.5) ctx.moveTo(p[col.x],p[col.z]);
+      else ctx.lineTo(p[col.x],p[col.z]);
+      prev = p;
+    }
+    ctx.stroke();
+    ctx.save();
+    ctx.translate(c[col.x],c[col.z]);
+    const x=c[col.qx], y=c[col.qy], z=c[col.qz], a=c[col.qw];
+    ctx.rotate(Math.atan2(-2*(x*z+a*y),1-2*(x*x+y*y)));
+    ctx.fillStyle = colours[i];
+    ctx.strokeStyle = '#091711';
+    ctx.lineWidth = 0.055;
+    ctx.fillRect(-.22,-.31,.44,.62); ctx.strokeRect(-.22,-.31,.44,.62);
+    ctx.fillStyle = '#fff'; ctx.fillRect(-.18,-.27,.36,.13);
+    ctx.restore();
+    const row = rows.insertRow();
+    const target = c[col.targetSpeed];
+    const values = [race.carOrder[i],race.modes[c[col.mode]],(3.6*c[col.forwardSpeed]).toFixed(1),
+      target == null || target < 0 ? '–' : (3.6*target).toFixed(1),
+      Math.round(c[col.throttle]*100)+'%',Math.round(c[col.steer]*100)+'%',c[col.meanGrip].toFixed(2),Math.round(c[col.maxWater]*1000)];
+    for (const v of values) row.insertCell().textContent = v;
+    row.cells[0].style.borderColor = colours[i];
+  });
+  el('time').textContent = (n/race.sampleRateHz).toFixed(2)+' / '+(seek.max/race.sampleRateHz).toFixed(2)+' s';
+}
+function advance(now) {
+  frame += (now-last) * race.sampleRateHz * parseFloat(el('rate').value) / 1000;
+  last = now;
+  if (Math.floor(frame) !== Number(seek.value)) {
+    seek.value = Math.floor(frame);
+    draw();
+  }
+  if (frame >= Number(seek.max)) pause();
+  else animation = requestAnimationFrame(advance);
+}
+seek.oninput = () => { pause(); draw(); };
+play.onclick = () => {
+  if (animation) return pause();
+  if (seek.value === seek.max) seek.value = 0;
+  frame = Number(seek.value);
+  last = performance.now();
+  play.textContent = 'Pause';
+  animation = requestAnimationFrame(advance);
+};
+</script>
+</html>

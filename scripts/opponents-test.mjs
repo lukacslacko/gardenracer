@@ -30,6 +30,16 @@ function checkTraffic(Racecraft) {
   assert.ok(ai.mode === 'defend' && ai.target > 0, 'defend the inside under pressure');
   ai.update(route, me, [{ ...third, s: 18.9, off: 0.5 }], 1, 6);
   assert.ok(ai.target < 0, 'leave room once the rival is alongside');
+
+  // Our side narrows near an obstacle. Tuck in behind an equally fast car,
+  // but clear a much slower car while there is still room.
+  const outside = { ...me, off: 0.65 };
+  line.right[2] = 0.7;
+  ai.reset();
+  ai.update(route, outside, [me], 1, 6);
+  assert.ok(ai.speed < me.v, 'avoid getting squeezed against a gate post');
+  ai.update(route, outside, [{ ...me, v: 0 }], 1, 6);
+  assert.equal(ai.speed, Infinity);
 }
 
 // Change only height on the dirt straight. The planner should notice the deep
@@ -57,6 +67,76 @@ function checkWear(TerrainLine, line, ground) {
   assert.ok(refresh() > 0.1, 'leave the deep grooves');
   ground.reset();
   assert.ok(refresh() < 0.05, 'return to the restored dirt');
+}
+
+// A player sideways on a gravel straight, either stopped or still sliding across
+// the line. The opponent must also recover in time for the next gate.
+function checkSpins(dt, bus, ground, player, opponents, track) {
+  const idle = { throttle: 0, steer: 0, handbrake: false };
+  let hits = 0;
+  const stop = bus.on('impact', e => { if (e.target === 'car') hits++; });
+  const car = opponents.active[0];
+  for (const lateral of [0, 3, -3]) {
+    ground.reset();
+    opponents.setTrack(track);
+    opponents.regroup();
+    car.physics.reset(-5, -3, -Math.PI / 2);
+    car.physics.setForwardSpeed(7);
+    player.reset(0, -3 - Math.sign(lateral) * 0.65, lateral < 0 ? 0 : Math.PI);
+    player.setForwardSpeed(Math.abs(lateral));
+    const state = car.physics.state;
+    let passingSpeed = 0, minSpeed = Infinity;
+    for (let tick = 0; tick < 2 / dt && state.position.x < 6; tick++) {
+      player.step(dt, idle);
+      opponents.step(dt);
+      opponents.contacts(dt);
+      ground.tick(dt);
+      if (!passingSpeed) {
+        minSpeed = Math.min(minSpeed, state.forwardSpeed);
+        if (state.position.x > 0.6) passingSpeed = state.forwardSpeed;
+      }
+    }
+    console.log('gravel pass', { lateral, minSpeed: +minSpeed.toFixed(2), passingSpeed: +passingSpeed.toFixed(2), hits });
+    assert.ok(minSpeed > 5 && passingSpeed > 7 && !hits, 'pass a sideways car without crawling or contact');
+    assert.ok(state.position.x >= 6 && Math.abs(state.position.z + 3) < 1.2, 'make the next gate after passing');
+  }
+  stop();
+}
+
+// Exercise the full buffer without running another three minutes of physics.
+async function checkRecording(load, world, dt) {
+  const { RaceRecorder } = await load('game/RaceRecorder');
+  const { settings, saveSettings } = await load('ui/settings');
+  const { bus } = await load('core/events');
+  assert.equal(settings.sound, false);
+  assert.equal(settings.showGatePointer, false);
+  const recorder = new RaceRecorder();
+  const ctl = { steer: -0.5, throttle: 1, handbrake: false };
+  const track = world.lapTimer.track;
+  recorder.setTrack(track);
+  for (let i = 0; i < Math.round(181 / dt); i++) {
+    world.time = i * dt;
+    if (i === 1000) {
+      settings.carTopSpeed = 42;
+      saveSettings();
+      bus.emit('carReset', { inPlace: true });
+    }
+    recorder.tick(world, ctl);
+  }
+  recorder.setTrack({ ...track, name: 'Renamed' });
+  const data = recorder.export(world);
+  assert.equal(data.frames.length, 180 * data.sampleRateHz);
+  assert.equal(data.frames[0].time, 1);
+  assert.equal(data.frames.at(-1).time, 180.95);
+  assert.equal(data.setups[data.frames.at(-1).setup].carTopSpeed, 42);
+  assert.equal(data.events[0].type, 'carReset');
+  assert.ok(data.garden.paint && data.track.gates.length === 6);
+  const [me, ai] = data.frames.at(-1).cars;
+  assert.equal(me[data.columns.indexOf('steer')], -0.5);
+  assert.equal(data.modes[ai[data.columns.indexOf('mode')]], world.opponents.active[0].driver.mode);
+  assert.ok(ai[data.columns.indexOf('targetSpeed')] > 0);
+  recorder.setTrack({ ...track, gates: track.gates.slice(1) });
+  assert.equal(recorder.export(world).frames.length, 0);
 }
 
 async function race(name, seconds, count = 1) {
@@ -166,6 +246,10 @@ async function race(name, seconds, count = 1) {
     const laps = timers.map(t => t.state.lap);
     console.log(name, { laps, impacts, maxWaterMm: Math.round(depth * 1000) });
     assert.ok(cars.every(car => car.driver.rescues === 0), name + ' needed a marshal');
+    if (name === 'gravel') checkSpins(dt, bus, ground, player, opponents, track);
+    if (name === 'mixed') await checkRecording(load, {
+      time: 0, physics: player, opponents, ground, lapTimer: timers[0], autopilot: { mode: 'off' },
+    }, dt);
     if (name === 'duel') checkWear((await load('game/TerrainLine')).TerrainLine, line, ground);
     return { laps, crossings, depth, modes, passed, impacts };
   } finally {

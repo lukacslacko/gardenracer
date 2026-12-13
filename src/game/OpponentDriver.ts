@@ -52,6 +52,12 @@ export class OpponentDriver {
   /** per-corner misjudgement factors, re-rolled every lap */
   private slip = new Float32Array(0);
   private offset = 0;
+  /** Diagnostic values for race recordings. Negative speed means no active limit/target. */
+  targetSpeed = -1;
+  get targetOffset(): number { return this.offset; }
+  get trafficLimit(): number {
+    return !this.busy && Number.isFinite(this.followV) ? this.followV : -1;
+  }
   private readonly traffic = new Racecraft();
   private integ = 0;
   private clock = 0;
@@ -142,13 +148,13 @@ export class OpponentDriver {
     if (this.line) this.computeProfile();
   }
 
-  /** lateral acceleration (m/s^2) the driver uses at reference grip (an ace ~80 % of what the tyres give) */
+  /** lateral acceleration (m/s^2) the driver uses at reference grip (aces use nearly all the available grip) */
   private get aLat(): number {
-    return (3.8 + 3.0 * this.skill) * this.grip;
+    return (3.8 + 3.0 * this.skill + 1.3 * this.skill ** 4) * this.grip;
   }
 
   private get aBrake(): number {
-    return (3.4 + 3.2 * this.skill) * this.grip;
+    return (3.4 + 3.2 * this.skill + 0.7 * this.skill ** 4) * this.grip;
   }
 
   /** beginners misjudge corners: entry speed off by a few % (re-rolled each lap, smooth along the line) */
@@ -205,6 +211,7 @@ export class OpponentDriver {
    * `rescue(x, z, yaw)` puts the car on its wheels at a spot (no other car there).
    */
   drive(car: VehiclePhysics, me: CarOnLine, others: CarOnLine[], dt: number, out: ControlInput, rescue: (x: number, z: number, yaw: number) => void): ControlInput {
+    this.targetSpeed = -1;
     out.handbrake = false;
     const L = this.line;
     if (!L) {
@@ -278,16 +285,21 @@ export class OpponentDriver {
     const scatter = 0.12 + 0.22 * (1 - this.skill) + 0.14 * clamp((0.75 - route.mu[i]) / 0.18, 0, 1);
 
     // ---- steering: pure pursuit towards the (offset) line ahead ----
-    const look = 0.75 + 0.21 * v + 0.3 * (1 - this.skill);
+    // On a straight, reach for the gap sooner than on a normal overtake.
+    // A short lane change can use a sharper steering input than a sustained turn.
+    const evade = this.traffic.evade && Math.abs(route.k[i]) < 0.12;
+    const look = 0.75 + (evade ? 0.1 : 0.21) * v + 0.3 * (1 - this.skill);
     const ds = L.length / n;
     const j = (i + Math.ceil(look / ds)) % n;
     const racing = this.traffic.target === null;
     // Settle the car before take-off, when a small error puts one wheel down the flank.
     const precision = route.crest[j] > 0.25 || route.crest[(j + 2) % n] > 0.25 ? 0.3 : 1;
     const target = this.traffic.target ?? (route.off[j] + this.aim * scatter * precision);
-    const step = Math.max(1.2, (racing ? 0.5 : 0.35) * v) * dt;
+    const step = Math.max(1.2, (evade ? 1.6 : racing ? 0.5 : 0.35) * v) * dt;
     this.offset += clamp(target - this.offset, -step, step);
-    const o = clamp(this.offset, -L.left[j], L.right[j]);
+    // Unwind the steering before reaching the gap, especially on loose ground.
+    const drift = evade ? clamp(me.lateral * 0.32, -0.85, 0.85) : 0;
+    const o = clamp(this.offset - drift, -L.left[j], L.right[j]);
     const tx = L.x[j] - L.tz[j] * o;
     const tz = L.z[j] + L.tx[j] * o;
     this.fwd.set(0, 0, -1).applyQuaternion(q);
@@ -356,18 +368,18 @@ export class OpponentDriver {
     let vT = Infinity;
     // Use a little of the braking margin on a clear passing run. No extra grip or motor power.
     const attack = this.mode === 'pass' && route.mu[i] > 0.6 && this.followV === Infinity;
-    const reaction = 0.15 + 0.25 * (1 - this.skill) - (attack ? 0.12 * this.skill : 0);
+    const reaction = 0.15 + 0.25 * (1 - this.skill) - (attack ? 0.12 * this.skill : 0.08 * this.skill ** 4);
     const react = Math.max(1, Math.round(reaction * Math.max(v, 2) / ds));
     for (let k = 0; k <= react; k++) vT = Math.min(vT, this.profile[(i + k) % n]);
     // off the line (pushed wide, recovering): slower until back on it
     const offLine = Math.abs(me.off - (racing ? route.off[i] : this.offset));
-    if (offLine > 0.5) vT *= clamp(1.25 - offLine * 0.5, 0.45, 1);
+    if (!evade && offLine > 0.5) vT *= clamp(1.25 - offLine * 0.5, 0.45, 1);
     if (this.followV < vT) vT = this.followV;
     if (guardV < vT) vT = guardV;
     // turning back to the line much tighter than the line itself (after going round a car, pushed off it): not faster
     // than that turn allows, or the arc widens into whatever is beside the line
     const kAbs = Math.abs(kappa);
-    if (kAbs > 0.25) {
+    if (kAbs > (evade ? 0.75 : 0.25)) {
       // On a pass or a slide the tyres may be on a different material from the planned bend.
       let grip = 0;
       for (const w of s.wheels) grip += w.surface.mu;
@@ -375,6 +387,7 @@ export class OpponentDriver {
       vT = Math.min(vT, Math.max(1.2, Math.sqrt((this.aLat * 1.2 * mu) / MU_REF / kAbs)));
     }
     let thr: number;
+    this.targetSpeed = vT;
     const err = vT - v;
     if (err < -0.25) {
       thr = -clamp(-err * (0.8 + 0.7 * this.skill), 0.15, 1);
@@ -399,6 +412,7 @@ export class OpponentDriver {
       this.reverseT -= dt;
       if (this.reverseT < 0.7 && v < 0.1) this.reverseT = 0;
       this.mode = 'reverse';
+      this.targetSpeed = -1;
       out.throttle = -0.65;
       out.steer = this.reverseSteer;
       return out;
@@ -521,7 +535,7 @@ export class OpponentDriver {
   /** the cars a detour keeps clear of: the slow ones (live objects, they keep their places updated) */
   private refreshBoxes(others: CarOnLine[]): void {
     this.boxes.length = 0;
-    for (const c of others) if (Math.abs(c.v) < 1.5) this.boxes.push(c);
+    for (const c of others) if (Math.hypot(c.v, c.lateral) < 1.5) this.boxes.push(c);
   }
 
   /** last point of the stretch driven in one gear, from path point k */
@@ -652,6 +666,7 @@ export class OpponentDriver {
       vT = Math.min(vT, need >= max0 ? 0.6 : Math.max(0.6, (max0 / need - 1) / Math.max(0.01, car.spec.steering.speedSensitivity)));
     }
     if (!pathClearOfCars(P, this.pIdx, Math.min(e, this.pIdx + 2), this.boxes)) vT = 0;
+    this.targetSpeed = vT;
     let thr: number;
     if (gear > 0) {
       if (sp < -0.3) thr = 0.6;

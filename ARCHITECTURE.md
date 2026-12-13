@@ -59,7 +59,17 @@ The physics handles ruts and slides for every car.
 `Racecraft` updates at 30 Hz. It estimates where cars will overlap, compares both passing sides for surface cost,
 clearance and other traffic, and favours sticking to an open side. Drivers can brake later to pass or cover the
 inside when pressed. They leave space alongside, wait behind a manoeuvring car and slow for a stopped car beyond
-a crest. `OpponentDriver` keeps control of reversing and recovery.
+a crest. A car with little forward progress may still be sliding across the line. Estimate its lateral stopping
+distance, allow for steering already taking effect and use a shorter pursuit distance for an evasive move on
+a straight. The slow detour planner waits until the following car has slowed down and the obstruction has settled.
+`OpponentDriver` keeps control of reversing and recovery.
+
+`RaceRecorder` samples the post-contact state and applied controls every sixth physics tick. It reuses a 3,600-frame
+ring and keeps up to 2,048 recent events. A change in track ID or gate signature starts a fresh recording.
+The exported `gardenracer-race` JSON includes the column order, car names, driver modes and setup history.
+Frame and event times are simulation seconds. Subtract the first frame time for the viewer timeline. Wheel rut
+depths are positive for depressions and null for wheels off the ground. The ground image is generated on demand
+by `GroundMap` at 10 cm resolution. `public/replay.html` renders the recorded poses directly with no physics or storage access.
 
 **Going round a stopped car** (`Detour.ts`): when there is no room beside it on the line (or the car is stuck, or
 boxed in), `planDetour` runs a small hybrid A* over the car's own moves — arcs of its turning circle (tightest at 0.8

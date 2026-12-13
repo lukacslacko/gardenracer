@@ -313,6 +313,14 @@ export const DESIGNER_CSS = /* css */ `
   .gd-brand span, .gd-chips { display: none; }
   .gd-tpls { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+@media (max-width: 570px) {
+  .gd-head { padding: 0 8px; gap: 6px; }
+  .gd-head .gd-brand, .gd-head .gd-kbd, .gd-head [data-act="play"] span { display: none; }
+  .gd-head .gd-name { min-width: 0; }
+  .gd-head .gd-btn { padding-inline: 8px; }
+  .gd-foot { padding: 6px; gap: 3px; }
+  .gd-foot .gd-btn { padding-inline: 5px; }
+}
 `;
 
 const svg = (body: string, size = 16, extra = '') =>

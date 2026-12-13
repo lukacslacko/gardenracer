@@ -253,6 +253,9 @@ export const HUD_CSS = /* css */ `
 .gr-menu { display: flex; flex-direction: column; gap: 8px; margin-top: 14px; }
 .gr-menu .gr-btn { justify-content: flex-start; height: 44px; }
 .gr-menu .gr-btn kbd { margin-left: auto; }
+.gr-race-files { display: flex; flex-wrap: wrap; gap: 8px; }
+.gr-race-files .gr-btn { padding: 0 12px; text-decoration: none; }
+.gr-race-files button { flex: 1; }
 .gr-menu .gr-btn.gr-primary kbd { color: var(--gr-accent-ink); background: rgba(0,0,0,.08); border-color: rgba(0,0,0,.18); }
 .gr-pause-title { display: flex; align-items: center; gap: 12px; }
 .gr-pause-title .gr-pi { width: 42px; height: 42px; border-radius: 13px; display: grid; place-items: center; background: rgba(255,255,255,.08); }

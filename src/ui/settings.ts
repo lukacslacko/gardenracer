@@ -25,6 +25,7 @@ export interface UserSettings {
   showGhost: boolean;
   /** show the next-gate pointer (badge over / arrow towards the next gate): handy on new tracks */
   showGatePointer: boolean;
+  sound: boolean;
   /** driver / bumper cam: filter the car's pitch and roll chatter (the view stays level-ish, steering stays direct) */
   stableCockpit: boolean;
   /** car setup: top speed (km/h, 10..75) — the ESC limits the motor's free speed */
@@ -70,7 +71,7 @@ export const THROTTLE_LIMITS = [0.6, 0.8, 1] as const;
 
 /** Defaults: the 'Sport' car setup (Settings → Car setup has Easy / Relaxed presets for a calmer car). */
 const DEFAULTS: UserSettings = {
-  steerSpeed: 1, cameraShake: true, rumble: 1, showFps: false, units: 'kmh', throttleLimit: 1, tractionAssist: true, showGhost: true, showGatePointer: true,
+  steerSpeed: 1, cameraShake: true, rumble: 1, showFps: false, units: 'kmh', throttleLimit: 1, tractionAssist: true, showGhost: true, showGatePointer: false, sound: false,
   stableCockpit: true, ...CAR_PRESETS[2].setup, opponents: 0, aiSkill: 0.6, aiCar: 1,
 };
 
@@ -95,6 +96,7 @@ function load(): UserSettings {
       }
       if (typeof v.tractionAssist === 'boolean') s.tractionAssist = v.tractionAssist;
       if (typeof v.showGhost === 'boolean') s.showGhost = v.showGhost;
+      if (typeof v.sound === 'boolean') s.sound = v.sound;
       if (typeof v.showGatePointer === 'boolean') s.showGatePointer = v.showGatePointer;
       if (typeof v.stableCockpit === 'boolean') s.stableCockpit = v.stableCockpit;
       for (const k of Object.keys(OPPONENT_LIMITS) as Array<keyof typeof OPPONENT_LIMITS>) {

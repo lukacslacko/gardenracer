@@ -19,8 +19,8 @@ Production build: `npm run build` (output in `dist/`), serve it with `npx vite p
 **Car setup** (Settings → Car setup): presets Easy / Relaxed / Sport / Full plus sliders for top speed
 (10–75 km/h), acceleration, turning speed and steering lock — "Easy" gives a slow, forgiving car.
 
-The badge that points the way to the next gate can be switched off in Settings (**Next-gate pointer**) once you
-know a track. Quality presets (Low / Medium / High / Ultra) are in Settings (gear icon). If the frame rate is low, try Medium.
+Sound and the next-gate pointer start off. Turn either on in **Settings**, or press **K** to toggle sound.
+Your browser remembers these choices. Settings also has graphics presets (Low / Medium / High / Ultra).
 The garden's wear is saved in the browser (IndexedDB) and restored on reload; Settings → "Restore garden" (or
 Backspace) smooths everything back to pristine.
 
@@ -60,7 +60,7 @@ or keep moving through it when a gate leaves no dry route. Each driver varies th
 slide, even at Ace. All cars use the same ground and tyre physics.
 
 In traffic, opponents look for room to pass, cover the inside of a bend and leave space for a car alongside.
-They can still bump into you. If you stop across a gate, they can back up and take a detour, skipping the blocked
+If you slide across their path, they aim for the gap they expect to find when they reach you. They can still bump into you. If you stop across a gate, they can back up and take a detour, skipping the blocked
 gate if necessary. Each opponent has its own colour and sound.
 
 ## Designing your own garden
@@ -68,8 +68,9 @@ gate if necessary. Each opponent has its own colour and sound.
 Press **G** (or Pause → Garden designer). Pick the built-in back garden, or create your own: choose a size from
 8 × 6 m up to 50 × 40 m, paint lawn, dirt and gravel with a brush or straight-line tool, drop up to six puddles,
 choose lamp posts along the fence (for night riding) or none, and set the ground bumpiness. Templates (oval, figure
-eight, dirt yard, gravel pit, rally, motocross…) give a quick start. "Play this garden" reloads the game in it; every
-garden keeps its own tracks and its own wear. Very large gardens take a few seconds longer to load and use more memory.
+eight, dirt yard, gravel pit, rally, motocross…) give a quick start. **Design track** saves the garden and opens the
+track editor, ready to draw the first gate on a new garden. **Play this garden** opens it for driving. Each garden
+keeps its own tracks and wear. Very large gardens take a few seconds longer to load and use more memory.
 
 - **Softness** (1 / 2 / 3, then the Softness slider): how easily the painted ground ruts. Dirt goes from hard-packed
   through loose to mud that ruts like the wet ground by a puddle; lawn from dry and firm to soggy turf that tears up
@@ -83,6 +84,21 @@ garden keeps its own tracks and its own wear. Very large gardens take a few seco
   planner, gates snap to cones.
 
 Custom gardens have no fixed obstacles: just you, the fence, the ground and the cones.
+
+## Exporting and reviewing a race
+
+- **G → Export garden** downloads the selected design as `.garden.json`. Custom gardens include all painted layers,
+  puddles and cones. The built-in back garden is identified by its ID.
+- **M → Export → Download JSON** saves the selected track as `.track.json`. You can also copy the JSON and paste it
+  into **Import** in the same garden.
+- **Esc → Export race** downloads one `.race.json` file with the garden, active track, car settings, driver inputs,
+  car motion, surface readings, incidents and AI decisions. For an example of an AI problem, this one file is enough.
+- **Esc → Viewer** opens the [race viewer](public/replay.html) in a new tab. Choose the race file, then play,
+  slow down or scrub through the recording. The map shows the ground at export time and cones at their starting positions.
+
+The game keeps up to three minutes of simulation time in memory at 20 samples per second. Pausing stops the clock.
+Changing tracks, editing gates or reloading clears the recording. Restarting a lap keeps the previous action.
+The viewer reads the recording locally. Files are only shared if you send them.
 
 ## Making a track
 

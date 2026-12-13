@@ -31,7 +31,11 @@ function gap(me: CarOnLine, c: CarOnLine, length: number): number {
 
 // A brief prediction is useful for a car pulling out. Extrapolating a drift indefinitely isn't.
 function predicted(c: CarOnLine, t: number): number {
-  return c.off + clamp(c.lateral * Math.min(t, 0.35), -0.25, 0.25);
+  if (c.v >= SLOW) return c.off + clamp(c.lateral * Math.min(t, 0.35), -0.25, 0.25);
+  // A sideways car still has momentum. Estimate its stopping distance under tyre drag.
+  const decel = 5.5;
+  const dt = Math.min(t, 0.6, Math.abs(c.lateral) / decel);
+  return c.off + clamp((c.lateral - Math.sign(c.lateral) * 0.5 * decel * dt) * dt, -1.2, 1.2);
 }
 
 export class Racecraft {
@@ -39,6 +43,8 @@ export class Racecraft {
   /** null lets the driver follow the terrain route. */
   target: number | null = null;
   speed = Infinity;
+  /** Urgent change of line to clear a slow car. */
+  evade = false;
   stopIdx = -1;
   wantPast = -1;
   private blocked = 0;
@@ -46,6 +52,7 @@ export class Racecraft {
   private side = 0;
 
   reset(): void {
+    this.evade = false;
     this.target = null;
     this.rival = null;
     this.mode = 'race';
@@ -98,12 +105,14 @@ export class Racecraft {
     let pressure = false, waiting = false;
     this.stopIdx = -1;
     this.speed = Infinity;
+    this.evade = false;
     this.target = null;
     this.mode = 'race';
     for (const c of others) {
       const d = gap(me, c, L.length);
       const lateral = c.off - me.off;
-      const near = Math.abs(c.off - route.off[c.idx]);
+      const future = predicted(c, Math.max(0, d - 0.5) / Math.max(1, v - c.v));
+      const near = Math.abs(future - route.off[c.idx]);
       if (d > 0.3 && d < look + 6 && d < stop && c.v < SLOW && near < 1.2) {
         stop = d;
         this.stopIdx = c.idx;
@@ -113,6 +122,17 @@ export class Racecraft {
       if (Math.abs(d) < 0.85 && Math.abs(lateral) > 0.25 && Math.abs(lateral) < SIDE + 0.5) {
         if (lateral > 0) right = Math.min(right, c.off - SIDE);
         else left = Math.max(left, c.off + SIDE);
+        // Two cars can keep pushing each other wider through a turn. If a gate
+        // or obstacle pinches our side, drop in behind before running out of road.
+        if (v > 2 && d > -0.45 && c.v >= v - 1) {
+          const room = lateral > 0 ? L.left : L.right;
+          const needed = (lateral > 0 ? -c.off : c.off) + SIDE + 0.2;
+          for (let k = 1; k * ds < 0.6 * v; k++) {
+            if (room[(me.idx + k) % L.n] >= needed) continue;
+            this.speed = Math.min(this.speed, Math.max(1.5, c.v - 1.5));
+            break;
+          }
+        }
       }
       if (d <= 0.3 || d > look || (near > 1.25 && Math.abs(lateral) > 0.9)) continue;
       if (c.busy) {
@@ -138,17 +158,27 @@ export class Racecraft {
       const centre = predicted(leader, t);
       const lineOff = route.off[(me.idx + Math.round(at / ds)) % L.n];
       const ct = Math.min(1, Math.abs(leader.hx * L.tx[leader.idx] + leader.hz * L.tz[leader.idx]));
+      const slow = leader.v < SLOW;
       const width = HALF_W * (1 + ct) + HALF_L * Math.sqrt(1 - ct * ct) + 0.17;
+      // Leave extra room to complete a fast move. Still try the tighter gap at a gate.
+      const margin = slow ? Math.min(0.25, v * 0.04) : 0;
       let best = Infinity;
       for (let dir = -1; dir <= 1; dir += 2) {
-        const o = centre + dir * Math.max(width, dir * (lineOff - centre));
-        if (o < left || o > right || (ahead < 1.1 && dir * (me.off - leader.off) < -0.12)) continue;
-        const cost = this.passCost(route, me, leader, others, at, o, dir, skill);
-        if (cost < best) {
-          best = cost;
-          side = dir;
-          this.target = o;
-          this.mode = 'pass';
+        if (ahead < 1.1 && dir * (me.off - leader.off) < -0.12) continue;
+        for (let attempt = 0; attempt < (margin ? 2 : 1); attempt++) {
+          const pad = attempt ? 0 : margin;
+          const o = centre + dir * Math.max(width + pad, dir * (lineOff - centre));
+          if (o < left || o > right) continue;
+          const cost = this.passCost(route, me, leader, others, at, o, dir, skill);
+          if (cost === Infinity) continue;
+          if (cost < best) {
+            best = cost;
+            side = dir;
+            this.target = o;
+            this.mode = 'pass';
+            this.evade = slow;
+          }
+          break;
         }
       }
     }
@@ -176,12 +206,19 @@ export class Racecraft {
       const ct = Math.min(1, Math.abs(c.hx * L.tx[c.idx] + c.hz * L.tz[c.idx]));
       const cs = Math.sqrt(1 - ct * ct);
       const width = HALF_W * (1 + ct) + HALF_L * cs + 0.1;
-      const clear = Math.abs(c.off - me.off) >= width;
-      const planned = this.target ?? route.off[c.idx];
-      if (clear && Math.abs(c.off - planned) >= width) continue;
       const length = HALF_L * (1 + ct) + HALF_W * cs;
+      const t = clamp((d - length) / Math.max(v - c.v, 0.1), 0, 0.6);
+      const centre = predicted(c, t);
+      const planned = this.target ?? route.off[c.idx];
+      // Only count movement already established towards a clear gap. A blocked
+      // lane or a late cut across our nose still requires braking.
+      const dir = Math.sign(planned - centre);
+      const shift = c === this.rival ? clamp(dir * me.lateral * t, 0, 0.6) : 0;
+      const clearance = dir * (me.off - centre) + shift;
+      const padding = Math.min(0.07, shift * 0.3);
+      if (clearance >= width - padding && Math.abs(centre - planned) >= width) continue;
       // Keep closing while moving out, but don't rely on completing a late dive.
-      if (c === this.rival && d > length + 0.28 && (d - length) / Math.max(v - c.v, 0.1) > 0.32) continue;
+      if (c === this.rival && d > length + 0.28 && t > 0.32) continue;
       const room = d - length - (c.v < SLOW ? 0.45 : 0.15) - 0.22 * (1 - skill);
       const cv = Math.max(0, c.v);
       const cap = room <= 0 ? Math.max(0, cv + room * 2) : Math.min(cv + room * 2.2, Math.sqrt(cv * cv + 1.2 * brake * room));
@@ -194,6 +231,6 @@ export class Racecraft {
     if (waiting) this.blocked = 0;
     else if (blocker && blocker.v < SLOW) this.blocked += 1 / 30;
     else this.blocked = Math.max(0, this.blocked - 2 / 30);
-    this.wantPast = blocker && blocker.v < SLOW && this.blocked > 0.3 + 0.9 * (1 - skill) ? blocker.idx : -1;
+    this.wantPast = blocker && v < 2.5 && Math.hypot(blocker.v, blocker.lateral) < SLOW && this.blocked > 0.3 + 0.9 * (1 - skill) ? blocker.idx : -1;
   }
 }

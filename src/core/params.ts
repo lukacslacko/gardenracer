@@ -64,7 +64,7 @@ export function parseParams(search: string): GameParams {
     nosave: bool('nosave', test),
     test,
     hud: bool('hud', true),
-    editor: bool('editor'),
+    editor: bool('editor') || q.get('editor') === 'design',
     spawn,
     pause: bool('pause'),
     debug: bool('debug'),

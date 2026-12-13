@@ -11,6 +11,7 @@ export type GameAction =
   | 'pause'         // (P / Esc)
   | 'help'          // (H / F1)
   | 'mute'          // (K)
+  | 'exportRace'    // pause menu
   | 'resetGarden'   // restore pristine ground (Backspace, confirm in UI)
   | 'restartLap';   // (T)
 

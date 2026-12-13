@@ -8,8 +8,6 @@ import { fbm2, hash2 } from '../core/math';
 import type { GroundSim } from '../ground/GroundSim';
 import { PUDDLES } from '../world/layout';
 
-/** Map pixel = STRIDE x STRIDE ground cells. */
-const STRIDE = 1;
 const ROWS_PER_CHUNK = 24;
 const VARY_DIV = 4;
 
@@ -21,10 +19,10 @@ const FLAT = LY;
 
 export class GroundMap {
   readonly canvas: HTMLCanvasElement;
-  readonly w = Math.floor(GRID.nx / STRIDE);
-  readonly h = Math.floor(GRID.nz / STRIDE);
+  readonly w: number;
+  readonly h: number;
   /** metres per map pixel */
-  readonly res = GRID.cell * STRIDE;
+  readonly res: number;
   /** ground.version the image reflects */
   builtVersion = -1;
 
@@ -38,7 +36,11 @@ export class GroundMap {
   private progressVersion = -1;
   private built = false;
 
-  constructor(private readonly ground: GroundSim) {
+  /** One ground cell per pixel for editing, coarser for a compact race snapshot. */
+  constructor(private readonly ground: GroundSim, private readonly stride = 1) {
+    this.w = Math.floor(GRID.nx / stride);
+    this.h = Math.floor(GRID.nz / stride);
+    this.res = GRID.cell * stride;
     this.canvas = document.createElement('canvas');
     this.canvas.width = this.w;
     this.canvas.height = this.h;
@@ -115,6 +117,7 @@ export class GroundMap {
   }
 
   private renderRows(j0: number, j1: number, i0: number, i1: number): void {
+    const stride = this.stride;
     const g = this.ground;
     const W = this.w;
     const H = this.h;
@@ -128,15 +131,15 @@ export class GroundMap {
     for (let j = hj0; j < hj1; j++) {
       for (let i = hi0; i < hi1; i++) {
         let s = 0;
-        for (let dj = 0; dj < STRIDE; dj++) {
-          const row = (j * STRIDE + dj) * nx + i * STRIDE;
-          for (let di = 0; di < STRIDE; di++) s += g.height[row + di];
+        for (let dj = 0; dj < stride; dj++) {
+          const row = (j * stride + dj) * nx + i * stride;
+          for (let di = 0; di < stride; di++) s += g.height[row + di];
         }
-        hm[j * W + i] = s / (STRIDE * STRIDE);
+        hm[j * W + i] = s / (stride * stride);
       }
     }
     const data = this.img.data;
-    const inv = 1 / (STRIDE * STRIDE);
+    const inv = 1 / (stride * stride);
     const cellW = this.res;
     const puddle = PUDDLES;
     const vary = this.vary;
@@ -158,9 +161,9 @@ export class GroundMap {
         let comp = 0;
         let wet = 0;
         let base = 0;
-        for (let dj = 0; dj < STRIDE; dj++) {
-          const row = (j * STRIDE + dj) * nx + i * STRIDE;
-          for (let di = 0; di < STRIDE; di++) {
+        for (let dj = 0; dj < stride; dj++) {
+          const row = (j * stride + dj) * nx + i * stride;
+          for (let di = 0; di < stride; di++) {
             const c = row + di;
             grass += g.grass[c];
             flat += g.grassFlat[c];

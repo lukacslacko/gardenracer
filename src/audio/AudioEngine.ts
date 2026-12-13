@@ -102,7 +102,7 @@ export class AudioEngine {
 
   /** Must be called from a user gesture (keydown / pointerdown) to start the AudioContext. */
   unlock(): void {
-    if (this.failed) return;
+    if (this.failed || this.muted) return;
     if (!this.ctx) {
       try {
         const AC: typeof AudioContext | undefined =
