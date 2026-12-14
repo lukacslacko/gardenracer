@@ -3,7 +3,7 @@
 // of its approach and exit tangents, followed by the radius of the connecting arc.
 import type { Gate, TrackDef } from '../core/types';
 import {
-  encodeHeights, encodePaint, encodeSoft, PAINT, PAINT_CELL, paintDims, SOFT_NORMAL, type GardenDef, type PuddleDef,
+  DEFAULT_GARDEN_ID, encodeHeights, encodePaint, encodeSoft, PAINT, PAINT_CELL, paintDims, SOFT_NORMAL, type GardenDef, type PuddleDef,
 } from './gardenDef';
 
 type Corner = [x: number, z: number, radius: number];
@@ -14,7 +14,7 @@ export interface CircuitDesign {
   depth: number;
   halfWidth: number;
   corners: Corner[];
-  pool: PuddleDef;
+  puddles: PuddleDef[];
   /** Infield trees in species order (apple, birch, maple, spruce), bushes and rocks. */
   trees: [number, number][];
   bushes: [number, number, number][];
@@ -24,7 +24,7 @@ export interface CircuitDesign {
 }
 
 const orchard: CircuitDesign = {
-  id: 'orchard', name: 'Orchard Circuit', width: 32, depth: 24, halfWidth: 0.98,
+  id: DEFAULT_GARDEN_ID, name: 'Orchard Circuit', width: 32, depth: 24, halfWidth: 0.98,
   corners: [
     [-17.35, 9.95, 3.12], [-7.35, 0.55, 3.88], [-17.35, -9.95, 3.16], // west
     [-1.1, -9.95, 2.75], [2.7, -6.18, 2.5], [6.5, -9.95, 2.75], // chicane
@@ -32,7 +32,12 @@ const orchard: CircuitDesign = {
     [-10.9, -8.96, 1.95], [0.12, 8.3, 2.78], // inner hairpin and south bend
     [13.72, -2.8, 4.06], [13.72, 9.95, 4.17],
   ],
-  pool: { x: 1.55, z: 0.55, rx: 1.65, rz: 1.08, rot: -0.32 },
+  puddles: [
+    { x: 1.55, z: 0.55, rx: 1.65, rz: 1.08, rot: -0.32 },
+    // Graze the north and east straights, leaving their centres dry.
+    { x: -6.35, z: -8.65, rx: 1.5, rz: 1.04, rot: 0.05 },
+    { x: 8.38, z: -0.66, rx: 1.36, rz: 1, rot: -0.08 },
+  ],
   trees: [[-7.1, 5.35], [9.7, -6], [9.45, 5.95], [-10.45, -7.05]],
   bushes: [[-8.3, 6.54, 0.66], [-6.6, 6.7, 0.43], [10.95, -6.9, 0.67], [8.05, -6.6, 0.46],
     [1, 2.05, 0.56], [0.13, 1.72, 0.38], [11.1, 5.36, 0.66]],
@@ -51,7 +56,7 @@ const short: CircuitDesign = {
     [-12.6, -9.15, 3], [0.22, 6.45, 3],
     [11, -2.1, 3.22], [11, 8.05, 3.26],
   ],
-  pool: { x: 1.7, z: 0.47, rx: 1.12, rz: 0.76, rot: -0.3 },
+  puddles: [{ x: 1.7, z: 0.47, rx: 1.12, rz: 0.76, rot: -0.3 }],
   trees: [[-5.5, 4.37], [7.95, -4.9], [7.84, 4.76], [-7.94, -5.23]],
   bushes: [[-6.56, 5.12, 0.55], [-5.2, 5.55, 0.38], [8.96, -4.24, 0.5], [0.64, 1.13, 0.4], [2.65, 1.34, 0.34]],
   rocks: [[2.2, -8.46, 0.32], [-2.6, -1.5, 0.28], [3, 0.36, 0.23], [-10.95, 0.45, 0.35]],
@@ -175,10 +180,16 @@ export function circuitGarden(c: CircuitDesign): GardenDef {
   if (compact) {
     for (let i = 0; i < paint.length; i++) if (paint[i] === PAINT.dirt) soft[i] = 4;
   }
+  const species = ['apple', 'birch', 'maple', 'spruce'] as const;
   const garden: GardenDef = {
     id: c.id, name: c.name, version: 1, width, depth, updated: 0,
     paint: encodePaint(paint), soft: encodeSoft(soft), heights: encodeHeights(heights),
-    lamps: 'fence', bumpiness: compact ? 0.1 : 0.3, cones: [], puddles: [c.pool],
+    lamps: 'fence', bumpiness: compact ? 0.1 : 0.3, cones: [], puddles: c.puddles,
+    scenery: [
+      ...c.trees.map(([x, z], i) => ({ id: species[i], kind: species[i], x, z })),
+      ...c.bushes.map(([x, z, radius], i) => ({ id: `bush-${i + 1}`, kind: 'bush' as const, x, z, radius })),
+      ...c.rocks.map(([x, z, radius], i) => ({ id: `rock-${i + 1}`, kind: 'rock' as const, x, z, radius })),
+    ],
   };
   cache.set(c.id, garden);
   return garden;

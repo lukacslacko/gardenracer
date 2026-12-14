@@ -179,7 +179,6 @@ export class Garden {
     }
     this.info.treeCards = tg.cards;
     // bushes
-    shakeN = 5;
     for (const o of OBSTACLES) {
       if (o.kind !== 'bush') continue;
       const idx = shakeN++;

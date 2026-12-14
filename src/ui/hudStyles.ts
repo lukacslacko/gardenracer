@@ -159,6 +159,15 @@ export const HUD_CSS = /* css */ `
 .gr-campill svg { width: 18px; height: 18px; color: var(--gr-accent); }
 .gr-campill kbd { margin-left: 4px; }
 
+.gr-map {
+  position: absolute; right: 16px; top: 66px; pointer-events: none;
+  width: min(244px, 30vw, calc(32vh * var(--map-ratio))); height: auto;
+}
+#app .gr-map[hidden] { display: none; }
+@media (max-height: 410px) {
+  .gr-map { top: auto; bottom: 56px; right: auto; left: 16px; width: min(23vw, calc(26vh * var(--map-ratio))); }
+}
+
 /* ---- bottom-left status ------------------------------------------------------------------------- */
 .gr-bl { position: absolute; left: 16px; bottom: 16px; display: flex; align-items: center; gap: 6px; }
 .gr-chip { display: flex; align-items: center; gap: 6px; height: 30px; padding: 0 10px; border-radius: 999px; font-size: 12px; font-weight: 650; color: var(--gr-dim); }

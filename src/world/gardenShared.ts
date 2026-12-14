@@ -2,9 +2,10 @@
 // foliage lighting (wrap diffuse + translucency), plus material patch helpers used by every scenery builder.
 // Owner: garden agent.
 import * as THREE from 'three';
+import { MAX_FOLIAGE } from './scenery';
 
-/** number of independently shakeable objects (trees, bushes, hedges...) */
-export const NSHAKE = 24;
+/** One independent shake slot per tree or bush. */
+export const NSHAKE = MAX_FOLIAGE;
 
 export interface GardenUniforms {
   [k: string]: THREE.IUniform;

@@ -2,10 +2,11 @@
 // any game module, because main.ts uses this BEFORE the game modules are loaded (the chosen garden decides the
 // world size, the ground grid and the layout every module is built from).
 //
-// The authored back garden (src/world/layout.ts) is the built-in garden with id DEFAULT_GARDEN_ID. Custom gardens
+// The authored back garden (src/world/layout.ts) is the built-in garden with id BACK_GARDEN_ID. Custom gardens
 // are a fenced rectangle of any size within GARDEN_LIMITS, painted per PAINT_CELL with lawn / dirt / gravel (each
 // cell with its own softness), with painted ground height (mounds, ridges, hollows), optional puddles, optional lamp
-// posts along the fence and traffic cones, and no other obstacles.
+// posts along the fence and traffic cones, and optional fixed scenery.
+import { cleanScenery, type SceneryDef } from './scenery';
 
 /** Paint resolution (m). Softness and height use the same grid. */
 export const PAINT_CELL = 0.1;
@@ -58,6 +59,9 @@ export interface GardenDef {
   heights: string;
   puddles: PuddleDef[];
   cones: ConeDef[];
+  scenery: SceneryDef[];
+  /** Supply the original race routes in an independently editable copy. */
+  basedOn?: string;
   /** lamp posts for night riding: none, or along the inside of the fence */
   lamps: 'none' | 'fence';
   /** gentle ground undulation 0..1 (0 = flat) */
@@ -66,7 +70,8 @@ export interface GardenDef {
   updated: number;
 }
 
-export const DEFAULT_GARDEN_ID = 'default';
+export const BACK_GARDEN_ID = 'default';
+export const DEFAULT_GARDEN_ID = 'orchard';
 
 /** Paint grid dimensions for a garden size. Cell (i, j) covers x in [-w/2 + i*c, ...), z in [-d/2 + j*c, ...). */
 export function paintDims(width: number, depth: number): { w: number; h: number } {
@@ -301,7 +306,7 @@ function newId(): string {
 export function gardenFile(def: GardenDef | null) {
   return {
     format: 'gardenracer-garden',
-    ...(def ?? { version: 1, id: DEFAULT_GARDEN_ID, name: 'Back garden', builtin: true, width: 28, depth: 20 }),
+    ...(def ?? { version: 1, id: BACK_GARDEN_ID, name: 'Back garden', builtin: true, width: 28, depth: 20 }),
   };
 }
 
@@ -324,7 +329,7 @@ export function newGardenDef(name = 'My garden', width = 24, depth = 16): Garden
   }
   return {
     version: 1, id: newId(), name, width: sz.width, depth: sz.depth, paint: encodePaint(g), soft: '', heights: '',
-    puddles: [], cones: [], lamps: 'fence', bumpiness: 0.4, updated: Date.now(),
+    puddles: [], cones: [], scenery: [], lamps: 'fence', bumpiness: 0.4, updated: Date.now(),
   };
 }
 
@@ -332,7 +337,7 @@ export function newGardenDef(name = 'My garden', width = 24, depth = 16): Garden
 export function sanitizeGarden(x: unknown): GardenDef | null {
   if (!x || typeof x !== 'object') return null;
   const o = x as Partial<GardenDef>;
-  if (typeof o.id !== 'string' || !o.id || o.id === DEFAULT_GARDEN_ID) return null;
+  if (typeof o.id !== 'string' || !o.id || o.id === BACK_GARDEN_ID) return null;
   const sz = clampSize(Number(o.width), Number(o.depth));
   const puddles = Array.isArray(o.puddles) ? o.puddles : [];
   const clean: PuddleDef[] = [];
@@ -363,6 +368,8 @@ export function sanitizeGarden(x: unknown): GardenDef | null {
     paint: typeof o.paint === 'string' ? o.paint : '',
     soft: typeof o.soft === 'string' ? o.soft : '',
     heights: typeof o.heights === 'string' ? o.heights : '',
+    scenery: cleanScenery(o.scenery, sz.width, sz.depth),
+    basedOn: typeof o.basedOn === 'string' ? o.basedOn : undefined,
     puddles: clean,
     cones,
     lamps: o.lamps === 'none' ? 'none' : 'fence',

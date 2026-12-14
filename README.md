@@ -18,8 +18,12 @@ npm run dev          # then open http://127.0.0.1:5173
 
 Production build: `npm run build` (output in `dist/`), serve it with `npx vite preview`.
 
-**Car setup** (Settings → Car setup): presets Easy / Relaxed / Sport / Full / 20 km/h plus sliders for top speed
-(10–75 km/h), acceleration, turning speed and steering lock — "Easy" gives a slow, forgiving car.
+The game opens on **Orchard Circuit** with the **20 km/h** preset, 50% acceleration, 100% turning speed
+and 100% steering lock. Use **Settings → Car setup** for other presets and fine adjustments.
+Your saved garden, track and tuning take precedence on return visits.
+
+The **minimap** uses the same orientation as the track planner. The blue arrow shows your heading, coloured
+dots match the other cars, and the next gate is green. Toggle it in **Settings → Minimap**.
 
 Sound and the next-gate pointer start off. Turn either on in **Settings**, or press **K** to toggle sound.
 Your browser remembers these choices. Settings also has graphics presets (Low / Medium / High / Ultra).
@@ -68,16 +72,19 @@ gate if necessary. Each opponent has its own colour and sound.
 
 ## Built-in gardens
 
-Press **G** to choose a garden. The **Back garden** has two tracks, Garden Loop and Dirt Patch Oval.
-In either of the other gardens, choose **Race forward** or **Race reverse**. Both directions use the same
-start line and 15 gates, with separate lap records. Press **M** to change tracks while playing.
+Press **G** to choose a garden and **M** to switch tracks. Both Orchard gardens offer **Race forward** and
+**Race reverse**. The directions share 15 gates and the start line, with separate lap records.
 
-- **Orchard Circuit** (32 × 24 m) has gravel inside the bends, a tight hairpin and three raised crossings.
-- **Orchard Short** (26 × 20 m) has a 2.2 m dirt lane, a gentler chicane, lower ridges and a minimum bend radius
-  of 3 m. For keyboard driving, select **Settings → Car setup → 20 km/h**. This sets acceleration to 50%,
-  turning speed to 100% and steering lock to 100%. Switching gardens keeps your current car setup.
+- **Orchard Circuit** (32 × 24 m) has a tight hairpin, three ridges and three ponds. Two reach the dirt
+  beside the north and east straights. Stay near the centre for a dry line or run wide to reach water and mud.
+- **Orchard Short** (26 × 20 m) has a 2.2 m dirt lane, a gentler chicane, lower ridges and a minimum bend radius of 3 m.
+- **Back garden** (28 × 20 m) includes Dirt Patch Oval. Previously edited versions of Garden Loop are kept.
 
 ## Designing your own garden
+
+Press **G**, select a built-in garden and choose **Edit a copy**. The copy includes the original routes
+and has its own edits, wear and records. The Back garden converts to painted terrain. Decorative planting
+and patio furniture stay in the original.
 
 Press **G** (or Pause → Garden designer) and choose **New garden**. Pick a size from
 8 × 6 m up to 50 × 40 m, paint lawn, dirt and gravel with a brush or straight-line tool, drop up to six puddles,
@@ -96,13 +103,14 @@ keeps its own tracks and wear. Very large gardens take a few seconds longer to l
 - **Cones** (C): click to place a traffic cone, drag to set out a row, drag a cone to move it, Del removes it. Cones are
   light plastic: the car knocks them over and shoves them about; restarting a lap sets them up again. In the track
   planner, gates snap to cones.
-
-Custom gardens have no fixed obstacles: just you, the fence, the ground and the cones.
+- **Objects** (**O**) places bushes, rocks, five kinds of tree, lamp posts and a shed. Choose an object and
+  click to place it. Drag to move it, use arrow keys for fine adjustments, or press **Delete** to remove it.
+  Select a bush or rock to change its radius. The track planner can anchor gates to these objects.
 
 ## Exporting and reviewing a race
 
 - **G → Export garden** downloads the selected design as `.garden.json`. Custom gardens include all painted layers,
-  puddles and cones. The built-in back garden is identified by its ID.
+  puddles, cones and scenery. The built-in back garden is identified by its ID.
 - **M → Export → Download JSON** saves the selected track as `.track.json`. You can also copy the JSON and paste it
   into **Import** in the same garden.
 - **Esc → Export race** downloads one `.race.json` file with the garden, active track, car settings, driver inputs,

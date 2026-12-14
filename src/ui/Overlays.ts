@@ -74,6 +74,7 @@ export class Overlays {
   private readonly fpsSw: Switch;
   private readonly assistSw: Switch;
   private readonly ghostSw: Switch;
+  private readonly mapSw: Switch;
   private readonly pointerSw: Switch;
   private syncRumble: () => void = () => {};
   private readonly stableSw: Switch;
@@ -100,11 +101,11 @@ export class Overlays {
     this.helpCard.setAttribute('role', 'dialog');
     this.helpCard.setAttribute('aria-label', 'Garden Racer controls');
     button('gr-card-close', ICONS.close, () => this.closeModal(), this.helpCard, 'Close');
-    h('div', 'gr-card-head', `<span class="gr-logo">${ICONS.logo}</span><div class="gr-card-title"><small>RC off-road in the back garden</small>Garden Racer</div>`, this.helpCard);
+    h('div', 'gr-card-head', `<span class="gr-logo">${ICONS.logo}</span><div class="gr-card-title">Garden Racer</div>`, this.helpCard);
     h(
       'p',
       'gr-lead',
-      'Drive a 1:8 electric truggy around the garden. <b>The ground is alive</b>: every pass packs the soil, digs ruts and throws dirt — keep driving the same line and a real track appears, changing how the car handles.',
+      'Drive through the gates in order. Repeated passes compact the ground and dig ruts that affect steering and grip.',
       this.helpCard,
     );
     const cols = h('div', 'gr-cols', undefined, this.helpCard);
@@ -128,7 +129,7 @@ export class Overlays {
       'div',
       'gr-card-foot gr-sticky-foot',
       '<span class="gr-foot-hint gr-foot-2"><span>Hit <kbd>W</kbd> to start driving · hold <kbd>Shift</kbd> for gentle throttle · <kbd>H</kbd> brings this back</span>' +
-        '<span class="gr-foot-sub">New to RC cars? <b>Settings → Car setup → Easy</b> gives a slower, calmer car.</span></span>',
+        '<span class="gr-foot-sub">On the minimap, the blue arrow is your car. Coloured dots are opponents. The next gate is green.</span></span>',
       this.helpCard,
     );
     button('gr-btn gr-primary', `Let's drive ${ICONS.play}`, () => this.closeModal(), foot);
@@ -322,6 +323,11 @@ export class Overlays {
       saveSettings();
       this.setSwitch(this.pointerSw, settings.showGatePointer);
     });
+    this.mapSw = this.makeSwitch(row('Minimap', 'Blue arrow for you, coloured dots for opponents'), () => {
+      settings.showMinimap = !settings.showMinimap;
+      saveSettings();
+      this.setSwitch(this.mapSw, settings.showMinimap);
+    });
     this.fpsSw = this.makeSwitch(row('Show frame rate'), () => {
       settings.showFps = !settings.showFps;
       saveSettings();
@@ -339,6 +345,7 @@ export class Overlays {
     this.setSwitch(this.shakeSw, settings.cameraShake);
     this.setSwitch(this.fpsSw, settings.showFps);
     this.setSwitch(this.assistSw, settings.tractionAssist);
+    this.setSwitch(this.mapSw, settings.showMinimap);
     this.setSwitch(this.ghostSw, settings.showGhost);
     this.setSwitch(this.pointerSw, settings.showGatePointer);
     this.setSwitch(this.stableSw, settings.stableCockpit);

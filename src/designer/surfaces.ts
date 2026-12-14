@@ -2,6 +2,8 @@
 // as world-space patterns (with a mip chain, since canvas patterns are not mipmapped and shimmer when minified), a
 // low-resolution relief + colour-variation overlay (breaks up tiling, shows bumpiness), and small thumbnails.
 import { PAINT_CELL, SOFT_MAX, SOFT_NORMAL, type ConeDef, type PuddleDef } from '../world/gardenDef';
+import type { SceneryDef } from '../world/scenery';
+import { drawScenery } from './sceneryDraw';
 import type { Grid } from './paintOps';
 
 /** Flat colours (thumbnails, legend swatches, brush previews). */
@@ -309,7 +311,7 @@ export function makeRelief(width: number, depth: number, bumpiness: number, out?
  * tw x th pixels (aspect kept, centred).
  */
 export function renderThumb(
-  g: Grid, puddles: PuddleDef[], tw: number, th: number, canvas?: HTMLCanvasElement, cones: readonly ConeDef[] = [],
+  g: Grid, puddles: PuddleDef[], tw: number, th: number, canvas?: HTMLCanvasElement, cones: readonly ConeDef[] = [], scenery: SceneryDef[] = [],
 ): HTMLCanvasElement {
   const c = canvas ?? newCanvas(tw, th);
   if (c.width !== tw || c.height !== th) {
@@ -363,6 +365,13 @@ export function renderThumb(
     ctx.beginPath();
     ctx.ellipse(ox + (p.x + g.width / 2) * s, oy + (p.z + g.depth / 2) * s, Math.max(1, p.rx * s * 0.85), Math.max(1, p.rz * s * 0.85), p.rot, 0, Math.PI * 2);
     ctx.fill();
+  }
+  if (scenery.length) {
+    ctx.save();
+    ctx.translate(ox + pw / 2, oy + ph / 2);
+    ctx.scale(s, s);
+    drawScenery(ctx, scenery);
+    ctx.restore();
   }
   ctx.fillStyle = '#f05a14';
   const cr = Math.max(1, Math.min(2.5, 0.12 * s));

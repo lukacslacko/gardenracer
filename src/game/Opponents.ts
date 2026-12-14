@@ -87,7 +87,8 @@ export class Opponents {
   private readonly pairCool = new Map<number, number>();
   private warnedNoTrack = false;
   private readonly others: CarOnLine[] = [];
-  private readonly soundArr: VehicleState[] = [];
+  /** The racing opponents in livery order, shared by sound and the minimap. */
+  readonly raceStates: VehicleState[] = [];
   private readonly playerOnLine: CarOnLine = { idx: 0, s: 0, off: 0, lateral: 0, v: 0, x: 0, z: 0, hx: 0, hz: -1, busy: false };
   private playerIdx = 0;
 
@@ -114,25 +115,19 @@ export class Opponents {
   /** after a change of count or track: the racing list, the car list, which models show */
   private refresh(): void {
     this.activeList.length = 0;
+    this.raceStates.length = 0;
     this.carList.length = 0;
     this.carList.push(this.player);
     if (this.line) {
       for (let i = 0; i < this.count; i++) {
         this.activeList.push(this.list[i]);
+        this.raceStates.push(this.list[i].physics.state);
         this.carList.push(this.list[i].physics);
       }
     }
     this.list.forEach((o, i) => {
       o.model.root.visible = !!this.line && i < this.count;
     });
-  }
-
-  /** the racing opponents' car states (for their sounds; reused array) */
-  get soundStates(): VehicleState[] {
-    const a = this.soundArr;
-    a.length = 0;
-    for (const o of this.active) a.push(o.physics.state);
-    return a;
   }
 
   get racingLine(): RacingLine | null {

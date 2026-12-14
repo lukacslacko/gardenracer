@@ -110,6 +110,7 @@ async function checkRecording(load, world, dt) {
   const { bus } = await load('core/events');
   assert.equal(settings.sound, false);
   assert.equal(settings.showGatePointer, false);
+  assert.equal(settings.showMinimap, true);
   const recorder = new RaceRecorder();
   const ctl = { steer: -0.5, throttle: 1, handbrake: false };
   const track = world.lapTimer.track;
@@ -164,8 +165,17 @@ async function race(name, seconds, count = 1) {
         gate(6, 3, 0, 1), gate(-6, 3, 0, 1), gate(-9, 0, 1, 0),
       ],
     };
-    if (name === 'Garden Loop') {
-      track = (await load('track/builtinTracks')).GARDEN_LOOP;
+    if (name === 'Orchard Circuit') {
+      const { circuitGarden, circuitById } = await load('world/circuits');
+      const { DEFAULT_GARDEN_ID, GardenStore } = await load('world/gardenDef');
+      assert.equal(GardenStore.activeId, DEFAULT_GARDEN_ID);
+      const garden = circuitGarden(circuitById(GardenStore.activeId));
+      setActiveGarden(garden);
+      configureWorld(garden.width, garden.depth);
+      const { TrackStore } = await load('track/TrackStore');
+      const store = new TrackStore();
+      track = store.get(store.activeId);
+      assert.equal(track.id, 'orchard-forward');
     } else {
       const garden = newGardenDef(name, 24, 14);
       garden.bumpiness = 0;
@@ -204,7 +214,18 @@ async function race(name, seconds, count = 1) {
     player.reset(0, 0, 0);
     const opponents = new Opponents(scene, ground, QUALITY_PRESETS.low, player);
     opponents.setTrack(track);
-    opponents.configure(count, count > 1 ? 0.6 : 1, 1, setup);
+    if (name === 'Orchard Circuit' && count === 1) {
+      const { settings } = await load('ui/settings');
+      assert.deepEqual([settings.carTopSpeed, settings.carAccel, settings.carTurning, settings.carLock], [20, 0.5, 1, 1]);
+      opponents.configure(settings.opponents, settings.aiSkill, settings.aiCar, settings);
+      assert.deepEqual(opponents.active.map(o => o.driver.skill), [1, 1, 1]);
+      assert.equal(opponents.carFactor, 1);
+      assert.equal(water.length, 3);
+      for (const [x, z] of [[-6.35, -9.95], [8.38, -1.94]]) {
+        assert.equal(ground.waterDepthProvider(x, z), 0, 'dry racing line');
+        assert.ok(ground.waterDepthProvider(x, z + 0.85) > 0.01, 'water reaches the dirt shoulder');
+      }
+    } else opponents.configure(count, count > 1 ? 0.6 : 1, 1, setup);
     const cars = opponents.active;
     const line = opponents.racingLine;
     const timers = cars.map(() => {
@@ -251,12 +272,6 @@ async function race(name, seconds, count = 1) {
       time: 0, physics: player, opponents, ground, lapTimer: timers[0], autopilot: { mode: 'off' },
     }, dt);
     if (name === 'duel') checkWear((await load('game/TerrainLine')).TerrainLine, line, ground);
-    if (name === 'Garden Loop') {
-      const { settings } = await load('ui/settings');
-      opponents.configure(settings.opponents, settings.aiSkill, settings.aiCar, settings);
-      assert.deepEqual(opponents.active.map(o => o.driver.skill), [1, 1, 1], 'start with three full-skill drivers');
-      assert.equal(opponents.carFactor, 1, 'match the player car');
-    }
     return { laps, crossings, depth, modes, passed, impacts };
   } finally {
     await server.close();
@@ -276,5 +291,7 @@ const duel = await race('duel', 13, 2);
 assert.ok(duel.modes.has('pass') && duel.passed && !duel.impacts, 'complete a clean overtake');
 const parked = await race('parked', 20);
 assert.ok(parked.laps[0] >= 1, 'get round a stopped player');
-const pack = await race('Garden Loop', 40, 5);
+const firstRace = await race('Orchard Circuit', 75);
+assert.ok(firstRace.laps.every(n => n >= 2), 'default opponents can complete the new course');
+const pack = await race('Orchard Circuit', 66, 5);
 assert.ok(pack.laps.every(n => n >= 2) && pack.modes.has('defend'), 'race through all gates in traffic');

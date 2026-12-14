@@ -25,6 +25,7 @@ export interface UserSettings {
   showGhost: boolean;
   /** show the next-gate pointer (badge over / arrow towards the next gate): handy on new tracks */
   showGatePointer: boolean;
+  showMinimap: boolean;
   sound: boolean;
   /** driver / bumper cam: filter the car's pitch and roll chatter (the view stays level-ish, steering stays direct) */
   stableCockpit: boolean;
@@ -57,23 +58,25 @@ export const CAR_LIMITS = {
   carTopSpeed: [10, 75], carAccel: [0.15, 1], carTurning: [0.2, 1], carLock: [0.5, 1],
 } as const satisfies Record<keyof CarSetup, readonly [number, number]>;
 
+const DEFAULT_CAR: CarSetup = { carTopSpeed: 20, carAccel: 0.5, carTurning: 1, carLock: 1 };
+
 /** One-click car setups (the sliders fine-tune from there). */
 export const CAR_PRESETS: ReadonlyArray<{ name: string; setup: CarSetup }> = [
   { name: 'Easy', setup: { carTopSpeed: 22, carAccel: 0.35, carTurning: 0.45, carLock: 0.75 } },
   { name: 'Relaxed', setup: { carTopSpeed: 35, carAccel: 0.55, carTurning: 0.65, carLock: 0.85 } },
   { name: 'Sport', setup: { carTopSpeed: 55, carAccel: 0.85, carTurning: 0.9, carLock: 1 } },
   { name: 'Full', setup: { carTopSpeed: 75, carAccel: 1, carTurning: 1, carLock: 1 } },
-  { name: '20 km/h', setup: { carTopSpeed: 20, carAccel: 0.5, carTurning: 1, carLock: 1 } },
+  { name: '20 km/h', setup: DEFAULT_CAR },
 ];
 
 const KEY = 'gardenracer.settings.v1';
 
 export const THROTTLE_LIMITS = [0.6, 0.8, 1] as const;
 
-/** Defaults: the 'Sport' car setup (Settings → Car setup has Easy / Relaxed presets for a calmer car). */
+/** Start with the 20 km/h keyboard setup. Saved tuning takes precedence. */
 const DEFAULTS: UserSettings = {
-  steerSpeed: 1, cameraShake: true, rumble: 1, showFps: false, units: 'kmh', throttleLimit: 1, tractionAssist: true, showGhost: true, showGatePointer: false, sound: false,
-  stableCockpit: true, ...CAR_PRESETS[2].setup, opponents: 3, aiSkill: 1, aiCar: 1,
+  steerSpeed: 1, cameraShake: true, rumble: 1, showFps: false, units: 'kmh', throttleLimit: 1, tractionAssist: true, showGhost: true, showGatePointer: false, showMinimap: true, sound: false,
+  stableCockpit: true, ...DEFAULT_CAR, opponents: 3, aiSkill: 1, aiCar: 1,
 };
 
 function load(): UserSettings {
@@ -98,6 +101,7 @@ function load(): UserSettings {
       if (typeof v.tractionAssist === 'boolean') s.tractionAssist = v.tractionAssist;
       if (typeof v.showGhost === 'boolean') s.showGhost = v.showGhost;
       if (typeof v.sound === 'boolean') s.sound = v.sound;
+      if (typeof v.showMinimap === 'boolean') s.showMinimap = v.showMinimap;
       if (typeof v.showGatePointer === 'boolean') s.showGatePointer = v.showGatePointer;
       if (typeof v.stableCockpit === 'boolean') s.stableCockpit = v.stableCockpit;
       for (const k of Object.keys(OPPONENT_LIMITS) as Array<keyof typeof OPPONENT_LIMITS>) {

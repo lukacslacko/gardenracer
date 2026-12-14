@@ -26,6 +26,8 @@ import { button, h, setClass } from './dom';
 import { GatePointer } from './GatePointer';
 import { HUD_CSS } from './hudStyles';
 import { ICONS } from './icons';
+import type { GroundSim } from '../ground/GroundSim';
+import { Minimap } from './Minimap';
 import { LapPanel } from './LapPanel';
 import { Banner, Toasts } from './Notifications';
 import { Overlays } from './Overlays';
@@ -40,6 +42,7 @@ export interface HudLinks {
   lapTimer: { readonly track: TrackDef | null; readonly state: LapState; readonly lapValid?: boolean; readonly missedGate?: number };
   /** physics state: ground speed and the ESC's reverse gear for the speedometer, car position for the pointer */
   vehicle: VehicleState;
+  rivals: readonly VehicleState[];
   /** best-lap ghost car root: hidden when the player turned the ghost off (Game shows it while a ghost runs) */
   ghost?: THREE.Object3D;
 }
@@ -78,6 +81,7 @@ export class Hud {
     setClass(this.el, 'gr-lowfx', q === 'low');
   }
 
+  private readonly minimap: Minimap;
   private readonly speedo: Speedometer;
   private readonly lapPanel: LapPanel;
   private readonly toasts: Toasts;
@@ -127,7 +131,7 @@ export class Hud {
   /** re-measure the panels the gate pointer keeps clear of (s) */
   private avoidTimer = 0;
 
-  constructor(container: HTMLElement) {
+  constructor(container: HTMLElement, ground: GroundSim) {
     if (!document.getElementById(STYLE_ID)) {
       const style = document.createElement('style');
       style.id = STYLE_ID;
@@ -150,6 +154,7 @@ export class Hud {
     button('gr-iconbtn gr-panel', ICONS.settings, () => this.overlays.toggleSettings(), tr, 'Settings');
     this.pauseBtn = button('gr-iconbtn gr-panel', ICONS.pause, () => this.act('pause'), tr, 'Pause (Esc)');
 
+    this.minimap = new Minimap(this.el, ground);
     this.pointer = new GatePointer(this.el);
     this.toasts = new Toasts(this.el);
     this.banner = new Banner(this.el);
@@ -286,6 +291,7 @@ export class Hud {
 
     if (L) {
       // ground speed (a car sliding sideways or bouncing back off a fence is still moving), REV = ESC reverse gear
+      this.minimap.update(L.lapTimer.track, L.lapTimer.state.nextGate, L.vehicle, L.rivals);
       const v = L.vehicle.velocity;
       this.speedo.set(Math.hypot(v.x, v.z), settings.units, L.vehicle.reversing);
     } else this.speedo.set(Math.abs(d.speed), settings.units, d.speed < -0.35);

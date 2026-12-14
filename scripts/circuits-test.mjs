@@ -73,7 +73,7 @@ async function drive(load, track, path, ground) {
 }
 
 // Layout and track modules read the active garden on first import, as they do on a page reload.
-for (const id of ['orchard', 'orchard-short']) {
+for (const id of ['orchard', 'orchard-short', 'default', 'copy-orchard', 'copy-orchard-short', 'copy-default']) {
   const server = await createServer({
     configFile: false, appType: 'custom', server: { middlewareMode: true, ws: false, hmr: false, watch: null },
     optimizeDeps: { noDiscovery: true },
@@ -81,15 +81,43 @@ for (const id of ['orchard', 'orchard-short']) {
   try {
     const load = name => server.ssrLoadModule('/src/' + name + '.ts');
     const { circuitById, circuitGarden, circuitSegments } = await load('world/circuits');
-    const { setActiveGarden } = await load('world/gardenDef');
+    const { setActiveGarden, GardenStore, sanitizeGarden } = await load('world/gardenDef');
     const { configureWorld } = await load('core/config');
-    const design = circuitById(id);
-    setActiveGarden(circuitGarden(design));
-    configureWorld(design.width, design.depth);
+    const { editableBackGarden } = await load('world/backGarden');
+    const original = id.replace(/^copy-/, '');
+    const design = circuitById(original);
+    const garden = design ? circuitGarden(design) : editableBackGarden();
+    if (id !== original) {
+      // Move one object and remove another before reloading. Object IDs remain gate anchors.
+      const [moved, removed, ...rest] = garden.scenery;
+      const scenery = [{ ...moved, x: moved.x + 0.2 }, ...rest];
+      GardenStore.save({ ...garden, id, basedOn: original, scenery });
+      const copy = GardenStore.get(id);
+      assert.equal(copy.scenery.length, scenery.length);
+      assert.equal(copy.basedOn, original);
+      assert.equal(sanitizeGarden({ ...copy, scenery: undefined }).scenery.length, 0);
+      setActiveGarden(copy);
+      configureWorld(copy.width, copy.depth);
+      const { OBSTACLE_BY_ID } = await load('world/layout');
+      assert.equal(OBSTACLE_BY_ID.get(moved.id).x, moved.x + 0.2);
+      assert.ok(!OBSTACLE_BY_ID.has(removed.id));
+      assert.notEqual(garden.scenery[0].x, copy.scenery[0].x);
+    } else if (design) {
+      setActiveGarden(garden);
+      configureWorld(design.width, design.depth);
+    }
     const { TrackStore } = await load('track/TrackStore');
     const { validateTrack } = await load('track/trackGeom');
     const store = new TrackStore();
+    const prefix = id === original ? '' : id + '-';
+    if (!design) {
+      assert.deepEqual(store.list().map(t => t.id), [prefix + 'builtin-dirt-oval']);
+      assert.equal(store.activeId, prefix + 'builtin-dirt-oval');
+      console.log(id, 'Dirt Patch Oval only');
+      continue;
+    }
     const [forward, reverse] = store.list();
+    assert.equal(forward.id, prefix + original + '-forward');
     assert.equal(store.list().length, 2);
     assert.equal(forward.gates.length, 15);
     for (const t of store.list()) assert.deepEqual(validateTrack(t), []);
@@ -97,7 +125,7 @@ for (const id of ['orchard', 'orchard-short']) {
     assert.equal(store.activeId, forward.id);
     TrackStore.selectForGarden(id, reverse.id);
     assert.equal(new TrackStore().activeId, reverse.id);
-    console.log(design.name, 'both directions valid');
+    console.log(id, 'both directions valid');
 
     if (id === 'orchard-short') {
       const { GroundSim } = await load('ground/GroundSim');

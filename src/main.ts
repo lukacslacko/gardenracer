@@ -1,7 +1,7 @@
 import { circuitById, circuitGarden } from './world/circuits';
 import { configureWorld } from './core/config';
 import { parseParams } from './core/params';
-import { DEFAULT_GARDEN_ID, GardenStore, newGardenDef, setActiveGarden, type GardenDef } from './world/gardenDef';
+import { BACK_GARDEN_ID, DEFAULT_GARDEN_ID, GardenStore, newGardenDef, setActiveGarden, type GardenDef } from './world/gardenDef';
 
 // The garden decides the world size, the ground grid and the layout every module is built from, so it is chosen
 // here and the game modules are loaded only afterwards (dynamic import below). ?garden=<id> overrides the saved choice.
@@ -12,7 +12,11 @@ const gardenId = urlGarden ?? GardenStore.activeId;
 const circuit = circuitById(gardenId);
 let garden: GardenDef | null = null;
 if (circuit) garden = circuitGarden(circuit);
-else if (gardenId && gardenId !== DEFAULT_GARDEN_ID) garden = GardenStore.get(gardenId);
+else if (gardenId && gardenId !== BACK_GARDEN_ID) garden = GardenStore.get(gardenId);
+if (!garden && gardenId !== BACK_GARDEN_ID) {
+  garden = circuitGarden(circuitById(DEFAULT_GARDEN_ID)!);
+  if (!urlGarden) GardenStore.activeId = DEFAULT_GARDEN_ID;
+}
 const demo = /^(\d+(?:\.\d+)?)x(\d+(?:\.\d+)?)$/.exec(q.get('demoGarden') ?? '');
 if (demo) {
   garden = newGardenDef('Demo garden', parseFloat(demo[1]), parseFloat(demo[2]));
@@ -25,8 +29,6 @@ if (demo) {
 if (garden) {
   configureWorld(garden.width, garden.depth);
   setActiveGarden(garden);
-} else if (gardenId !== DEFAULT_GARDEN_ID && !urlGarden && !demo) {
-  GardenStore.activeId = DEFAULT_GARDEN_ID; // the saved garden no longer exists
 }
 
 const container = document.getElementById('app') as HTMLElement;

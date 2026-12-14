@@ -154,6 +154,11 @@ export const DESIGNER_CSS = /* css */ `
 .gd-sw.gravel { background: radial-gradient(circle at 35% 30%, #e4ddd0, var(--gd-gravel) 55%, #8f887a); }
 .gd-sw.water { background: radial-gradient(circle at 35% 30%, #9cc0d2, var(--gd-water) 60%); }
 .gd-opts { padding: 4px 10px 4px 12px; gap: 10px; min-height: 40px; font-size: 12px; color: var(--gd-muted); }
+.gd-radius { display: inline-flex; align-items: center; gap: 6px; }
+.gd-radius input { width: 66px; padding: 4px 6px; border-radius: 6px; color: var(--gd-text); font-variant-numeric: tabular-nums;
+  background: rgba(0,0,0,0.25); border: 1px solid var(--gd-line-2); color-scheme: dark; }
+.gd-opts select { font: inherit; font-weight: 600; padding: 5px 9px; background: var(--gd-panel-2); color: var(--gd-text);
+  border: 1px solid var(--gd-line-2); border-radius: 7px; color-scheme: dark; }
 .gd-opts b { color: var(--gd-text); font-weight: 650; }
 .gd-opts .gd-val { font-variant-numeric: tabular-nums; color: var(--gd-text); font-weight: 650; min-width: 46px; }
 .gd-opts .gd-range { width: 150px; }
@@ -304,8 +309,9 @@ export const DESIGNER_CSS = /* css */ `
 .gd-modal .gd-area-note { color: var(--gd-muted); font-size: 12px; margin-left: 4px; font-variant-numeric: tabular-nums; }
 
 /* the map's tool bars shed detail as the map gets narrower (keys stay in tooltips, the hint and the key list) */
-@container gdmap (max-width: 860px) { .gd-bar .gd-kbd { display: none; } }
-@container gdmap (max-width: 660px) { .gd-bar .gd-tl, .gd-bar .gd-sl { display: none; } .gd-opts .gd-range { width: 110px; } }
+@container gdmap (max-width: 1020px) { .gd-bar .gd-kbd { display: none; } }
+@container gdmap (max-width: 880px) { .gd-tools .gd-btn:not(.icon) { padding-inline: 5px; gap: 4px; } }
+@container gdmap (max-width: 740px) { .gd-bar .gd-tl, .gd-bar .gd-sl { display: none; } .gd-opts .gd-range { width: 110px; } }
 @container gdmap (max-width: 520px) { .gd-bar .surf span:nth-child(2) { display: none; } .gd-hintwrap { display: none !important; } }
 @media (max-width: 1180px) {
   .gd-root { grid-template-columns: 214px minmax(0, 1fr) 272px; }
@@ -356,6 +362,7 @@ export const ICONS = {
   /** a mound with a slope arrow */
   height: svg('<path d="M2.5 19.5c3.2 0 4.6-8 9.5-8s6.3 8 9.5 8"/><path d="M12 3.5v5M9.8 5.7L12 3.5l2.2 2.2"/>'),
   /** traffic cone */
+  scenery: svg('<path d="M12 21v-7m-4 7h8M7 16a5 5 0 0 1-1-9.9A6 6 0 0 1 18 6a5 5 0 0 1-1 10H7Z"/>'),
   cone: svg('<path d="M4 20.5h16"/><path d="M6.5 20.5L10.6 4h2.8l4.1 16.5"/><path d="M8.6 12.5h6.8M7.5 16.5h9"/>'),
   flatten: svg('<path d="M3 17h18"/><path d="M5.5 13.5c2-3 4-4.5 6.5-4.5s4.5 1.5 6.5 4.5" stroke-dasharray="2.2 2.4"/><path d="M12 5v4.5M10 7.5l2 2 2-2"/>'),
   dot: '<span class="gd-dot"></span>',

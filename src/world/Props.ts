@@ -36,7 +36,7 @@ function lathe(g: GeoBuilder, profile: Array<[number, number]>, m: THREE.Matrix4
 }
 
 export function buildProps(out: PropsOut, ground: HeightSource, atlas: LeafAtlas): void {
-  // custom gardens are obstacle-free: no bench, pots or shed clutter
+  // only the original garden includes the patio furniture, pots and shed clutter
   if (IS_CUSTOM_GARDEN) return;
   const r = rng(555);
   // ---- bench on the patio, back against the west fence ----------------------------------------------------

@@ -34,8 +34,13 @@ fine); playing a garden reloads the page.
 and have their own storage keys. They are generated on demand and never written to the list of player gardens.
 Tangent arcs and connecting straights define the dirt, gravel, ridges and gate positions. Both directions share
 the start line. The reverse track reverses the remaining gate order and flips every crossing direction.
-`layout.ts` adds fixed scenery by garden ID. The designer previews the same design without loading the game.
-Run `npm run test:circuits` to validate both track pairs and simulate three keyboard laps each way on Orchard Short.
+`DEFAULT_GARDEN_ID` is Orchard Circuit. `BACK_GARDEN_ID` retains the legacy value `default` and unsuffixed
+storage keys. `backGarden.ts` samples its original procedural surfaces and relief for the designer. The designer
+copies the garden and records its source as `basedOn`. Each copy gets its own prefixed route IDs and independent records.
+`scenery.ts` checks object limits and fence clearances. `layout.ts` turns saved objects into fixed obstacles
+with stable IDs for gate anchors. `Minimap.ts` caches a reduced GroundMap, then draws current gates and cars
+each frame using the same world coordinates as the planner.
+Run `npm run test:circuits` to validate routes, saved copies and three simulated keyboard laps each way on Orchard Short.
 
 ### Opponents (`src/game/`)
 Up to 5 AI cars (Settings → Opponents: count, `aiSkill` 0..1, `aiCar` 0.7..1.3) race round the active track. Each is

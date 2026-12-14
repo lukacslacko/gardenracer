@@ -1,22 +1,25 @@
 // Garden designer: a full-screen overlay to create custom gardens — pick a size, paint lawn / dirt / gravel (each
 // with its softness: how easily it ruts), paint ground height (mounds, jumps, ridges, hollows), place puddles and
-// traffic cones, choose lamps and bumpiness — stored through GardenStore (src/world/gardenDef.ts).
+// traffic cones and scenery, choose lamps and bumpiness — stored through GardenStore (src/world/gardenDef.ts).
 //
-// Independence: this module (and everything under src/designer/) imports only gardenDef.ts / softness.ts plus DOM /
+// Independence: this module (and everything under src/designer/) imports only world definitions and helpers plus DOM /
 // canvas code — never three.js or src/world/layout.ts — because the game's layout is built from the garden chosen
 // at page load.
 //
 // Keys while open (window capture phase, so the game underneath never sees them): 1 / 2 / 3 lawn / dirt / gravel ·
-// 4 ground height · B brush · L line · P puddles · C cones · F fill the garden (height: flatten it) · [ ] brush size ·
+// 4 ground height · B brush · L line · P puddles · C cones · O objects · F fill the garden (height: flatten it) · [ ] brush size ·
 // G grid · 0 fit · + / - zoom · Ctrl/Cmd+Z undo · Shift+Ctrl/Cmd+Z or Ctrl+Y redo · Del delete the selected puddle /
 // cone · arrows nudge it · N new garden · Esc cancel / deselect / close. Mouse: drag to paint (Shift-click = straight
 // line from the last stroke; height: Alt inverts raise / lower), cones: click to place, drag for a row, drag a cone to
 // move it; Space-drag / right-drag / middle-drag pan, wheel zoom.
 // Both Play and Design track save before changing the active garden.
+import { editableBackGarden } from '../world/backGarden';
+import { clampScenery, SCENERY, sceneryLimit, type SceneryDef, type SceneryKind } from '../world/scenery';
+import { drawScenery, pickObject } from './sceneryDraw';
 import { CIRCUITS, circuitById, circuitGarden, circuitTracks } from '../world/circuits';
 import { downloadJSON } from '../core/download';
 import {
-  clampCone, clampSize, decodeHeights, decodePaint, decodeSoft, DEFAULT_GARDEN_ID, encodeHeights, encodePaint,
+  clampCone, clampSize, decodeHeights, decodePaint, decodeSoft, BACK_GARDEN_ID, DEFAULT_GARDEN_ID, encodeHeights, encodePaint,
   encodeSoft, gardenFile, GARDEN_LIMITS, GardenStore, PAINT, resizeGrid, resizePaint, SOFT_MAX, SOFT_NORMAL, type ConeDef,
   type GardenDef, type PaintKind, type PuddleDef,
 } from '../world/gardenDef';
@@ -37,7 +40,7 @@ import { PaintLayer, type BoardView } from './PaintLayer';
 import { renderThumb, SURFACE_CSS, SURFACE_NAMES } from './surfaces';
 import { TEMPLATE_BY_ID, TEMPLATES } from './templates';
 
-type Tool = 'brush' | 'line' | 'puddle' | 'cone';
+type Tool = 'brush' | 'line' | 'puddle' | 'cone' | 'scenery';
 /** what the brush / line tools paint: a surface (0 lawn, 1 dirt, 2 gravel) or the ground height */
 const HEIGHT = 3;
 type Channel = PaintKind | typeof HEIGHT;
@@ -52,6 +55,7 @@ interface Snap {
   heights: string;
   puddles: PuddleDef[];
   cones: ConeDef[];
+  scenery: SceneryDef[];
   lamps: 'none' | 'fence';
   bumpiness: number;
 }
@@ -64,6 +68,7 @@ type Drag =
   | { kind: 'pmove'; id: number; index: number; ox: number; oz: number; before: Snap; moved: boolean }
   | { kind: 'phandle'; id: number; index: number; handle: PuddleHandle; before: Snap; moved: boolean }
   | { kind: 'cnew'; id: number; ax: number; az: number; bx: number; bz: number; sx: number; sy: number; row: boolean }
+  | { kind: 'object'; id: number; index: number; ox: number; oz: number; before: Snap; moved: boolean }
   | { kind: 'cmove'; id: number; index: number; ox: number; oz: number; before: Snap; moved: boolean };
 
 interface Prefs {
@@ -133,7 +138,7 @@ function loadPrefs(): Prefs {
     const o = JSON.parse(localStorage.getItem(PREFS_KEY) ?? 'null') as Partial<Prefs> | null;
     if (!o || typeof o !== 'object') return d;
     if (o.surface === 0 || o.surface === 1 || o.surface === 2 || o.surface === HEIGHT) d.surface = o.surface;
-    if (o.tool === 'brush' || o.tool === 'line' || o.tool === 'puddle' || o.tool === 'cone') d.tool = o.tool;
+    if (o.tool === 'brush' || o.tool === 'line' || o.tool === 'puddle' || o.tool === 'cone' || o.tool === 'scenery') d.tool = o.tool;
     if (Number.isFinite(o.brush)) d.brush = roundBrush(o.brush as number);
     if (typeof o.grid === 'boolean') d.grid = o.grid;
     if (typeof o.lastId === 'string') d.lastId = o.lastId;
@@ -190,7 +195,7 @@ export class GardenDesigner {
 
   // garden being edited (working copy; GardenStore holds the saved version). null = the built-in garden.
   private def: GardenDef | null = null;
-  private selId: string = DEFAULT_GARDEN_ID;
+  private selId: string = BACK_GARDEN_ID;
   private readonly layer = new PaintLayer();
   private readonly histories = new Map<string, { undo: Snap[]; redo: Snap[] }>();
   private readonly thumbs = new Map<string, { key: string; canvas: HTMLCanvasElement }>();
@@ -207,6 +212,8 @@ export class GardenDesigner {
   private hoverPuddle = -1;
   private selCone = -1;
   private hoverCone = -1;
+  private selObject = -1;
+  private objectKind: SceneryKind = 'bush';
   private altDown = false;
   private hoverHandle: PuddleHandle | null = null;
   private drag: Drag | null = null;
@@ -269,10 +276,10 @@ export class GardenDesigner {
     const customs = GardenStore.list();
     const has = (id: string | null) => !!id && customs.some((g) => g.id === id);
     const active = GardenStore.activeId;
-    let id: string = DEFAULT_GARDEN_ID;
+    let id: string = active;
     if (circuitById(this.selId)) id = this.selId;
     else if (this.def && has(this.def.id)) id = this.def.id;
-    else if (circuitById(active) || has(active)) id = active;
+    else if (circuitById(active) || active === BACK_GARDEN_ID || has(active)) id = active;
     else if (has(this.prefs.lastId)) id = this.prefs.lastId!;
     else if (customs.length) id = customs[customs.length - 1].id;
     this.isOpen = true;
@@ -322,6 +329,7 @@ export class GardenDesigner {
     const g = this.layer.grid;
     return {
       ...this.def, paint: encodePaint(g.data), soft: encodeSoft(g.soft), heights: encodeHeights(g.height),
+      scenery: this.def.scenery.map(o => ({ ...o })),
       puddles: this.def.puddles.map(copyPuddle), cones: this.def.cones.map(copyCone),
     };
   }
@@ -331,15 +339,16 @@ export class GardenDesigner {
     if (this.drag) this.endDrag(true);
     this.commitSliderDrags();
     this.flushSave();
-    const src = id === DEFAULT_GARDEN_ID || circuitById(id) ? null : GardenStore.get(id);
+    const src = id === BACK_GARDEN_ID || circuitById(id) ? null : GardenStore.get(id);
     this.selPuddle = -1;
     this.hoverPuddle = -1;
     this.selCone = -1;
     this.hoverCone = -1;
+    this.selObject = -1;
     this.lastPaint = null;
     if (!src) {
       this.def = null;
-      this.selId = circuitById(id)?.id ?? DEFAULT_GARDEN_ID;
+      this.selId = circuitById(id)?.id ?? BACK_GARDEN_ID;
     } else {
       this.def = {
         ...src, puddles: src.puddles.map((p) => clampPuddle(p, src.width, src.depth)),
@@ -387,6 +396,7 @@ export class GardenDesigner {
       soft: res.soft ? encodeSoft(res.soft) : '',
       heights: res.heights ? encodeHeights(res.heights) : '',
       puddles: res.puddles.slice(0, MAX_PUDDLES).map((p) => clampPuddle(p, sz.width, sz.depth)),
+      scenery: [],
       cones: (res.cones ?? []).slice(0, MAX_CONES).map((c) => clampCone(c, sz.width, sz.depth)),
       lamps: 'fence',
       bumpiness: res.bumpiness,
@@ -427,7 +437,8 @@ export class GardenDesigner {
     GardenStore.save(d);
     const back = GardenStore.get(d.id);
     const ok = !!back && back.paint === d.paint && back.soft === d.soft && back.heights === d.heights && back.width === d.width &&
-      back.depth === d.depth && back.puddles.length === d.puddles.length && back.cones.length === d.cones.length;
+      back.depth === d.depth && back.puddles.length === d.puddles.length && back.cones.length === d.cones.length &&
+      JSON.stringify(back.scenery) === JSON.stringify(d.scenery);
     this.saveState = ok ? 'saved' : 'error';
     if (!ok) this.toast('Could not save — the browser storage is full or blocked', true);
     if (this.root) {
@@ -481,6 +492,7 @@ export class GardenDesigner {
             <button class="gd-btn" data-tool="brush" title="Brush — drag to paint (B)">${ICONS.brush}<span class="gd-tl">Brush</span></button>
             <button class="gd-btn" data-tool="line" title="Straight strip — drag to lay a track (L)">${ICONS.line}<span class="gd-tl">Line</span></button>
             <button class="gd-btn" data-tool="puddle" title="Puddles — draw, move, resize (P)">${ICONS.puddle}<span class="gd-tl">Puddle</span></button>
+            <button class="gd-btn" data-tool="scenery" title="Objects — trees, bushes, rocks, lamps and shed (O)">${ICONS.scenery}<span class="gd-tl">Objects</span></button>
             <button class="gd-btn" data-tool="cone" title="Traffic cones — click to place one, drag for a row, drag a cone to move it (C)">${ICONS.cone}<span class="gd-tl">Cones</span></button>
             <div class="gd-sep"></div>
             <button class="gd-btn icon" data-act="undo" title="Undo (${MOD}+Z)">${ICONS.undo}</button>
@@ -544,13 +556,13 @@ export class GardenDesigner {
             <div class="gd-keys">
               <span><span class="gd-kbd">1</span><span class="gd-kbd">2</span><span class="gd-kbd">3</span></span><span>Lawn · Dirt · Gravel</span>
               <span><span class="gd-kbd">4</span></span><span>Ground height (hold <span class="gd-kbd">Alt</span> to lower)</span>
-              <span><span class="gd-kbd">B</span><span class="gd-kbd">L</span><span class="gd-kbd">P</span><span class="gd-kbd">C</span></span><span>Brush · Line · Puddle · Cones</span>
+              <span><span class="gd-kbd">B</span><span class="gd-kbd">L</span><span class="gd-kbd">P</span><span class="gd-kbd">C</span><span class="gd-kbd">O</span></span><span>Brush · Line · Puddle · Cones · Objects</span>
               <span><span class="gd-kbd">F</span></span><span>Fill the garden with the surface (height: flatten)</span>
               <span><span class="gd-kbd">[</span><span class="gd-kbd">]</span></span><span>Brush size</span>
               <span><span class="gd-kbd">Shift</span></span><span>click: straight line · line: snap angle</span>
               <span><span class="gd-kbd">Space</span></span><span>drag to pan (or right-drag) · wheel zooms</span>
               <span><span class="gd-kbd">${MOD}</span><span class="gd-kbd">Z</span></span><span>Undo · with Shift: redo</span>
-              <span><span class="gd-kbd">Del</span></span><span>Delete the selected puddle or cone</span>
+              <span><span class="gd-kbd">Del</span></span><span>Delete the selected item</span>
             </div>
           </div>
         </div>
@@ -633,7 +645,7 @@ export class GardenDesigner {
     });
     this.listEl.addEventListener('dblclick', (e) => {
       const row = (e.target as HTMLElement).closest<HTMLElement>('[data-garden]');
-      if (row && row.dataset.garden !== DEFAULT_GARDEN_ID && !circuitById(row.dataset.garden!) && (e.target as HTMLElement).closest('.gd-gname')) this.startRename(row.dataset.garden!);
+      if (row && row.dataset.garden !== BACK_GARDEN_ID && !circuitById(row.dataset.garden!) && (e.target as HTMLElement).closest('.gd-gname')) this.startRename(row.dataset.garden!);
     });
 
     // size
@@ -760,13 +772,16 @@ export class GardenDesigner {
         this.openNew();
         break;
       case 'dup':
-        if (this.def) this.duplicate(this.def.id);
+        this.duplicate(this.selId);
         break;
       case 'del':
         if (this.def) this.askDelete(this.def.id);
         break;
       case 'pdel':
         if (this.selPuddle >= 0) this.deletePuddle(this.selPuddle);
+        break;
+      case 'object-delete':
+        this.deleteObject();
         break;
       case 'cdel':
         if (this.selCone >= 0) this.deleteCone(this.selCone);
@@ -819,10 +834,10 @@ export class GardenDesigner {
         <div style="min-width:0"><div class="gd-gname"><span>${esc(name)}</span></div><div class="gd-gsub"><span>${sub}</span>${tags}</div></div>
         ${actions}</div>`;
     const live = (id: string) => (id === active ? '<span class="gd-tag live" title="The game is running this garden">PLAYING</span>' : '');
-    rows.push(row(DEFAULT_GARDEN_ID, BACK_GARDEN_INFO.name, `28 × 20 m`, `${live(DEFAULT_GARDEN_ID)}<span class="gd-tag builtin">BUILT-IN</span>`, ''));
     for (const c of CIRCUITS) {
       rows.push(row(c.id, c.name, `${c.width} × ${c.depth} m`, `${live(c.id)}<span class="gd-tag builtin">BUILT-IN</span>`, ''));
     }
+    rows.push(row(BACK_GARDEN_ID, BACK_GARDEN_INFO.name, `28 × 20 m`, `${live(BACK_GARDEN_ID)}<span class="gd-tag builtin">BUILT-IN</span>`, ''));
     for (const g of customs) {
       const name = g.id === this.def?.id ? this.def.name : g.name;
       const w = g.id === this.def?.id ? this.def.width : g.width;
@@ -835,14 +850,14 @@ export class GardenDesigner {
       );
     }
     if (!customs.length) {
-      rows.push(`<div class="gd-cta"><b>Design your own garden.</b> Pick a size, paint lawn, dirt and gravel, add puddles — no trees or sheds in the way.
+      rows.push(`<div class="gd-cta"><b>Design your own garden.</b> Choose a template or edit a copy of a built-in garden.
         <button class="gd-btn primary" data-act="new">${ICONS.newg}<span>New garden</span></button></div>`);
     }
     this.listEl.innerHTML = rows.join('');
     // thumbnails
     this.listEl.querySelectorAll<HTMLElement>('[data-thumb]').forEach((el) => {
       const id = el.dataset.thumb!;
-      if (id === DEFAULT_GARDEN_ID) el.innerHTML = backGardenSvg('gdl');
+      if (id === BACK_GARDEN_ID) el.innerHTML = backGardenSvg('gdl');
       else {
         const circuit = circuitById(id);
         const g = circuit ? circuitGarden(circuit) : customs.find((x) => x.id === id);
@@ -857,7 +872,7 @@ export class GardenDesigner {
     const hit = this.thumbs.get(g.id);
     if (hit && hit.key === key) return hit.canvas;
     const grid: Grid = this.def && this.def.id === g.id ? this.layer.grid : this.gridFor(g);
-    const cv = renderThumb(grid, live.puddles, 58 * 2, 42 * 2, hit?.canvas, live.cones);
+    const cv = renderThumb(grid, live.puddles, 58 * 2, 42 * 2, hit?.canvas, live.cones, live.scenery);
     cv.style.width = '58px';
     cv.style.height = '42px';
     this.thumbs.set(g.id, { key, canvas: cv });
@@ -880,7 +895,7 @@ export class GardenDesigner {
     this.leftFoot.innerHTML = `
       <button class="gd-btn wide" data-act="new">${ICONS.newg}<span>New garden</span><span class="gd-kbd">N</span></button>
       <button class="gd-btn wide" data-act="export">Export garden</button>
-      <button class="gd-btn" data-act="dup" ${custom ? '' : 'disabled'} title="Make a copy of this garden">${ICONS.copy}<span>Duplicate</span></button>
+      <button class="gd-btn" data-act="dup" title="Make a copy of this garden">${ICONS.copy}<span>Duplicate</span></button>
       <button class="gd-btn danger" data-act="del" ${custom ? '' : 'disabled'} title="Delete this garden">${ICONS.trash}<span>Delete</span></button>`;
   }
 
@@ -897,11 +912,11 @@ export class GardenDesigner {
       if (playing) chips.push(`<span class="gd-chip active" title="Press Play to reload the game with your latest changes"><span class="gd-dot"></span>Playing now</span>`);
     } else {
       const c = circuitById(this.selId);
-      chips.push(`<span class="gd-chip">${c?.width ?? 28} × ${c?.depth ?? 20} m</span><span class="gd-chip">Built-in · read only</span>`);
+      chips.push(`<span class="gd-chip">${c?.width ?? 28} × ${c?.depth ?? 20} m</span><span class="gd-chip">Built-in</span>`);
       if (playing) chips.push(`<span class="gd-chip active"><span class="gd-dot"></span>Playing now</span>`);
     }
     this.chipsEl.innerHTML = chips.join('');
-    let label = this.selId === DEFAULT_GARDEN_ID ? 'Play the back garden' : 'Play this garden';
+    let label = this.selId === BACK_GARDEN_ID ? 'Play the back garden' : 'Play this garden';
     if (d && playing) label = 'Play with changes';
     this.playBtn.innerHTML = `${ICONS.play}<span>${label}</span>`;
     this.playBtn.title = 'Save and play this garden (the game reloads)';
@@ -918,6 +933,7 @@ export class GardenDesigner {
         <div class="gd-row">
           <button class="gd-btn primary" data-act="forward">${ICONS.play}<span>Race forward</span></button>
           <button class="gd-btn" data-act="reverse">Race reverse</button>
+          <button class="gd-btn" data-act="dup">${ICONS.pencil}<span>Edit a copy</span></button>
         </div></div>`;
       this.cardEl.querySelector('.gd-card-pic')!.appendChild(circuitPreview(circuit, this.gridFor(garden), forward));
       this.sideBuiltin.innerHTML = `<div class="gd-sec">
@@ -927,27 +943,28 @@ export class GardenDesigner {
           <div>Gates</div><div>${forward.gates.length}</div>
           <div>Dirt width</div><div>${fmtM(2 * circuit.halfWidth)} m</div>
           <div>Ridges</div><div>${circuit.ridges.length}</div>
+          <div>Ponds</div><div>${garden.puddles.length}</div>
         </div>
         <div class="gd-note">Arrows show the forward route. Press M to switch tracks while playing.</div>
+        <div class="gd-note">Edit a copy to change the terrain and objects. Both directions are included.</div>
         ${circuit.id === 'orchard-short' ? '<div class="gd-note"><span>For keyboard driving, choose <b>20 km/h</b> in Settings → Car setup.</span></div>' : ''}
       </div>`;
       return;
     }
     const f = BACK_GARDEN_INFO;
-    const playing = GardenStore.activeId === DEFAULT_GARDEN_ID;
+    const playing = GardenStore.activeId === BACK_GARDEN_ID;
     this.cardEl.innerHTML = `<div class="gd-card-in">
       <div class="gd-card-pic">${backGardenSvg('gdc')}</div>
       <h2>${esc(f.name)} <span class="gd-tag builtin">BUILT-IN</span>${playing ? '<span class="gd-tag live">PLAYING</span>' : ''}</h2>
-      <p>${esc(f.blurb)} It is built in and can’t be edited — design your own garden for obstacle-free fun.</p>
+      <p>${esc(f.blurb)}</p>
       <div class="gd-row">
         <button class="gd-btn primary" data-act="play">${ICONS.play}<span>Play the back garden</span></button>
-        <button class="gd-btn" data-act="new">${ICONS.newg}<span>Design your own</span></button>
-        <span class="gd-note">Custom gardens are obstacle-free</span>
+        <button class="gd-btn" data-act="dup">${ICONS.pencil}<span>Edit a copy</span></button>
       </div></div>`;
     this.sideBuiltin.innerHTML = `
       <div class="gd-sec"><div class="gd-sec-h"><span>Built-in garden</span></div>
         <div class="gd-area"><b>28 × 20 m</b><span>${fmtArea(DEFAULT_AREA)}</span></div>
-        <div class="gd-note">${ICONS.info}<span>The authored back garden is read-only. Make your own with <b style="color:var(--gd-text)">New garden</b> — any size from ${GARDEN_LIMITS.minWidth} × ${GARDEN_LIMITS.minDepth} m up to ${GARDEN_LIMITS.maxWidth} × ${GARDEN_LIMITS.maxDepth} m.</span></div>
+        <div class="gd-note">Copies include Dirt Patch Oval, terrain and movable scenery. Decorative planting and patio furniture stay in the original.</div>
       </div>
       <div class="gd-sec"><div class="gd-sec-h"><span>In this garden</span></div>
         <div class="gd-feat">${f.features.map(([a, b]) => `<div>${esc(a)}</div><div>${esc(b)}</div>`).join('')}</div>
@@ -974,6 +991,12 @@ export class GardenDesigner {
   private renderOpts(): void {
     const o = this.optsEl;
     o.classList.remove('h');
+    if (this.tool === 'scenery') {
+      this.optsMode = 'scenery';
+      this.brushRange = null;
+      this.renderObjects();
+      return;
+    }
     if (this.tool === 'puddle') {
       this.optsMode = 'puddle';
       const n = this.def?.puddles.length ?? 0;
@@ -1114,6 +1137,64 @@ export class GardenDesigner {
     if (f) f.textContent = `Fill with ${SURFACE_NAMES[kind].toLowerCase()}`;
   }
 
+  private renderObjects(): void {
+    if (this.tool !== 'scenery' || !this.def) return;
+    const box = this.optsEl;
+    const item = this.def.scenery[this.selObject];
+    const options = Object.entries(SCENERY).map(([k, label]) =>
+      `<option value="${k}"${this.objectKind === k ? ' selected' : ''}>${label}</option>`).join('');
+    box.innerHTML = `<span>Add</span><select aria-label="Object to place">${options}</select>
+      ${item ? `<div class="gd-sep"></div><b>${SCENERY[item.kind]}</b>
+        ${item.radius ? `<label class="gd-radius">Radius <input type="number" min="${item.kind === 'bush' ? 0.25 : 0.15}"
+          max="${item.kind === 'bush' ? 1.25 : 0.8}" step="0.01" value="${item.radius}" aria-label="Object radius"> m</label>` : ''}
+        <button class="gd-btn sm danger" data-act="object-delete">${ICONS.trash}<span>Delete</span></button>` : '<span>Click to place or drag to move</span>'}`;
+    const select = box.querySelector('select')!;
+    select.onchange = () => {
+      this.objectKind = select.value as SceneryKind;
+      this.selObject = -1;
+      this.renderObjects();
+      this.requestDraw();
+    };
+    const size = box.querySelector('input');
+    if (size) size.onkeydown = e => {
+      if (e.key === 'Enter') size.blur();
+      if (e.key === 'Escape') size.value = size.defaultValue;
+    };
+    if (size && item) size.onchange = () => {
+      if (!this.def || !Number.isFinite(size.valueAsNumber)) return this.renderObjects();
+      const before = this.snap();
+      const { width, depth } = this.def;
+      this.def.scenery[this.selObject] = clampScenery({ ...item, radius: size.valueAsNumber }, width, depth);
+      this.commit(before, false);
+    };
+  }
+
+  private deleteObject(): void {
+    const d = this.def;
+    if (!d || this.drag || !d.scenery[this.selObject]) return;
+    const before = this.snap();
+    d.scenery.splice(this.selObject, 1);
+    this.selObject = -1;
+    this.commit(before, false);
+  }
+
+  private startObjectDrag(d: GardenDef, id: number, x: number, z: number): void {
+    const before = this.snap();
+    const index = pickObject(d.scenery, x, z, this.view.scale);
+    if (index < 0) {
+      if (Math.abs(x) > d.width / 2 || Math.abs(z) > d.depth / 2) return;
+      const kind = this.objectKind;
+      const limit = sceneryLimit(d.scenery, kind);
+      if (limit) return this.toast(limit, true);
+      const item = { id: GardenStore.newId(), kind, x, z };
+      d.scenery.push(clampScenery(item, d.width, d.depth));
+    }
+    this.selObject = index < 0 ? d.scenery.length - 1 : index;
+    const o = d.scenery[this.selObject];
+    this.drag = { kind: 'object', id, index: this.selObject, ox: o.x - x, oz: o.z - z, before, moved: index < 0 };
+    this.renderObjects();
+  }
+
   private renderConeOpts(): void {
     const o = this.optsEl;
     const d = this.def;
@@ -1141,6 +1222,7 @@ export class GardenDesigner {
     this.renderStats();
     this.renderPuddles();
     this.renderCones();
+    this.renderObjects();
     this.renderHeights();
     this.renderLamps();
     this.renderBump();
@@ -1278,6 +1360,8 @@ export class GardenDesigner {
         : height
           ? `Drag to lay a straight ridge or trench (${hverb}) ${(this.prefs.hBrush * 2).toFixed(1)} m wide · <b>Alt</b> inverts · <b>[ ]</b> width · <b>B</b> brush`
           : `Drag to lay a straight <b>${sname}</b> strip ${(this.brush * 2).toFixed(1)} m wide — quick tracks · <b>[ ]</b> width · <b>B</b> brush · <b>P</b> puddles`;
+    } else if (this.tool === 'scenery') {
+      h = 'Click empty ground to add · drag to move · arrows nudge · <b>Del</b> removes · <b>Esc</b> deselects';
     } else if (this.tool === 'cone') {
       const n = this.def.cones.length;
       if (d?.kind === 'cnew') h = d.row ? 'Release to set out the row · <b>Shift</b> snaps the angle · <b>Esc</b> cancels' : 'Release to place the cone · drag further for a row';
@@ -1301,6 +1385,7 @@ export class GardenDesigner {
     this.tool = t;
     if (t !== 'puddle') this.selPuddle = -1;
     if (t !== 'cone') this.selCone = -1;
+    if (t !== 'scenery') this.selObject = -1;
     this.prefs.tool = t;
     this.savePrefs();
     this.renderToolbar();
@@ -1312,7 +1397,7 @@ export class GardenDesigner {
 
   private setSurface(k: Channel): void {
     this.surface = k;
-    if (this.tool === 'puddle' || this.tool === 'cone') this.setTool('brush');
+    if (this.tool !== 'brush' && this.tool !== 'line') this.setTool('brush');
     this.prefs.surface = k;
     this.savePrefs();
     this.renderToolbar();
@@ -1468,7 +1553,7 @@ export class GardenDesigner {
     const d = this.def!;
     return {
       width: d.width, depth: d.depth, paint: d.paint, soft: d.soft, heights: d.heights, puddles: d.puddles.map(copyPuddle),
-      cones: d.cones.map(copyCone), lamps: d.lamps, bumpiness: d.bumpiness,
+      scenery: d.scenery.map(o => ({ ...o })), cones: d.cones.map(copyCone), lamps: d.lamps, bumpiness: d.bumpiness,
     };
   }
 
@@ -1529,6 +1614,8 @@ export class GardenDesigner {
     d.heights = s.heights;
     d.puddles = s.puddles.map(copyPuddle);
     d.cones = s.cones.map(copyCone);
+    d.scenery = s.scenery;
+    this.selObject = -1;
     d.lamps = s.lamps;
     d.bumpiness = s.bumpiness;
     if (sizeChanged || paintChanged) this.layer.setGrid(this.gridFor(s));
@@ -1595,6 +1682,7 @@ export class GardenDesigner {
     d.depth = sz.depth;
     d.puddles = base.snap.puddles.map((p) => clampPuddle(p, sz.width, sz.depth));
     // cones keep their place relative to the centre (pulled inside a shrinking fence)
+    d.scenery = base.snap.scenery.map(o => clampScenery(o, sz.width, sz.depth));
     d.cones = base.snap.cones.map((c) => clampCone(c, sz.width, sz.depth));
     // keep the zoom while the garden fits, so the change in size is visible
     this.layout();
@@ -1685,13 +1773,19 @@ export class GardenDesigner {
 
   private duplicate(id: string): void {
     if (id === this.def?.id) this.flushSave();
-    const src = GardenStore.get(id);
+    const circuit = circuitById(id);
+    const src = circuit ? circuitGarden(circuit) : id === BACK_GARDEN_ID ? editableBackGarden() : GardenStore.get(id);
     if (!src) return;
     const copy: GardenDef = {
-      ...src, id: GardenStore.newId(), name: this.uniqueName(`${src.name} copy`), puddles: src.puddles.map(copyPuddle),
+      ...src, basedOn: circuit || id === BACK_GARDEN_ID ? id : src.basedOn,
+      id: GardenStore.newId(), name: this.uniqueName(`${src.name} copy`), puddles: src.puddles.map(copyPuddle),
       cones: src.cones.map(copyCone), updated: Date.now(),
     };
     GardenStore.save(copy);
+    if (!GardenStore.get(copy.id)) {
+      this.toast('Could not save a copy. Check browser storage.', true);
+      return;
+    }
     this.selectGarden(copy.id);
     this.toast(`Duplicated as “${copy.name}”`);
   }
@@ -1702,7 +1796,7 @@ export class GardenDesigner {
     const playing = GardenStore.activeId === id;
     this.confirm(
       `Delete “${esc(g.name)}”?`,
-      `The garden and its paint are removed from this browser. This cannot be undone.${playing ? ' You are playing it right now: the game keeps it until the next reload, then the back garden returns.' : ''}`,
+      `The garden and its paint are removed from this browser. This cannot be undone.${playing ? ' You are playing it right now: the game keeps it until the next reload, then Orchard Circuit returns.' : ''}`,
       'Delete',
       () => this.deleteGarden(id),
     );
@@ -1902,6 +1996,8 @@ export class GardenDesigner {
         }
       } else if (this.tool === 'line') {
         this.drag = { kind: 'line', id, ax: x, az: z, bx: x, bz: z, amount: this.heightAmount(e.altKey) };
+      } else if (this.tool === 'scenery') {
+        this.startObjectDrag(this.def, id, x, z);
       } else if (this.tool === 'cone') {
         const hit = this.hitCone(sx, sy);
         if (hit >= 0) {
@@ -1976,6 +2072,7 @@ export class GardenDesigner {
     const x = this.cursor.x;
     const z = this.cursor.z;
     if (!d) {
+      if (this.tool === 'scenery') this.updateCursorStyle();
       if (this.tool === 'cone' && !this.spaceDown) {
         const hc = this.hitCone(sx, sy);
         if (hc !== this.hoverCone) {
@@ -2034,6 +2131,12 @@ export class GardenDesigner {
         }
         d.bx = bx;
         d.bz = bz;
+        break;
+      }
+      case 'object': {
+        const o = def.scenery[d.index];
+        def.scenery[d.index] = clampScenery({ ...o, x: x + d.ox, z: z + d.oz }, def.width, def.depth);
+        d.moved = true;
         break;
       }
       case 'cmove': {
@@ -2132,6 +2235,13 @@ export class GardenDesigner {
           }
           this.renderConeOpts();
           break;
+        case 'object':
+          if (!apply) {
+            def.scenery = d.before.scenery;
+            this.selObject = -1;
+            this.renderObjects();
+          } else if (d.moved) this.commit(d.before, false);
+          break;
         case 'cmove':
           if (d.moved) this.commit(d.before, false);
           this.renderConeOpts();
@@ -2176,6 +2286,9 @@ export class GardenDesigner {
     else if (this.spaceDown) cur = 'grab';
     else if (this.tool === 'brush') cur = 'none';
     else if (this.tool === 'line') cur = 'crosshair';
+    else if (this.tool === 'scenery' && this.def) {
+      cur = d?.kind === 'object' || pickObject(this.def.scenery, this.cursor.x, this.cursor.z, this.view.scale) >= 0 ? 'move' : 'crosshair';
+    }
     else if (this.tool === 'cone') cur = d?.kind === 'cmove' || this.hoverCone >= 0 ? 'move' : 'crosshair';
     else {
       const h = d?.kind === 'phandle' ? d.handle : this.hoverHandle;
@@ -2197,7 +2310,7 @@ export class GardenDesigner {
   private readonly onKeyDown = (e: KeyboardEvent): void => {
     if (!this.isOpen || e === this.openEvent) return;
     const tgt = e.target as HTMLElement | null;
-    const typing = !!tgt && !!this.root?.contains(tgt) && (tgt.tagName === 'TEXTAREA' || (tgt.tagName === 'INPUT' && (tgt as HTMLInputElement).type !== 'range'));
+    const typing = !!tgt && !!this.root?.contains(tgt) && (tgt.tagName === 'SELECT' || tgt.tagName === 'TEXTAREA' || (tgt.tagName === 'INPUT' && (tgt as HTMLInputElement).type !== 'range'));
     if (typing) return;
     e.stopImmediatePropagation();
     if (this.modalKind !== 'none') {
@@ -2242,6 +2355,10 @@ export class GardenDesigner {
             this.renderPuddles();
             this.renderHint();
             this.requestDraw();
+          } else if (this.selObject >= 0) {
+            this.selObject = -1;
+            this.renderObjects();
+            this.requestDraw();
           } else if (this.selCone >= 0) {
             this.selCone = -1;
             this.renderConeOpts();
@@ -2271,6 +2388,10 @@ export class GardenDesigner {
           if (!mod && custom) this.setTool('puddle');
           else handled = false;
           break;
+        case 'KeyO':
+          if (!mod && custom) this.setTool('scenery');
+          else handled = false;
+          break;
         case 'KeyC':
           if (!mod && custom) this.setTool('cone');
           else handled = false;
@@ -2296,6 +2417,7 @@ export class GardenDesigner {
         case 'Delete':
         case 'Backspace':
           if (this.selPuddle >= 0) this.deletePuddle(this.selPuddle);
+          else if (this.selObject >= 0) this.deleteObject();
           else if (this.selCone >= 0) this.deleteCone(this.selCone);
           break;
         case 'ArrowLeft':
@@ -2306,6 +2428,11 @@ export class GardenDesigner {
           const dx = e.code === 'ArrowLeft' ? -s : e.code === 'ArrowRight' ? s : 0;
           const dz = e.code === 'ArrowUp' ? -s : e.code === 'ArrowDown' ? s : 0;
           if (this.selPuddle >= 0 && !mod) this.nudgePuddle(dx, dz);
+          else if (this.selObject >= 0 && !mod && this.def && !this.drag) {
+            const before = this.snap(), obj = this.def.scenery[this.selObject];
+            this.def.scenery[this.selObject] = clampScenery({ ...obj, x: obj.x + dx, z: obj.z + dz }, this.def.width, this.def.depth);
+            this.commit(before, false);
+          }
           else if (this.selCone >= 0 && !mod) this.nudgeCone(dx, dz);
           else handled = false;
           break;
@@ -2390,7 +2517,7 @@ export class GardenDesigner {
     this.openModal(
       'new',
       `<h3>New garden</h3>
-      <p>Start from a layout — everything can be repainted afterwards. Custom gardens have a fence and no obstacles.</p>
+      <p>Choose a layout. You can change the surfaces and add objects later.</p>
       <div class="gd-tpls">${TEMPLATES.map((t) => `<button class="gd-tpl${t.id === this.newTpl ? ' on' : ''}" data-tpl="${t.id}"><div class="gd-tpl-pic"><canvas></canvas></div><b>${esc(t.name)}</b><small>${esc(t.blurb)}</small></button>`).join('')}</div>
       <div class="gd-lbl">Size</div>
       <div class="gd-sizes">
@@ -2552,6 +2679,11 @@ export class GardenDesigner {
     // puddles, lamps, cones
     for (const p of def.puddles) drawPuddle(ctx, v, p);
     if (def.lamps === 'fence') drawLamps(ctx, v, fenceLampSpots(def.width, def.depth));
+    ctx.save();
+    ctx.translate(toSX(v, 0), toSY(v, 0));
+    ctx.scale(v.scale, v.scale);
+    drawScenery(ctx, def.scenery, this.selObject);
+    ctx.restore();
     const coneTool = this.tool === 'cone';
     drawCones(ctx, v, def.cones, coneTool ? this.selCone : -1, coneTool && !this.drag ? this.hoverCone : -1);
 

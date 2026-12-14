@@ -3,7 +3,7 @@
 // layout module (it is built from the garden chosen at page load).
 
 import type { TrackDef } from '../core/types';
-import type { CircuitDesign } from '../world/circuits';
+import { circuitGarden, type CircuitDesign } from '../world/circuits';
 import type { Grid } from './paintOps';
 import { renderThumb } from './surfaces';
 
@@ -90,7 +90,7 @@ export const BACK_GARDEN_INFO = {
 /** Render the actual painted surface and forward gates, even while a different garden is loaded. */
 export function circuitPreview(c: CircuitDesign, grid: Grid, track: TrackDef): HTMLCanvasElement {
   const scale = 30;
-  const cv = renderThumb(grid, [c.pool], c.width * scale, c.depth * scale);
+  const cv = renderThumb(grid, c.puddles, c.width * scale, c.depth * scale, undefined, [], circuitGarden(c).scenery);
   const ctx = cv.getContext('2d')!;
   ctx.translate(cv.width / 2, cv.height / 2);
   ctx.scale(scale, scale);
@@ -100,23 +100,6 @@ export function circuitPreview(c: CircuitDesign, grid: Grid, track: TrackDef): H
     ctx.arc(x, z, radius, 0, 2 * Math.PI);
     ctx.fill();
   }
-  for (const [x, z, r] of c.rocks) {
-    dot(x + 0.06, z + 0.08, r, '#443d34');
-    dot(x, z, r, '#bcb5a4');
-  }
-  for (const [x, z, r] of c.bushes) {
-    dot(x, z, r, '#344b24');
-    dot(x - 0.05, z - 0.07, 0.85 * r, '#71933d');
-  }
-  c.trees.forEach(([x, z], i) => {
-    dot(x + 0.14, z + 0.2, 1.08, '#16231480');
-    dot(x, z, 1.02, '#254322');
-    for (let j = 0; j < 7; j++) {
-      const a = j * Math.PI * 2 / 7;
-      dot(x - 0.05 + 0.56 * Math.cos(a), z - 0.1 + 0.56 * Math.sin(a), 0.46, ['#528831', '#85ac50', '#649735', '#32673e'][i]);
-    }
-    dot(x - 0.14, z - 0.18, 0.58, '#efffa529');
-  });
   track.gates.forEach(({ a, b }, i) => {
     ctx.save();
     ctx.translate((a.x + b.x) / 2, (a.z + b.z) / 2);

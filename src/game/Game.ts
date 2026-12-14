@@ -204,7 +204,7 @@ export class Game {
     this.cameraRig = new CameraRig(renderer.domElement, this.ground);
     this.input = new Input(window);
     this.input.onAction = (a) => this.action(a);
-    this.hud = new Hud(container);
+    this.hud = new Hud(container, this.ground);
     this.hud.onAction = (a) => this.action(a);
     this.hud.onQuality = (level) => void this.setQuality(level);
     this.hud.onTimeOfDay = (hours) => this.lighting.setTimeOfDay(hours, false);
@@ -215,7 +215,10 @@ export class Game {
 
     this.trackStore = new TrackStore();
     this.lapTimer = new LapTimer();
-    this.hud.link({ camera: this.cameraRig.camera, lapTimer: this.lapTimer, vehicle: this.physics.state, ghost: this.ghost.root });
+    this.hud.link({
+      camera: this.cameraRig.camera, lapTimer: this.lapTimer, vehicle: this.physics.state,
+      rivals: this.opponents.raceStates, ghost: this.ghost.root,
+    });
     this.gateMarkers = new GateMarkers(scene, this.ground);
     this.editor = new TrackEditor(container, this.ground, this.trackStore);
     this.editor.onTrackChanged = (t) => {
@@ -241,7 +244,7 @@ export class Game {
       }
     };
     this.editor.onOpenChange = () => this.syncInputEnabled();
-    // garden designer (G): paint your own obstacle-free garden; playing one reloads the page with it
+    // garden designer (G): edit the terrain and scenery; playing one reloads the page with it
     this.designer = new GardenDesigner(container);
     this.designer.onOpenChange = () => this.syncInputEnabled();
     this.designer.onPlay = (gardenId, editTrack, trackId) => {
@@ -416,7 +419,7 @@ export class Game {
       this.input.poll(dt);
       if (this.editor.isOpen) this.updatePlanner(dt);
       this.audio.update(dt, this.physics.state, cam, true);
-      this.audio.updateOpponents(this.opponents.soundStates, dt, true);
+      this.audio.updateOpponents(this.opponents.raceStates, dt, true);
       this.updateHud(dt, night);
       return;
     }
@@ -457,7 +460,7 @@ export class Game {
     this.gateMarkers.update(dt, this.lapTimer.state, night, this.time, rs);
     if (planning) this.updatePlanner(dt);
     this.audio.update(dt, this.physics.state, cam, frozen);
-    this.audio.updateOpponents(this.opponents.soundStates, dt, frozen);
+    this.audio.updateOpponents(this.opponents.raceStates, dt, frozen);
     this.updateHud(dt, night);
     this.applyLightVisibility(night);
     this.pipeline.render(cam, dt, night);

@@ -1,7 +1,7 @@
 // Track persistence (localStorage): CRUD, built-in tracks, duplicate/rename, JSON import/export, and per-track
 // lap records (best lap, splits, compact best-lap ghost). Owner: track agent.
 import type { TrackDef } from '../core/types';
-import { DEFAULT_GARDEN_ID } from '../world/gardenDef';
+import { BACK_GARDEN_ID } from '../world/gardenDef';
 import { GARDEN_ID } from '../world/layout';
 import { BUILTIN_TRACKS, LEGACY_BUILTINS } from './builtinTracks';
 import { clearRecord, getRecord, onRecordsChanged, setRecord, type LapRecord } from './records';
@@ -9,7 +9,7 @@ import { cloneTrack, refreshAutoDirs, resolveEndpoint, sanitizeTrack, trackSigna
 
 // each garden has its own tracks (gates are anchored to its obstacles / fence); the authored garden keeps the
 // original keys so existing tracks survive
-const suffix = (id: string) => id === DEFAULT_GARDEN_ID ? '' : '.' + id;
+const suffix = (id: string) => id === BACK_GARDEN_ID ? '' : '.' + id;
 const KEY = 'gardenracer.tracks.v1' + suffix(GARDEN_ID);
 const activeKey = (id: string) => 'gardenracer.activeTrack.v1' + suffix(id);
 const ACTIVE_KEY = activeKey(GARDEN_ID);
@@ -61,6 +61,10 @@ export class TrackStore {
     for (const r of loaded) {
       const t = sanitizeTrack(r);
       if (!t || !t.id || seen.has(t.id)) continue;
+      // Some browsers saved the whole shipped list. Retire only stock Garden Loop versions,
+      // keeping renamed or reshaped tracks under their original IDs.
+      if (GARDEN_ID === BACK_GARDEN_ID && t.id === 'default-garden-loop' && t.name === 'Garden Loop' &&
+          ['sk6kxg', '6e5o54', 'ykak80', '1tnserf', 'j1fwjd'].includes(trackSignature(t))) continue;
       seen.add(t.id);
       this.tracks.push(t);
     }
