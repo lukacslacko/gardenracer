@@ -251,6 +251,12 @@ async function race(name, seconds, count = 1) {
       time: 0, physics: player, opponents, ground, lapTimer: timers[0], autopilot: { mode: 'off' },
     }, dt);
     if (name === 'duel') checkWear((await load('game/TerrainLine')).TerrainLine, line, ground);
+    if (name === 'Garden Loop') {
+      const { settings } = await load('ui/settings');
+      opponents.configure(settings.opponents, settings.aiSkill, settings.aiCar, settings);
+      assert.deepEqual(opponents.active.map(o => o.driver.skill), [1, 1, 1], 'start with three full-skill drivers');
+      assert.equal(opponents.carFactor, 1, 'match the player car');
+    }
     return { laps, crossings, depth, modes, passed, impacts };
   } finally {
     await server.close();

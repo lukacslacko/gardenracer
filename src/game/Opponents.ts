@@ -460,9 +460,8 @@ export class Opponents {
     ph.spec.tire.grip = o.base.grip * (1 + 0.6 * (f - 1));
     const dr = o.driver;
     const k = this.list.indexOf(o);
-    // Keep the whole field close to Ace when the slider is at the top.
-    const topFifth = Math.max(0, (this.skill - 0.8) / 0.2);
-    const spread = SKILL_SPREAD[k % SKILL_SPREAD.length] * (1 - 0.7 * topFifth);
+    // Taper the skill spread above 80% so every driver reaches full skill at maximum.
+    const spread = SKILL_SPREAD[k % SKILL_SPREAD.length] * Math.min(1, 5 * (1 - this.skill));
     dr.skill = Math.max(0, Math.min(1, this.skill + spread));
     dr.vTop = (s.carTopSpeed / 3.6) * f;
     dr.grip = 1 + 0.6 * (f - 1);

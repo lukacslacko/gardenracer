@@ -1,5 +1,7 @@
 # Garden Racer
 
+[Play Garden Racer](https://lukacslacko.github.io/gardenracer/)
+
 A 3D browser game: drive a 1:8-scale electric 4WD RC truggy around a back garden with dirt, gravel and lawn, a
 fence, trees, bushes, lamp posts and a puddle — by day or at night. The ground is a live simulation: every pass
 compacts, ruts, scuffs and throws material, so laps on the same line dig a real track that changes how the car
@@ -51,9 +53,10 @@ The controller rumbles on impacts and hard landings; Settings → **Controller v
 
 ## Racing opponents
 
-Settings → **Opponents**: up to five AI cars race round the active track with you (pick or make one with **M**). Two
-knobs: **their driving** (Beginner … Ace: how much grip they dare to use, braking, line, mistakes, racecraft) and
-**their car** (70–130 % of yours: your current car setup scaled in top speed, power and grip). There is no scoring or finish. **T** lines everybody up behind you again.
+New players start with three Ace opponents at maximum driving skill, each using the player's car setup.
+In **Settings → Opponents**, choose zero to five rivals. **Their driving** adjusts skill from Beginner to Ace.
+**Their car** scales top speed, power and grip from 70% to 130% of yours. Your browser remembers these settings.
+Press **M** to choose a track and **T** to line everyone up again.
 
 Drivers compare the grip, drag, water and ruts under both tyre tracks. They can take a longer way round a puddle
 or keep moving through it when a gate leaves no dry route. Each driver varies their aim and takes time to correct a
@@ -104,7 +107,7 @@ Custom gardens have no fixed obstacles: just you, the fence, the ground and the 
   into **Import** in the same garden.
 - **Esc → Export race** downloads one `.race.json` file with the garden, active track, car settings, driver inputs,
   car motion, surface readings, incidents and AI decisions. For an example of an AI problem, this one file is enough.
-- **Esc → Viewer** opens the [race viewer](public/replay.html) in a new tab. Choose the race file, then play,
+- **Esc → Viewer** opens the [race viewer](https://lukacslacko.github.io/gardenracer/replay.html) in a new tab. Choose the race file, then play,
   slow down or scrub through the recording. The map shows the ground at export time and cones at their starting positions.
 
 The game keeps up to three minutes of simulation time in memory at 20 samples per second. Pausing stops the clock.

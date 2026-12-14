@@ -73,7 +73,7 @@ export const THROTTLE_LIMITS = [0.6, 0.8, 1] as const;
 /** Defaults: the 'Sport' car setup (Settings → Car setup has Easy / Relaxed presets for a calmer car). */
 const DEFAULTS: UserSettings = {
   steerSpeed: 1, cameraShake: true, rumble: 1, showFps: false, units: 'kmh', throttleLimit: 1, tractionAssist: true, showGhost: true, showGatePointer: false, sound: false,
-  stableCockpit: true, ...CAR_PRESETS[2].setup, opponents: 0, aiSkill: 0.6, aiCar: 1,
+  stableCockpit: true, ...CAR_PRESETS[2].setup, opponents: 3, aiSkill: 1, aiCar: 1,
 };
 
 function load(): UserSettings {
