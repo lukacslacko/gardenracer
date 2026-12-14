@@ -186,8 +186,6 @@ export const DEFAULT_SIM_PARAMS = {
   /** tiny amounts are held back; below this volume after `emitHold` s they are re-deposited locally */
   emitMinVolume: 1.5e-8,
   emitHold: 0.3,
-  /** dust puffs per second per (m/s above 1.5) on dry loose dirt */
-  dustRate: 4,
   /** water spray per second per (m water depth * m/s) */
   splashRate: 500,
 };

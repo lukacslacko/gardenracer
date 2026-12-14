@@ -199,6 +199,7 @@ export class Game {
     this.cones = new Cones(scene, this.ground, () => this.opponents.cars);
     this.particles = new Particles(scene, this.ground, q);
     this.ground.onEjecta = (e) => this.particles.spawn(e);
+    this.ground.onWheelSweep = (c, s) => this.particles.wheelDust(c, s);
     this.particles.vehicle = this.physics.state;
 
     this.cameraRig = new CameraRig(renderer.domElement, this.ground);

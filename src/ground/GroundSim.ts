@@ -68,7 +68,7 @@
 //   two. Water stands at the puddle level within 1.35x the puddle ellipse wherever the ground is lower AND connected
 //   to the basin (flood fill, refreshed when the ground there changes), so ruts dug from the puddle fill with water
 //   while low ground beyond its rim stays dry.
-//   Visual-only ejecta: 'dust' on dry fast dirt, 'water' spray in the puddle, 'grass' clippings when turf tears.
+//   Visual-only ejecta: water spray and grass clippings. Airborne dust follows onWheelSweep directly.
 //
 // tick(dt) — slow processes on ACTIVE 16x16-cell tiles only (budgeted, round robin):
 //   * angle of repose: loose soil (~34 deg), gravel (~38 deg) and mud (~20 deg) slide downhill; firm soil only
@@ -87,7 +87,7 @@ import { makeSimParams, type SimParams } from './simParams';
 import { SlowProcesses } from './simSlow';
 import { deriveSurface } from './simSurface';
 import { TILE, TileTracker } from './simTiles';
-import { WheelDeformer } from './simWheel';
+import { MAXW, WheelDeformer } from './simWheel';
 
 /** Debug / test counters. Volumes in m^3, times in ms. */
 export interface GroundStats {
@@ -188,6 +188,8 @@ export class GroundSim {
 
   /** Set by Game: receives thrown material (Particles.spawn). The Ejecta object is reused — copy it. */
   onEjecta: ((e: Ejecta) => void) | null = null;
+  /** Visual tyre trails sample each valid contact before deformation. Both objects are reused each tick. */
+  onWheelSweep: ((c: WheelGroundContact, s: SurfaceSample) => void) | null = null;
   /** Increments whenever any cell changes. */
   version = 0;
   /** accumulated tick() time (s) */
@@ -200,9 +202,9 @@ export class GroundSim {
     applyWheelMs: 0, tickMs: 0, tickMsMax: 0, applyWheelMsTotal: 0, tickMsTotal: 0, relaxTiles: 0, slowTiles: 0,
   };
   /** per-wheel tyre wetness 0..1 (wet tyres) — handy for CarModel visuals; index = wheel */
-  readonly tyreWet = new Float32Array(8);
+  readonly tyreWet = new Float32Array(MAXW);
   /** per-wheel mud carried on the tyre (m^3; ~0..6e-6) — CarModel can render muddy tyres from it */
-  readonly tyreMud = new Float32Array(8);
+  readonly tyreMud = new Float32Array(MAXW);
 
   /** tile bookkeeping (dirty / touched / active work queues) */
   readonly tiles: TileTracker;

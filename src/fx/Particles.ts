@@ -9,8 +9,8 @@
 import * as THREE from 'three';
 import type { QualitySettings } from '../core/config';
 import { bus } from '../core/events';
-import { clamp, saturate, smoothstep } from '../core/math';
-import type { Ejecta, ImpactEvent, MaterialKind, VehicleState } from '../core/types';
+import { clamp, noise2, rng, saturate, smoothstep } from '../core/math';
+import type { Ejecta, ImpactEvent, MaterialKind, SurfaceSample, VehicleState, WheelGroundContact } from '../core/types';
 import type { GroundSim } from '../ground/GroundSim';
 import { OBSTACLE_BY_ID } from '../world/layout';
 import { makeCardGeometry, makeCardTexture, makeClodGeometry, makePuffTexture, makeStoneGeometry } from './assets';
@@ -29,6 +29,13 @@ const K_GRASS = KIND_INDEX.grass;
  * spray sheets (many interfaces, a little whitewater), i.e. PAL.WATER_MUD x this. Their sparkle comes from the shader.
  */
 const DROP_DARK = 0.55;
+
+/** Airborne fines come from exposed dry soil. A gravel layer traps most of them. */
+function dustAvailability(s: SurfaceSample): number {
+  if (s.water > 0) return 0;
+  return (1 - smoothstep(0.13, 0.46, s.wetness)) * (1 - smoothstep(0.02, 0.66, s.grass)) *
+    (1 - 0.82 * smoothstep(0.002, 0.02, s.gravel));
+}
 
 /** quadratic drag (1/m) of a sphere of radius r and density rho: a = 3 rho_air Cd / (8 rho r) |v| v */
 const sphereKq = (r: number, rho: number, cd = 0.6): number => (3 * 1.2 * cd) / (8 * rho * Math.max(r, 2e-4));
@@ -84,15 +91,15 @@ export class Particles {
   private camX = 0;
   private camY = 2;
   private camZ = 0;
-  private explicitDustT = 0;
-  private dustAcc = 0;
+  private readonly dustPhase: Float32Array;
+  private readonly dustRandom = rng(0xd057);
   private dustTokens = 16;
   private dropTokens = 120;
   private mistAcc = 0;
   private night = 0;
   private leafAcc = 0;
-  /** tread flick emission accumulators, per wheel: [specks, parcels, crumbs, dust] */
-  private readonly flickAcc = new Float32Array(16);
+  /** tread flick emission accumulators, per wheel: [specks, parcels, crumbs] */
+  private readonly flickAcc = new Float32Array(12);
   /**
    * the wheel being flicked: heading (hx, hz), lateral (lx, lz), patch velocity along / across it, tread surface
    * speed, loaded radius, contact point, and the weights of the three throw modes (lug flick, plough, side push)
@@ -123,6 +130,8 @@ export class Particles {
     scene.add(this.object);
     this.object.name = 'particles';
     this.world = new ParticleWorld(ground);
+    this.dustPhase = new Float32Array(ground.tyreWet.length);
+    this.resetDustPhase();
     const B = Math.max(500, quality.particleBudget);
     this.qScale = clamp(B / 6000, 0.3, 1.6);
 
@@ -213,7 +222,6 @@ export class Particles {
         this.spawnGrass(e, vol);
         break;
       case 'dust':
-        this.explicitDustT = 1.5;
         this.spawnDust(e.x, e.y, e.z, e.vx, e.vy, e.vz, e.count, e.size, 'dust', 0.95);
         if (vol > 0) this.depositPredicted(e.x, e.y, e.z, e.vx, e.vy, e.vz, vol, K_DIRT, 0.2);
         break;
@@ -234,7 +242,6 @@ export class Particles {
     this.dustTokens = Math.min(24, this.dustTokens + dt * 150 * this.qScale);
     // spray drops: a puddle run is a few clustered fans behind / beside the tyres, not a field of spray
     this.dropTokens = Math.min(160, this.dropTokens + dt * 900 * this.qScale);
-    if (this.explicitDustT > 0) this.explicitDustT -= dt;
     const t = this.time;
     // light, gusty breeze from the west-south-west
     const gust = 0.65 + 0.35 * Math.sin(t * 0.37) * Math.sin(t * 0.11 + 1.7);
@@ -318,6 +325,12 @@ export class Particles {
   clear(): void {
     this.clearedVolume += this.clods.clear() + this.stones.clear() + this.cards.clear() + this.sprites.clear();
     this.puffs.clear();
+    this.resetDustPhase();
+  }
+
+  private resetDustPhase(): void {
+    // Offset neighbouring tyres so they don't all throw dust at once.
+    for (let i = 0; i < this.dustPhase.length; i++) this.dustPhase[i] = (i * 0.375) % 1;
   }
 
   /**
@@ -505,8 +518,6 @@ export class Particles {
       );
       if (!ok) break;
     }
-    // dry soil makes dust
-    if (!mud) this.autoDust(e, base, wet, grass > 0.5 ? 'grass' : 'dirt');
     if (wet > 0.8 && this.world.inWater(e.x, this.world.waterLevel - 0.001, e.z)) this.spawnWater(e.x, y0, e.z, e.vx, e.vy, e.vz, base * 0.6, 0.0012);
   }
 
@@ -572,7 +583,6 @@ export class Particles {
       );
       if (!ok) break;
     }
-    this.autoDust(e, base * 0.6, wet, 'gravel');
   }
 
   private spawnGrass(e: Ejecta, vol: number): void {
@@ -623,26 +633,74 @@ export class Particles {
       PAL.pick(PAL.GRASS_CLIP, this.rnd(), 0.12, 1, C, 0);
       this.setColor(this.cards, idx, C);
     }
-    if (this.rnd() < 0.3) this.autoDust(e, base * 0.3, wet, 'grass');
   }
 
-  /** Dust that rises from dry ground being churned (unless the ground model sends its own dust). */
-  private autoDust(e: Ejecta, amount: number, wet: number, surf: 'dirt' | 'gravel' | 'grass'): void {
-    const dry = 1 - smoothstep(0.25, 0.55, wet);
-    if (dry <= 0) return;
-    const sp = Math.sqrt(e.vx * e.vx + e.vy * e.vy + e.vz * e.vz);
-    const own = this.explicitDustT > 0 ? 0.25 : 1;
-    this.dustAcc += amount * 0.15 * dry * own * clamp(sp / 3, 0.3, 1.5) * (surf === 'grass' ? 0.4 : surf === 'gravel' ? 0.7 : 1);
-    if (this.dustAcc < 1) return;
-    const n = Math.min(3, Math.floor(this.dustAcc));
-    this.dustAcc -= n;
-    this.spawnDust(e.x, e.y, e.z, e.vx * 0.35, e.vy * 0.25, e.vz * 0.35, n, 0.05, surf, 1);
+  /**
+   * Sample each tyre's swept path at regular distances, including between physics ticks at speed.
+   * Fade the dust on damp/packed ground without punching holes in the trail. Slip can still stir
+   * dust when the tyre is spinning in place.
+   */
+  wheelDust(c: WheelGroundContact, s: SurfaceSample): void {
+    const i = c.wheel;
+    const slip = smoothstep(0.25, 3.5, Math.hypot(c.slipLong, c.slipLat));
+    const roll = smoothstep(0.6, 5.5, c.speed);
+    const strength = dustAvailability(s) * (1 - this.ground.tyreWet[i]) *
+      (0.24 + 0.76 * smoothstep(0, 0.0045, s.loose)) * (roll + 0.95 * slip) * smoothstep(0, 4, c.load);
+    if (!(strength > 0.025)) return;
+
+    const dx = c.x1 - c.x0, dz = c.z1 - c.z0;
+    const dist = Math.sqrt(dx * dx + dz * dz);
+    // Stretch each sample and shorten its lifetime when the pool is busy or a car is far away.
+    // Each wheel keeps its own fraction of a step, so a whole pack can't starve the last car.
+    const detail = clamp(Math.sqrt(this.visScale(c.x1, s.height, c.z1, this.puffs.fill)), 0.33, 1.2);
+    const spacing = 0.185 / detail;
+    const travel = Math.max(dist, 2.5 * slip * Math.min(c.dt, 0.05));
+    const step = travel / spacing;
+    if (!(step > 0 && Number.isFinite(step))) return;
+    const end = this.dustPhase[i] + step;
+    this.dustPhase[i] = end % 1;
+    if (end < 1) return;
+
+    const tx = dist > 1e-5 ? dx / dist : c.fwdX;
+    const tz = dist > 1e-5 ? dz / dist : c.fwdZ;
+    const side = i & 1 ? 1 : -1;
+    const rear = (i & 2) !== 0;
+    const random = this.dustRandom;
+    const C = this.col;
+    const pal = s.gravel > 0.006 ? PAL.DUST_GRAVEL : PAL.DUST_SOIL;
+    const length = 1.25 * spacing * dist / travel;
+    for (let k = 1; k <= end; k++) {
+      const back = (end - k) / step;
+      const x = c.x1 - dx * back, z = c.z1 - dz * back;
+      // Nearby wisps share the same eddies, with a slightly different breeze on each pass.
+      const u = x * 1.4 - this.time * 0.55, v = z * 1.4 - this.time * 0.25;
+      const eddy = noise2(u, v, 71);
+      const gust = noise2(u, v, 43);
+      // Air caught in the wake initially follows the car. The tread and sliding contact
+      // throw the fines sideways, then drag lets the breeze take over.
+      const along = Math.min(c.speed, 9) * (0.09 + 0.04 * random());
+      const out = side * (0.13 + 0.19 * random()) + 0.32 * gust - 0.12 * clamp(c.slipLat, -4, 4);
+      const kick = 0.12 * clamp(c.slipLong, -5, 5);
+      const vx = along * tx - out * c.fwdZ - kick * c.fwdX;
+      const vz = along * tz + out * c.fwdX - kick * c.fwdZ;
+      const lift = 0.22 + 0.18 * random() + 0.20 * eddy + 0.18 * slip;
+      const alpha = (rear ? 0.16 : 0.09) * strength * (0.86 + 0.28 * random() + 0.28 * eddy);
+      PAL.pick(pal, random(), 0.06, 1, C, 0);
+      this.puffs.add(
+        x, s.height + 0.05, z, vx, lift, vz,
+        0.105 + 0.035 * random(), 0.35 + 0.15 * random() + 0.08 * (slip + eddy), 0.46,
+        (0.5 + 0.77 * detail) * (0.85 + 0.3 * random()), alpha, C[0], C[1], C[2], 2.25, 0.35,
+        tx * length, tz * length,
+      );
+    }
   }
 
   /** `count` x `mult` puffs (scaled by quality / distance / pool load and limited by the dust token bucket). */
   private spawnDust(x: number, y: number, z: number, vx: number, vy: number, vz: number, count: number, size: number, surf: string, mult = 0.5): void {
+    const dust = dustAvailability(this.ground.probe(x, z));
+    if (dust < 0.025) return;
     const sc = this.visScale(x, y, z, this.puffs.fill * 0.7);
-    // token bucket: however often the ground reports dust, the cloud is built from a sane number of puffs
+    // Limit bursts from repeated impacts independently of the tyre trails.
     const n = Math.min(12, Math.floor(this.dustTokens), this.sround(Math.max(1, count) * mult * sc));
     if (!(n > 0)) return; // (also rejects NaN, which would poison the token bucket for good)
     this.dustTokens -= n;
@@ -655,8 +713,8 @@ export class Particles {
       const ok = this.puffs.add(
         x + (this.rnd() - 0.5) * 0.08, Math.max(y, gy + r0 * 0.6) + this.rnd() * 0.04, z + (this.rnd() - 0.5) * 0.08,
         vx + this.gauss() * 0.25, vy * 0.3 + 0.04 + this.rnd() * 0.12, vz + this.gauss() * 0.25,
-        r0 * (0.8 + 0.4 * this.rnd()), r0 * (3.5 + 3 * this.rnd()), 0.5 + 0.6 * this.rnd(), 1.8 + 2.2 * this.rnd(),
-        0.27 + 0.17 * this.rnd(), C[0], C[1], C[2], 2.2, 0.35,
+        r0 * (0.8 + 0.4 * this.rnd()), r0 * (3.5 + 3 * this.rnd()), 0.5 + 0.6 * this.rnd(), 1.2 + 0.8 * this.rnd(),
+        (0.14 + 0.08 * this.rnd()) * dust, C[0], C[1], C[2], 2.2, 0.35,
       );
       if (!ok) break;
     }
@@ -753,9 +811,9 @@ export class Particles {
     const P = V.position, Vv = V.velocity, Wv = V.angularVelocity;
     for (let i = 0; i < 4; i++) {
       const w = V.wheels[i];
-      const o = i * 4;
+      const o = i * 3;
       if (!w.contact) {
-        A[o] = A[o + 1] = A[o + 2] = A[o + 3] = 0;
+        A[o] = A[o + 1] = A[o + 2] = 0;
         continue;
       }
       const s = w.surface;
@@ -799,7 +857,7 @@ export class Particles {
         const k = tot * smoothstep(0.003, 0.02, s.water) * sc * dt;
         A[o] += k * 25; // drops
         A[o + 1] += k * 1.5; // spray sheets
-        A[o + 2] = A[o + 3] = 0;
+        A[o + 2] = 0;
         this.flickWater(o, wet);
         continue;
       }
@@ -813,8 +871,6 @@ export class Particles {
       A[o] += tot * (soil * 55 + grav * 20) * sc * dt;
       A[o + 1] += tot * (soil * (mud ? 3 : 13) + grav * 2) * sc * dt;
       A[o + 2] += tot * (soil * (mud ? 9 : 7) + grav * 2.5) * this.visScale(cp.x, cp.y, cp.z, this.clods.pressure) * dt;
-      // dry loose dirt: a dust plume rises off the tyre (the most visible part of a roost against dirt)
-      if (!mud) A[o + 3] += tot * soil * (1 - smoothstep(0.25, 0.5, wet)) * smoothstep(0.0005, 0.003, s.loose) * 1.6 * dt;
       this.flickSoil(o, soil, grav, s.loose, wet);
     }
   }
@@ -881,7 +937,7 @@ export class Particles {
     this.ez = wf[10] + hz * oF + lz * oL;
   }
 
-  /** Soil specks, grain parcels, crumbs (or grit / pebbles on gravel) and a little dust off one tyre. */
+  /** Soil specks, grain parcels, crumbs (or grit / pebbles on gravel) off one tyre. */
   private flickSoil(o: number, soil: number, grav: number, loose: number, wet: number): void {
     const C = this.col;
     const mud = wet > 0.55;
@@ -940,10 +996,6 @@ export class Particles {
         this.setColor(this.clods, idx, C);
       }
     }
-    if (this.take(o + 3, 1) > 0) {
-      this.flickVel(0.3, 0.3);
-      this.spawnDust(this.ex, this.ey + 0.01, this.ez, this.vx * 0.35, 0.1, this.vz * 0.35, 1, 0.045, grav > soil ? 'gravel' : 'dirt', 1);
-    }
   }
 
   /** Muddy water lifted by the tread in the puddle: a rooster tail of drops and a thin spray sheet now and then. */
@@ -990,10 +1042,11 @@ export class Particles {
       this.sprites.add(x, y + 0.004, z, Math.cos(a) * v, 0.15 * sp * this.rnd() + 0.15, Math.sin(a) * v,
         0.005 + 0.004 * this.rnd(), 0.6, 0.3 + 0.15 * this.rnd(), 0.5, C[0], C[1], C[2], SpriteType.Grains, 0, K_DIRT, 0.08 + 0.06 * this.rnd());
     }
-    if (wet < 0.35 && this.rnd() < 0.35 * Math.min(1, sp / 3)) {
+    const dust = dustAvailability(this.ground.probe(x, z));
+    if (dust > 0.025 && this.rnd() < 0.35 * Math.min(1, sp / 3)) {
       PAL.pick(PAL.DUST_SOIL, this.rnd(), 0.08, 1, C, 0);
       this.puffs.add(x, y + 0.02, z, (this.rnd() - 0.5) * 0.3, 0.08, (this.rnd() - 0.5) * 0.3,
-        0.02, 0.07 + 0.06 * this.rnd(), 0.3, 0.8 + 0.6 * this.rnd(), 0.22, C[0], C[1], C[2], 3, 0.35);
+        0.02, 0.07 + 0.06 * this.rnd(), 0.3, 0.8 + 0.6 * this.rnd(), 0.12 * dust, C[0], C[1], C[2], 3, 0.35);
     }
   }
 
@@ -1113,19 +1166,19 @@ export class Particles {
           break;
         }
         const surf = g.gravel[k] > 0.01 ? 'gravel' : g.grass[k] > 0.5 ? 'grass' : 'dirt';
-        if (wet < 0.5) {
+        const dust = dustAvailability(g.probe(ev.x, ev.z));
+        if (dust > 0.025) {
           // a ring of dust pushed out from under the chassis
           const n = Math.min(14, this.sround((4 + 10 * s) * big));
           const pal = surf === 'gravel' ? PAL.DUST_GRAVEL : surf === 'grass' ? PAL.DUST_GRASS : PAL.DUST_SOIL;
-          const dens = surf === 'grass' ? 0.5 : 1;
           for (let i = 0; i < n; i++) {
             const a = (i / Math.max(1, n)) * Math.PI * 2 + this.rnd() * 0.5;
             const sp = (0.8 + 2.2 * s) * (0.7 + 0.5 * this.rnd());
             PAL.pick(pal, this.rnd(), 0.08, 1, C, 0);
             this.puffs.add(
               ev.x + Math.cos(a) * 0.15, gy + 0.05, ev.z + Math.sin(a) * 0.15, Math.cos(a) * sp, 0.12 + 0.2 * this.rnd(), Math.sin(a) * sp,
-              0.06 + 0.04 * this.rnd(), 0.3 + 0.25 * s + 0.15 * this.rnd(), 0.5 + 0.4 * this.rnd(), 1.6 + 1.6 * this.rnd(),
-              (0.38 + 0.25 * s) * dens, C[0], C[1], C[2], 2.6, 0.35,
+              0.06 + 0.04 * this.rnd(), 0.3 + 0.25 * s + 0.15 * this.rnd(), 0.5 + 0.4 * this.rnd(), 1 + this.rnd(),
+              (0.17 + 0.12 * s) * dust, C[0], C[1], C[2], 2.6, 0.35,
             );
           }
         }

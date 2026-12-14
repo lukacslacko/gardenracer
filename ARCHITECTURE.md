@@ -190,6 +190,7 @@ thickness m), `compaction` 0..1, `wetness` 0..1.
   the swept contact segment, load and slip velocities. Must deform the ground physically plausibly (compaction &
   sinkage, ruts, berms pushed to the sides, material dug by wheelspin/sliding, grass flattening then tearing to bare
   soil, gravel scattering/thinning to expose soil) **conserving material volume** except for compaction.
+- `onWheelSweep(c, surface)` passes each valid contact and its pre-deformation surface to Particles for visual dust.
 - Material leaving the ground goes out through `onEjecta(e: Ejecta)` (the Ejecta object may be reused by the caller —
   receivers copy). Ejecta with `volume > 0` must be put back with `deposit(x,z,volume,kind,radius)` where it lands
   (Particles does that).

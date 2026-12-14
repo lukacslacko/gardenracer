@@ -16,7 +16,7 @@ import type { GroundSim } from './GroundSim';
 const SCR = 64;
 const MARGIN = 8;
 /** wheel slots (WheelGroundContact.wheel = car * 4 + wheel: the player's car and up to 7 opponents); a power of 2 */
-const MAXW = 32;
+export const MAXW = 32;
 /** lateral samples of the tread's pressure profile (across the tyre width, edge to edge) */
 const NLAT = 9;
 /** sample positions across the tread as a fraction of the width (-0.5 .. 0.5) */
@@ -58,7 +58,6 @@ class WheelAcc {
   cX = 0;
   cZ = 0;
   cAge = 0;
-  dust = 0;
   water = 0;
   wAge = 0;
   idle = 0;
@@ -84,7 +83,7 @@ class WheelAcc {
     this.dVol = this.dX = this.dZ = this.dAge = 0;
     this.gVol = this.gX = this.gZ = this.gAge = 0;
     this.clip = this.cX = this.cZ = this.cAge = 0;
-    this.dust = this.water = this.wAge = this.idle = 0;
+    this.water = this.wAge = this.idle = 0;
     this.vpx = this.vpz = this.tread = this.sl = this.st = this.speed = 0;
     this.spinning = false;
   }
@@ -209,9 +208,9 @@ export class WheelDeformer {
     const wetAt = s.wetness;
     const muAt = s.mu;
     const looseAt = s.loose;
-    const grassAt = s.grass;
-    const gravelAt = s.gravel;
     const hAt = s.height;
+    // Use the undisturbed surface and the same sweep that cuts the rut. Never bridge a landing or teleport.
+    if (x0 === c.x0 && z0 === c.z0) g.onWheelSweep?.(c, s);
     let defl = load / P.tyreStiffness;
     if (defl > 0.4 * R) defl = 0.4 * R;
     // a tyre sitting in a hole / rut touches a longer arc: Lp = 2 sqrt(2 R (deflection + sinkage))
@@ -343,13 +342,6 @@ export class WheelDeformer {
     if (A.gVol > 0) A.gAge += dt;
     if (A.clip > 0) A.cAge += dt;
 
-    // dust: dry, bare, fast dirt (and wheelspin on it)
-    if (wetAt < 0.35 && grassAt < 0.35 && gravelAt < 0.006 && water <= 0) {
-      const sp = Math.max(0, speed - 1.5) + 0.6 * Math.max(0, vs - 1);
-      if (sp > 0) {
-        A.dust += P.dustRate * sp * (0.35 + sstep(0, 0.008, looseAt)) * (1 - wetAt / 0.35) * (1 - grassAt / 0.35) * dt;
-      }
-    }
     // spray when the tyre runs through water
     if (water > 0.001) {
       A.water += P.splashRate * Math.min(water, 0.05) * (speed + 0.5 * vs) * dt;
@@ -1082,11 +1074,6 @@ export class WheelDeformer {
         A.clip = A.cX = A.cZ = A.cAge = 0;
       }
     }
-    if (A.dust >= 1) {
-      this.emitDust(A);
-      A.dust -= 1;
-      if (A.dust > 2) A.dust = 2;
-    }
     if (A.water >= 1 && A.wAge >= P.emitInterval) {
       this.emitWater(A, A.water);
       A.water = 0;
@@ -1188,22 +1175,6 @@ export class WheelDeformer {
     e.volume = 0;
     e.size = 0.008 + 0.006 * rand();
     e.count = Math.max(1, Math.min(10, Math.round(blades)));
-    this.send(e);
-  }
-
-  private emitDust(A: WheelAcc): void {
-    const rand = this.g.rand;
-    const e = this.ej;
-    e.kind = 'dust';
-    e.x = A.px - A.fx * 0.03 + (rand() - 0.5) * 0.04;
-    e.z = A.pz - A.fz * 0.03 + (rand() - 0.5) * 0.04;
-    e.y = A.y + 0.02;
-    e.vx = A.vpx * 0.25 + (rand() - 0.5) * 0.5;
-    e.vz = A.vpz * 0.25 + (rand() - 0.5) * 0.5;
-    e.vy = 0.2 + 0.4 * rand();
-    e.volume = 0;
-    e.size = 0.04 + 0.05 * rand();
-    e.count = 1 + (rand() < 0.4 ? 1 : 0);
     this.send(e);
   }
 

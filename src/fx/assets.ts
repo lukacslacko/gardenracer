@@ -1,6 +1,6 @@
 // Procedural particle geometry and textures (generated once at startup, no network assets).
 import * as THREE from 'three';
-import { hash2, noise2, rng } from '../core/math';
+import { fbm2, hash2, noise2, rng } from '../core/math';
 
 /** Lumpy, faceted soil clod (unit radius). Flat shaded by the material. ~80 triangles. */
 export function makeClodGeometry(): THREE.BufferGeometry {
@@ -148,43 +148,26 @@ export function makeCardTexture(): THREE.DataTexture {
 }
 
 /**
- * Dust puff density atlas: 2x2 tiles of 128 px, single channel. Billowy (a few soft lumps) with fbm detail and a
- * soft round falloff to zero at the tile border.
+ * Four wispy density fields. Warp the falloff with low-frequency noise and feather the
+ * edges inside each tile so overlapping wisps have no visible circular outline.
  */
 export function makePuffTexture(): THREE.DataTexture {
   const T = 128;
   const W = T * 2;
   const data = new Uint8Array(W * W);
   for (let tile = 0; tile < 4; tile++) {
-    const r = rng(1234 + tile * 77);
-    const lumps: Array<[number, number, number, number]> = [];
-    const nl = 5 + Math.floor(r() * 4);
-    for (let k = 0; k < nl; k++) {
-      const a = r() * Math.PI * 2;
-      const d = 0.12 + r() * 0.3;
-      lumps.push([Math.cos(a) * d, Math.sin(a) * d, 0.18 + r() * 0.16, 0.5 + r() * 0.5]);
-    }
     const ox = (tile % 2) * T;
     const oy = Math.floor(tile / 2) * T;
     for (let j = 0; j < T; j++) {
       for (let i = 0; i < T; i++) {
         const x = (i + 0.5) / T * 2 - 1;
         const y = (j + 0.5) / T * 2 - 1;
-        const rr = Math.sqrt(x * x + y * y);
-        let dens = 0.55 * Math.exp(-rr * rr * 2.2);
-        for (const [lx, ly, ls, lw] of lumps) {
-          const dx = x - lx;
-          const dy = y - ly;
-          dens += lw * 0.5 * Math.exp(-(dx * dx + dy * dy) / (ls * ls));
-        }
-        const n =
-          0.5 * noise2(x * 3 + tile * 9, y * 3, 41) +
-          0.3 * noise2(x * 7, y * 7 + tile * 5, 42) +
-          0.2 * noise2(x * 15 + tile, y * 15, 43);
-        dens *= 0.72 + 0.5 * n;
-        const edge = 1 - smooth(0.62, 0.98, rr);
-        const v = Math.max(0, Math.min(1, dens * edge * 1.15));
-        data[(oy + j) * W + ox + i] = Math.round(Math.pow(v, 1.1) * 255);
+        const u = x + 0.18 * noise2(x * 2.3, y * 2.3, 14 + tile);
+        const v = y + 0.18 * noise2(x * 2.3, y * 2.3, 23 + tile);
+        const edge = 1 - smooth(0.25, 0.98, Math.sqrt(x * x + y * y));
+        const density = Math.exp(-2.3 * (u * u + v * v)) * edge;
+        const detail = 0.78 + 0.56 * fbm2(u * 3, v * 4, 5, 77 + tile);
+        data[(oy + j) * W + ox + i] = Math.round(255 * Math.min(1, density * detail));
       }
     }
   }

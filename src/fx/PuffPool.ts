@@ -31,6 +31,8 @@ export class PuffPool {
   private readonly cg: Float32Array;
   private readonly cb: Float32Array;
   private readonly gy: Float32Array;
+  private readonly trailX: Float32Array;
+  private readonly trailZ: Float32Array;
   private readonly depth: Float32Array;
   private readonly f32: Float32Array[];
   /** draw order (indices into the SoA), kept between frames so sorting is cheap */
@@ -40,9 +42,10 @@ export class PuffPool {
   private readonly aPos: THREE.InstancedBufferAttribute;
   private readonly aCol: THREE.InstancedBufferAttribute;
   private readonly aMisc: THREE.InstancedBufferAttribute;
+  private readonly aTrail: THREE.InstancedBufferAttribute;
   private readonly geo: THREE.InstancedBufferGeometry;
   private readonly attrs: THREE.InstancedBufferAttribute[];
-  private readonly ranges = [{ start: 0, count: 0 }, { start: 0, count: 0 }, { start: 0, count: 0 }];
+  private readonly ranges: { start: number; count: number }[];
   private seed = 0x1234567;
 
   constructor(cap: number, tex: THREE.Texture) {
@@ -53,9 +56,10 @@ export class PuffPool {
     this.r0 = F(); this.r1 = F(); this.tau = F(); this.age = F(); this.life = F(); this.a0 = F();
     this.rot = F(); this.rotV = F(); this.tile = F(); this.fwd = F(); this.drag = F();
     this.cr = F(); this.cg = F(); this.cb = F(); this.gy = F(); this.depth = F();
+    this.trailX = F(); this.trailZ = F();
     this.f32 = [
       this.px, this.py, this.pz, this.vx, this.vy, this.vz, this.r0, this.r1, this.tau, this.age, this.life, this.a0,
-      this.rot, this.rotV, this.tile, this.fwd, this.drag, this.cr, this.cg, this.cb, this.gy,
+      this.rot, this.rotV, this.tile, this.fwd, this.drag, this.cr, this.cg, this.cb, this.gy, this.trailX, this.trailZ,
     ];
     this.order = new Uint16Array(cap);
     this.remap = new Uint16Array(cap);
@@ -64,11 +68,14 @@ export class PuffPool {
     this.aPos = new THREE.InstancedBufferAttribute(new Float32Array(cap * 4), 4).setUsage(THREE.DynamicDrawUsage);
     this.aCol = new THREE.InstancedBufferAttribute(new Float32Array(cap * 4), 4).setUsage(THREE.DynamicDrawUsage);
     this.aMisc = new THREE.InstancedBufferAttribute(new Float32Array(cap * 4), 4).setUsage(THREE.DynamicDrawUsage);
+    this.aTrail = new THREE.InstancedBufferAttribute(new Float32Array(cap * 2), 2).setUsage(THREE.DynamicDrawUsage);
+    this.geo.setAttribute('iTrail', this.aTrail);
     this.geo.setAttribute('iPosSize', this.aPos);
     this.geo.setAttribute('iColor', this.aCol);
     this.geo.setAttribute('iMisc', this.aMisc);
     this.geo.instanceCount = 0;
-    this.attrs = [this.aPos, this.aCol, this.aMisc];
+    this.attrs = [this.aPos, this.aCol, this.aMisc, this.aTrail];
+    this.ranges = this.attrs.map(() => ({ start: 0, count: 0 }));
     this.material = makePuffMaterial(tex);
     this.mesh = new THREE.Mesh(this.geo, this.material);
     this.mesh.frustumCulled = false;
@@ -93,12 +100,14 @@ export class PuffPool {
 
   /**
    * Add a puff. r0 -> r1 radius growth with time constant tau; alpha = peak opacity; drag = how fast it couples to
-   * the wind (1/s); fwd = forward-scattering amount (0 dusty, ~0.6 misty). Returns false when full.
+   * the wind (1/s); fwd = forward-scattering amount (0 dusty, ~0.6 misty).
+   * trailX/Z extend a tyre wisp along its original path (metres). Returns false when full.
    */
   add(
     x: number, y: number, z: number, vx: number, vy: number, vz: number,
     r0: number, r1: number, tau: number, life: number, alpha: number,
     r: number, g: number, b: number, drag: number, fwd: number,
+    trailX = 0, trailZ = 0,
   ): boolean {
     let i: number;
     if (this.n >= this.cap) {
@@ -130,6 +139,7 @@ export class PuffPool {
     this.drag[i] = drag;
     this.cr[i] = r; this.cg[i] = g; this.cb[i] = b;
     this.gy[i] = y - r0;
+    this.trailX[i] = trailX; this.trailZ[i] = trailZ;
     return true;
   }
 
@@ -223,10 +233,12 @@ export class PuffPool {
     const P = this.aPos.array as Float32Array;
     const C = this.aCol.array as Float32Array;
     const M = this.aMisc.array as Float32Array;
+    const T = this.aTrail.array as Float32Array;
     for (let k = 0; k < n; k++) {
       const i = o[k];
       const t = this.age[i] / this.life[i];
-      const fadeIn = Math.min(1, this.age[i] / 0.12);
+      const trail = this.trailX[i] !== 0 || this.trailZ[i] !== 0;
+      const fadeIn = Math.min(1, this.age[i] / (trail ? 0.045 : 0.12));
       const fadeOut = (1 - t) * (1 - t) * (1 + 2 * t); // smooth
       const r = this.radius(i);
       const q = k * 4;
@@ -237,17 +249,21 @@ export class PuffPool {
       C[q] = this.cr[i];
       C[q + 1] = this.cg[i];
       C[q + 2] = this.cb[i];
-      C[q + 3] = this.a0[i] * fadeIn * fadeOut;
+      // Dilute the wake as it spreads. Its extra length is fixed, so it gradually loses its initial shape.
+      const dilution = trail ? Math.sqrt(this.r0[i] / r) : 1;
+      C[q + 3] = this.a0[i] * fadeIn * fadeOut * dilution;
+      T[k * 2] = this.trailX[i];
+      T[k * 2 + 1] = this.trailZ[i];
       M[q] = this.rot[i];
       M[q + 1] = this.gy[i];
       M[q + 2] = this.tile[i];
       M[q + 3] = this.fwd[i];
     }
-    for (let a = 0; a < 3; a++) {
+    for (let a = 0; a < this.attrs.length; a++) {
       const at = this.attrs[a];
       const rg = this.ranges[a];
       rg.start = 0;
-      rg.count = n * 4;
+      rg.count = n * at.itemSize;
       at.updateRanges.length = 0;
       at.updateRanges.push(rg);
       at.needsUpdate = true;

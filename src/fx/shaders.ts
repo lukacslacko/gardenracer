@@ -180,6 +180,7 @@ ${LIGHTS_GLSL}
 attribute vec4 iPosSize;   // world xyz, radius
 attribute vec4 iColor;     // linear albedo rgb, opacity
 attribute vec4 iMisc;      // rotation, ground y under the centre, atlas tile, forward scattering
+attribute vec2 iTrail;     // extra extent along the tyre path in world XZ (metres)
 uniform vec2 uNearFade;
 varying vec2 vUv;
 varying vec4 vColor;
@@ -190,6 +191,13 @@ void main() {
   float r = iPosSize.w;
   float cr = cos( iMisc.x ), sr = sin( iMisc.x );
   vec2 q = vec2( cr * position.x - sr * position.y, sr * position.x + cr * position.y );
+  // Project the path onto the screen so a wisp bridges its neighbours even on a bend.
+  // The texture can roll inside the wake while the long axis stays aligned with the road.
+  vec3 upV = viewMatrix[ 1 ].xyz;
+  vec2 axis = ( mat3( viewMatrix ) * vec3( iTrail.x, 0.0, iTrail.y ) ).xy;
+  float trail = step( 0.0001, dot( iTrail, iTrail ) );
+  q -= 0.27 * trail * upV.xy * dot( q, upV.xy );
+  q += axis * dot( q, axis ) / max( r * length( axis ), 0.0001 );
   vec4 mvC = viewMatrix * vec4( C, 1.0 );
   vec4 mvPosition = mvC + vec4( q * r, 0.0, 0.0 );
   gl_Position = projectionMatrix * mvPosition;
@@ -208,12 +216,9 @@ void main() {
   vec3 W = C + ( camR * q.x + camU * q.y ) * r;
   vGround = W.y - iMisc.y;
   vSoft = max( r * 0.55, 0.02 );
-  // volumetric-ish shading: corner normals bulge out of the billboard plane
+  // Diffuse skylight dominates thin suspended dust. Keep only a slight shading gradient.
   vec3 V = normalize( -mvC.xyz );
-  // a puff is lit like a soft lump: corner normals bulge out of the billboard and lean towards the sky (the top
-  // of a dust cloud catches the sun like the ground it rose from)
-  vec3 upV = normalize( viewMatrix[ 1 ].xyz );
-  vec3 N = normalize( vec3( q * 0.85, 0.0 ) + V * 0.6 + upV * 0.55 );
+  vec3 N = normalize( vec3( q * 0.08, 0.0 ) + V * 0.35 + upV * 0.8 );
   vec3 E = fxIrradiance( mvC.xyz + vec3( q * r * 0.5, 0.0 ), C + ( W - C ) * 0.5 + vec3( 0.0, 0.03, 0.0 ), N, V, 0.7, iMisc.w );
   vColor = vec4( iColor.rgb * E * RECIPROCAL_PI, iColor.a * vis );
   float tile = iMisc.z;
@@ -237,7 +242,7 @@ void main() {
   a *= smoothstep( 0.0, vSoft, vGround );
   if ( a < 0.002 ) discard;
   // denser parts self-shadow a little
-  vec3 col = vColor.rgb * ( 1.08 - 0.25 * d );
+  vec3 col = vColor.rgb * ( 1.03 - 0.10 * d );
   gl_FragColor = vec4( col, a );
   #include <tonemapping_fragment>
   #include <colorspace_fragment>
